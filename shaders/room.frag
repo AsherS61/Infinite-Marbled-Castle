@@ -3,6 +3,7 @@
 
 #include <params.glsl>
 #include <strokes.glsl>
+#include <bake.glsl>
 #include <marble.glsl>
 
 layout(location = 0) in vec3 inWorld;
@@ -73,7 +74,10 @@ void main() {
   vec3 col;
   if (u.mode == 0u) {
     // Mode 0: the marbling, with simple diffuse light so the walls read as 3D.
-    vec3  albedo = marble(inUV, dx, dy);
+    // METHOD_BAKED reads the bake alone (strokes after bakedCount() are not shown); direct
+    // and hybrid go through marble(), which decides for itself whether to use the bake.
+    vec3 albedo = renderMethod() == METHOD_BAKED && bakeCovers(inUV) ? sampleBake(inUV, dx, dy)
+                                                                     : marble(inUV, dx, dy);
     float diff   = abs(dot(n, normalize(u.light.xyz)));
     col = encodeSrgb(albedo * (0.35 + 0.65 * diff));
   } else if (u.mode == 1u) {

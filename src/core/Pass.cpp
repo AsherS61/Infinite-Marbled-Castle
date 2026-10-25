@@ -126,7 +126,7 @@ Pass createPass(const Device& dev, const std::vector<ColorAttachment>& colors,
       throw std::runtime_error("createPass: every colour attachment must be a render texture");
     if (c.texture->width != width || c.texture->height != height)
       throw std::runtime_error("createPass: the colour attachments differ in size");
-    specs.push_back({ c.texture->view, c.texture->format, c.load,
+    specs.push_back({ c.texture->attachView, c.texture->format, c.load,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, colorClear(c.clear) });
   }
 

@@ -8,7 +8,7 @@ layout(set = 0, binding = 0) uniform Params {
   vec4  light;
   vec4  eye;
   uint  knob;      // reserved for marble(): n x n samples a pixel (0 = its default)
-  float knobf;
+  float knobf;     // reserved for marble(): Mixwell brush step when > 0 (0 = its default)
   vec2  texSize;
   mat4  model;
   mat4  view;

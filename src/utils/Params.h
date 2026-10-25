@@ -13,7 +13,7 @@ struct Params {
   glm::vec4     light{0.0f, 1.0f, 0.0f, 1.0f};
   glm::vec4     eye{0.0f, 0.0f, 3.0f, 1.0f};
   std::uint32_t knob  = 0;     // reserved for marble(): n x n samples a pixel (0 = its default)
-  float         knobf = 0.0f;
+  float         knobf = 0.0f;  // reserved for marble(): Mixwell brush step when > 0 (0 = its default)
   glm::vec2     texSize{1.0f};
   glm::mat4     model{1.0f};
   glm::mat4     view{1.0f};

@@ -32,6 +32,15 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--mode m` | start in debug mode m (see keys) |
 | `--time T` | freeze shader time at T |
 | `--knob n` | Mixwell samples a pixel: an n x n grid (0 = default 2 x 2, max 16). Reserved for `marble()` |
+| `--knobf x` | Mixwell brush integration step when > 0 (default 0.10; 0.2 is about 2x faster in dense scenes). Reserved for `marble()` |
+| `--opt method=m` | `direct` (default), `baked`, `hybrid` or `select`; see Bake and hybrid |
+| `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
+| `--opt bakeres=t` | bake texels per metre (default 256) |
+| `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
+| `--opt bakecheck=1` | self-test: an incremental re-bake must match a full bake byte for byte |
+| `--opt frames=N` | headless: frames timed per pass (default 240) |
+| `--opt accumulate=N` | headless reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
+| `--opt eye=x,y,z` / `look=x,y,z` | camera position and the point it looks at, metres (default 0,1.6,3.5 looking at 0,1.4,-4) |
 | `--opt strokes=f.txt` | load strokes from a file (the format F5 writes) |
 | `--opt overlay=1` | start with the F3 overlay on |
 | `--size WxH` | render size, e.g. `1920x1080` (default 1280x720) |
@@ -51,6 +60,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Backspace / Delete | undo the last stroke / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: aim ring, drag in progress (orange), recorded strokes (blue) |
+| M / B | cycle direct / baked / hybrid / select / bake every stroke now |
 | Tab | free / recapture the mouse |
 | 0 | marble |
 | 1 | tray UV (1 colour cycle per metre) |
@@ -117,6 +127,29 @@ Each surface's tray has a grid (`src/utils/StrokeGrid.h`, rebuilt on the CPU whe
 - **How the walk follows the point:** undoing a stroke moves the point, so the walk always reads the list of the cell the point is in now, resuming below the last stroke it applied.
 - **Exactness:** a stroke missing from that list contributes exactly zero there, so the output is bit-identical to `--opt binning=0`.
 
+### Bake and hybrid
+
+Strokes `[0, baked)` can be rendered into one mipmapped sRGB atlas. Each surface gets a region of the atlas covering its tray plus 0.5 m, at 256 texels/m by default. The room samples the atlas with 16x anisotropic filtering.
+- **direct:** `marble()` evaluates every stroke for every pixel.
+- **baked:** the room reads the atlas only, and every stroke is baked as it is made.
+- **hybrid:** `marble()` walks only the recent strokes `[baked, count)`, then reads the atlas at the point it ends on. Once more than `recent` strokes are waiting, the rest are baked.
+- **select:** decided per pixel. A pixel smaller than half a bake texel (`bakeTexelMetres()`) would see the bake magnified, so it is drawn direct. A pixel at least one texel wide is drawn hybrid. In between, `marble()` cross-fades the two, so switching never pops. Baking works as in hybrid.
+
+Moving `baked` changes the atlas only inside the reach of the strokes it crosses, so only those 64 x 64 tiles are re-baked (`src/utils/BakeAtlas.h`). `--opt bakecheck=1` confirms the result equals a full bake.
+
+For `marble()` (`shaders/bake.glsl`, `strokes.glsl`):
+
+```glsl
+uint renderMethod();   // METHOD_DIRECT / METHOD_BAKED / METHOD_HYBRID / METHOD_SELECT
+uint bakedCount();     // strokes [0, bakedCount()) are in the atlas
+StrokeCursor strokeCursorRange(uint lowest, uint below);   // walk only lowest <= index < below
+bool bakeCovers(vec2 trayUV);                             // the atlas has this point for drawSurface()
+vec3 sampleBake(vec2 trayUV, vec2 dUVdx, vec2 dUVdy);     // linear RGB, filtered over the footprint
+float bakeTexelMetres();                                  // one bake texel on drawSurface()'s tray
+```
+
+The bake pass (`bake.vert` / `bake.frag`) calls `marbleRange(trayUV, dUVdx, dUVdy, 0, bakedCount())` with a one-texel footprint when `marble.glsl` defines `MARBLE_HAS_RANGE`; otherwise it falls back to `marble()`.
+
 Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r extra`. Use them for repeatable scenes, for example the 10 / 100 / 1,000-stroke evaluation runs.
 
 ## Hardware tested
@@ -132,7 +165,7 @@ Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r ext
   - a first-person camera
   - `arcWall()`
   - a warning when validation layers are missing
-- `shaders/mixwell_brush.glsl`, and the brush maths ported in `reference/mixwell_ref.py`: from the Mixwell release, MIT, (c) 2026 Doug L. James and Ethan James, github.com/dougjam/mixwell-2026 @ cd55250. The SPDX header is kept in the GLSL file.
+- `shaders/mixwell_brush.glsl`, `shaders/mixwell_segment.glsl` (a copy of its segment integrator with a step parameter), and the brush maths ported in `reference/mixwell_ref.py`: from the Mixwell release, MIT, (c) 2026 Doug L. James and Ethan James, github.com/dougjam/mixwell-2026 @ cd55250. The SPDX header is kept in the GLSL files.
 - lowbias32 integer hash (in `shaders/mixwell_paint.glsl`): Chris Wellons, hash-prospector (public domain).
 - stb_image / stb_image_write: public domain / MIT (`external/stb-LICENSE.txt`).
 - AI use: the W1 skeleton (framework adaptation, room, camera, placeholder shader) was written with Claude Code. Every step was built and checked by rendering headless screenshots of each debug mode.
