@@ -151,7 +151,9 @@ def brush_matrix_times(v, eps, db):
     return afd[:, None] * db + (bfd * dot(v, db))[:, None] * v
 
 
-def rd_mixwell_brush_adaptive_midpoint(p0, eps, a, b):
+def rd_mixwell_brush_adaptive_midpoint(p0, eps, a, b, step=0.10, steps_out=None):
+    """step: adaptive step as a fraction of max(eps, R) (0.10 in the GLSL); steps_out, if
+    given, receives each point's step count."""
     u_brush = a - b
     L = np.linalg.norm(u_brush)
     if L <= 1e-20:
@@ -161,13 +163,15 @@ def rd_mixwell_brush_adaptive_midpoint(p0, eps, a, b):
     brush = np.broadcast_to(b, p0.shape).copy()
     dist_left = np.full(len(p0), L)
     live = np.arange(len(p0))
+    steps = np.zeros(len(p0), np.int64)
     # Each point steps on its own schedule; keep stepping the ones with distance left.
     while live.size:
         pl, bl = p[live], brush[live]
         v = pl - bl
         R = np.linalg.norm(v, axis=1)
-        dL = np.minimum(dist_left[live], 0.10 * np.maximum(eps, R))
+        dL = np.minimum(dist_left[live], step * np.maximum(eps, R))
         dist_left[live] -= dL
+        steps[live] += 1
 
         db = dL[:, None] * direction
         dp = brush_matrix_times(v, eps, db)
@@ -175,6 +179,8 @@ def rd_mixwell_brush_adaptive_midpoint(p0, eps, a, b):
         p[live] = pl + brush_matrix_times(vmid, eps, db)
         brush[live] = bl + db
         live = live[dist_left[live] > 0.0]
+    if steps_out is not None:
+        steps_out[:] = steps
     return p - p0
 
 
@@ -185,21 +191,22 @@ def sd_segment(p, a, b):
     return np.linalg.norm(pa - h[:, None] * ba, axis=1)
 
 
-def rd_segment(p, r, a, b):
+def rd_segment(p, r, a, b, mask_factor=RDSEGMENT_MASK_R_FACTOR, step=0.10):
     d = sd_segment(p, a, b)
-    d_max = RDSEGMENT_MASK_R_FACTOR * r
+    d_max = mask_factor * r
     out = np.zeros_like(p)
     near = d < d_max
     if near.any():
         mask = 1.0 - smoothstep(0.5 * d_max, d_max, d[near])
-        out[near] = mask[:, None] * rd_mixwell_brush_adaptive_midpoint(p[near], r, a, b)
+        out[near] = mask[:, None] * rd_mixwell_brush_adaptive_midpoint(p[near], r, a, b, step)
     return out
 
 
-def reverse_drift(stroke, p):
+def reverse_drift(stroke, p, **brush):
+    """brush: mask_factor / step overrides for segment strokes (rd_segment)."""
     s = stroke
     if s["brush"] == 0:
-        return rd_segment(p, s["r"], s["a"], s["b"])
+        return rd_segment(p, s["r"], s["a"], s["b"], **brush)
     if s["brush"] == 1:
         return rd_line(p - s["a"], s["r"], s["b"] - s["a"])
     return rd_nonpareil(p - s["a"], s["r"], s["b"] - s["a"], s["extra"], MW_COMB_PASSES)
@@ -257,21 +264,27 @@ def base_paint(p):
 
 # --- evaluation -------------------------------------------------------------------------
 
-def evaluate(p, strokes):
-    """Marbling at exact tray points p (N x 2), linear RGB (N x 3)."""
+def undo(p, strokes, **brush):
+    """Where the paint at tray points p (N x 2) started: strokes undone newest to oldest."""
     p = np.asarray(p, dtype=np.float64).copy()
     for s in reversed(strokes):
-        p += reverse_drift(s, p)
-    return base_paint(p)
+        p += reverse_drift(s, p, **brush)
+    return p
+
+
+def evaluate(p, strokes, **brush):
+    """Marbling at exact tray points p (N x 2), linear RGB (N x 3)."""
+    return base_paint(undo(p, strokes, **brush))
 
 
 def _evaluate_chunk(args):
-    return evaluate(*args)
+    p, strokes, brush = args
+    return evaluate(p, strokes, **brush)
 
 
-def evaluate_parallel(p, strokes, jobs=None, chunk=1 << 17):
+def evaluate_parallel(p, strokes, jobs=None, chunk=1 << 17, **brush):
     """evaluate() over chunks of p on a process pool."""
-    pieces = [(p[i:i + chunk], strokes) for i in range(0, len(p), chunk)]
+    pieces = [(p[i:i + chunk], strokes, brush) for i in range(0, len(p), chunk)]
     if jobs == 1 or len(pieces) == 1:
         return np.concatenate([_evaluate_chunk(x) for x in pieces])
     with ProcessPoolExecutor(max_workers=jobs) as pool:
@@ -294,7 +307,7 @@ def to_png8(srgb):
     return np.clip(np.round(srgb * 255.0), 0, 255).astype(np.uint8)
 
 
-def render_tray(u0, v0, u1, v1, px_per_m, ss, strokes, jobs=None):
+def render_tray(u0, v0, u1, v1, px_per_m, ss, strokes, jobs=None, **brush):
     """Box-filtered linear RGB image of the tray rectangle; rows follow v downwards."""
     w = int(round((u1 - u0) * px_per_m))
     h = int(round((v1 - v0) * px_per_m))
@@ -305,7 +318,7 @@ def render_tray(u0, v0, u1, v1, px_per_m, ss, strokes, jobs=None):
     centres = np.stack([uu.ravel(), vv.ravel()], 1)
     offs = stratified_offsets(ss) * px
     pts = (centres[:, None, :] + offs[None, :, :]).reshape(-1, 2)
-    col = evaluate_parallel(pts, strokes, jobs).reshape(h * w, ss * ss, 3).mean(1)
+    col = evaluate_parallel(pts, strokes, jobs, **brush).reshape(h * w, ss * ss, 3).mean(1)
     return col.reshape(h, w, 3)
 
 
@@ -315,6 +328,8 @@ def main():
     ap.add_argument("--surface", type=int, default=1, help="whose tray (1 = back wall)")
     ap.add_argument("--region", type=float, nargs=4, default=[0, 0, 8, 4],
                     metavar=("U0", "V0", "U1", "V1"), help="tray rectangle, metres")
+    ap.add_argument("--step", type=float, default=0.10,
+                    help="segment integrator step (marble.glsl MW_BRUSH_STEP / --knobf)")
     ap.add_argument("--ppm", type=float, default=100.0, help="pixels per metre")
     ap.add_argument("--ss", type=int, default=8, help="ss x ss samples per pixel")
     ap.add_argument("--jobs", type=int, default=None, help="worker processes")
@@ -322,7 +337,7 @@ def main():
     a = ap.parse_args()
 
     strokes = load_strokes(a.strokes, a.surface)
-    col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs)
+    col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs, step=a.step)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     Image.fromarray(to_png8(encode_srgb(col))).save(a.out)
     print(f"{len(strokes)} strokes, {col.shape[1]}x{col.shape[0]} px, {a.ss * a.ss} spp -> {a.out}")
