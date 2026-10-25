@@ -33,6 +33,13 @@ Args parseArgs(int argc, char** argv) {
     } else if (a == "--knobf") {
       parsed.knobf       = std::stof(next(args, i, "--knobf"));
       parsed.knobfSet    = true;
+    } else if (a == "--size") {
+      std::string size = next(args, i, "--size");
+      std::size_t x    = size.find('x');
+      if (x == std::string::npos) throw std::runtime_error("--size wants WxH, e.g. 1920x1080");
+      parsed.width  = number(size.substr(0, x));
+      parsed.height = number(size.substr(x + 1));
+      if (parsed.width == 0 || parsed.height == 0) throw std::runtime_error("--size must be at least 1x1");
     } else if (a == "--opt") {
       std::string option = next(args, i, "--opt");
       std::size_t equals = option.find('=');
@@ -41,7 +48,7 @@ Args parseArgs(int argc, char** argv) {
     } else {
       throw std::runtime_error("unknown flag: " + a + "\n"
                                "usage: --time T --headless --save out.png --mode m "
-                               "--knob n --knobf x --opt name=value");
+                               "--knob n --knobf x --size WxH --opt name=value");
     }
   }
   return parsed;

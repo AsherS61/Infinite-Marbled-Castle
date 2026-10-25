@@ -3,6 +3,7 @@
 #include "core/PassTimer.h"
 #include "core/Timer.h"
 #include "utils/Stroke.h"
+#include "utils/StrokeGrid.h"
 #include "utils/image.h"
 
 #include <cmath>
@@ -25,6 +26,7 @@ static constexpr float PI = 3.14159265358979f;
 static constexpr std::uint32_t MAX_STROKES  = 4096;
 static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes from the mouse
 static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags are clicks, not strokes
+static constexpr float         CELL_SIZE    = 0.25f;  // metres: stroke grid cell edge (--opt cell=)
 
 static constexpr std::uint32_t TIMED_PASSES  = 8;
 static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass
@@ -35,6 +37,7 @@ struct Surface {
   const char*   name       = "";
   std::uint32_t firstIndex = 0;
   std::uint32_t indexCount = 0;
+  glm::vec2     traySize{0.0f};  // metres: the tray spans [0, traySize]
 };
 
 struct Room {
@@ -51,7 +54,9 @@ static Room buildRoom() {
   Room  room{};
   auto  add    = [&](const char* name, const Mesh& part) {
     std::uint32_t first = append(room.mesh, part);
-    room.surfaces.push_back({ name, first, static_cast<std::uint32_t>(part.indices.size()) });
+    glm::vec2     tray(0.0f);
+    for (const Vertex& v : part.vertices) tray = glm::max(tray, v.uv);
+    room.surfaces.push_back({ name, first, static_cast<std::uint32_t>(part.indices.size()), tray });
   };
   add("floor", plane(2.0f * radius, 2.0f * radius));
 
@@ -105,11 +110,14 @@ int main(int argc, char** argv) {
   try {
     Args args = parseArgs(argc, argv);
 
+    std::uint32_t width  = args.width ? args.width : WIDTH;
+    std::uint32_t height = args.height ? args.height : HEIGHT;
+
     GLFWwindow* handle =
-      args.headless ? nullptr : createHiddenWindow("Infinite Marbled Castle", WIDTH, HEIGHT);
+      args.headless ? nullptr : createHiddenWindow("Infinite Marbled Castle", width, height);
 
     Device dev    = createDevice(handle);
-    Target target = createTarget(dev, WIDTH, HEIGHT, true);
+    Target target = createTarget(dev, width, height, true);
     Pass   pass   = createTargetPass(dev, target, Load::Clear, SKY);
 
     Buffer uniform = createBuffer(dev, sizeof(Params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -132,7 +140,7 @@ int main(int argc, char** argv) {
     FlyCamera cam = FlyCamera::looking(glm::vec3(0.0f, 1.6f, 3.5f), glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
 
     Params params{};
-    params.resolution = glm::vec2(WIDTH, HEIGHT);
+    params.resolution = glm::vec2(width, height);
     params.time       = args.time;
     params.mode       = args.mode;
     params.knob       = args.knob;
@@ -141,7 +149,7 @@ int main(int argc, char** argv) {
     params.eye        = glm::vec4(cam.eye(), 1.0f);
     params.view       = cam.view();
     params.proj       = perspectiveReversedZ(glm::radians(FOV_DEG),
-                                             static_cast<float>(WIDTH) / static_cast<float>(HEIGHT),
+                                             static_cast<float>(width) / static_cast<float>(height),
                                              NEAR, FAR);
 
     // The aim ring, drag line and stroke lines are a debug overlay, off until F3
@@ -157,8 +165,19 @@ int main(int argc, char** argv) {
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    bindStorage(dev, descs.set, strokeBuffer);
-    // Frames are submitted and waited for one at a time, so the buffer is never in use here.
+    bindStorage(dev, descs.set, 0, strokeBuffer);
+
+    // The stroke grid (strokes.glsl's binned walk), rebuilt on the CPU whenever the strokes
+    // change. --opt binning=0 keeps the header only, so the shader walks every stroke.
+    bool  binning  = !(args.options.count("binning") && args.options.at("binning") == "0");
+    float cellSize = args.options.count("cell") ? std::stof(args.options.at("cell")) : CELL_SIZE;
+    std::vector<glm::vec2> traySizes;
+    for (const Surface& s : roomData.surfaces) traySizes.push_back(s.traySize);
+    Buffer    gridBuffer = createBuffer(dev, 1 << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    GridStats gridStats{};
+    bindStorage(dev, descs.set, 1, gridBuffer);
+
+    // Frames are submitted and waited for one at a time, so neither buffer is in use here.
     auto uploadStrokes = [&] {
       StrokeHeader header{};
       header.count = static_cast<std::uint32_t>(strokes.size());
@@ -166,6 +185,16 @@ int main(int argc, char** argv) {
       std::memcpy(bytes, &header, sizeof(header));
       if (!strokes.empty())
         std::memcpy(bytes + sizeof(header), strokes.data(), strokes.size() * sizeof(Stroke));
+
+      std::vector<std::uint32_t> grid = buildStrokeGrid(strokes, traySizes, cellSize, binning, &gridStats);
+      VkDeviceSize               need = grid.size() * sizeof(std::uint32_t);
+      if (need > gridBuffer.size) {
+        vkDeviceWaitIdle(dev.device);
+        destroyBuffer(dev, gridBuffer);
+        gridBuffer = createBuffer(dev, std::max(need, 2 * gridBuffer.size), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        bindStorage(dev, descs.set, 1, gridBuffer);
+      }
+      std::memcpy(gridBuffer.mapped, grid.data(), need);
     };
     uploadStrokes();
 
@@ -215,7 +244,13 @@ int main(int argc, char** argv) {
                 << " at tray (" << startAim.x << ", " << startAim.y << ") m\n";
     std::cout << label("strokes") << strokes.size() << " loaded"
               << (showAim ? ", overlay on" : "") << "\n";
-    std::cout << label("resolution") << WIDTH << "x" << HEIGHT << ", vsync off (offscreen)\n";
+    if (binning)
+      std::cout << label("stroke grid") << cellSize << " m cells: " << gridStats.cells << " cells, "
+                << std::setprecision(1) << gridStats.meanPerCell << " strokes a cell on average, "
+                << gridStats.maxPerCell << " at most\n" << std::setprecision(3);
+    else
+      std::cout << label("stroke grid") << "off: every pixel walks every stroke on its surface\n";
+    std::cout << label("resolution") << width << "x" << height << ", vsync off (offscreen)\n";
     printPassTable(timer);
 
     if (!args.save.empty()) {
@@ -317,6 +352,7 @@ int main(int argc, char** argv) {
       printPassTable(timer);
     }
 
+    destroyBuffer(dev, gridBuffer);
     destroyBuffer(dev, strokeBuffer);
     destroyPassTimer(dev, timer);
     destroyMesh(dev, room);
