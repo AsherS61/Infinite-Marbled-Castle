@@ -10,6 +10,45 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 - **Integration point between the engine (Ashi, Person A) and Mixwell (Tawan, Person B):** `vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)` in `shaders/marble.glsl`. Tray UV is in metres on the unrolled surface. The strokes come from `shaders/strokes.glsl` (engine-owned): `drawSurface()`, `strokeCount()`, `strokeAt(i)`, `struct Stroke` (32 bytes, mirrors `src/utils/Stroke.h`).
 - **Git:** IMC is a submodule of `../` (the ComputerGraphics repo). Commit freely; always ask before `git push`.
 
+## Status (end of 2026-10-25)
+
+Two Claude sessions work in parallel:
+- **Engine:** branch `skeleton`, in this folder.
+- **Mixwell:** branch `mixwell`, a worktree at `../mixwell`.
+
+The user commits and merges; the sessions never commit. `README.md` has every flag and the full API.
+
+**Built:**
+- **Room:** a first-person test room (floor, flat walls, a curved wall) with a crosshair.
+- **Strokes:** each mouse drag becomes a stroke, stored in a GPU stroke buffer.
+- **Marbling:** Mixwell `marble()`, with a configurable brush step (`--knobf`).
+- **GPU timing:** per-pass timestamps.
+- **Stroke binning:** per-surface grid. It's exact, but measured at most 1.16x faster, because dense scenes are dominated by the work of in-reach strokes.
+- **Bake atlas:** with exact incremental per-tile re-bake.
+- **Methods:** direct / baked / hybrid / select. Select's engine side is done; the Mixwell session is writing its `marble()` branch.
+- **Accumulation reference:** `--opt accumulate`.
+
+**Key results** (6650 XT, 720p, 4 spp):
+- **back-1000, default view:**
+
+  | Method | Room pass | PSNR vs truth |
+  | :- | :- | :- |
+  | direct | 24.7 ms | 26.5 dB |
+  | baked | 0.07 ms | 27.9 dB |
+  | hybrid | 0.2–1.0 ms | 34.4 dB |
+
+  Hybrid cost tracks the recent window, not the total stroke count.
+- **Full re-bake:** about 249 ms for back-1000.
+- **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
+
+**Next:**
+- Select quality/cost table, using accumulate truth.
+- A per-frame bake tile budget (big re-bakes currently stall one frame).
+- Tighter atlas packing (about 45% wasted).
+- The sphere surface.
+
+**Caution:** a 64-spp single-frame close-up render of 1,000 strokes caused amdgpu ring timeouts. Keep each frame at ≤16 spp; use `--opt accumulate` for references.
+
 ## Team
 
 - **Tawan Jitroongruangnij** (Day): owns the shared proposal Google Doc

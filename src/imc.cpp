@@ -4,6 +4,7 @@
 #include "core/Sampler.h"
 #include "core/Timer.h"
 #include "utils/BakeAtlas.h"
+#include "utils/Color.h"
 #include "utils/Stroke.h"
 #include "utils/StrokeGrid.h"
 #include "utils/image.h"
@@ -36,7 +37,10 @@ static constexpr float         BAKE_MARGIN   = 0.5f;    // metres baked around e
 static constexpr std::uint32_t BAKE_MAX_SIDE = 8192;    // atlas width limit, texels
 static constexpr std::uint32_t HYBRID_RECENT = 8;       // hybrid: strokes kept direct (--opt recent=)
 
-static const char* METHOD_NAMES[3] = { "direct", "baked", "hybrid" };
+static const char* METHOD_NAMES[METHOD_COUNT] = { "direct", "baked", "hybrid", "select" };
+
+static constexpr std::uint32_t MARBLE_DEFAULT_GRID    = 2;  // marble()'s n x n grid when knob = 0
+static constexpr std::uint32_t MARBLE_HYBRID_MAX_GRID = 4;  // MW_HYBRID_MAX_GRID: hybrid/select cap
 
 static constexpr std::uint32_t TIMED_PASSES  = 8;
 static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass (--opt frames=)
@@ -228,8 +232,9 @@ int main(int argc, char** argv) {
     std::uint32_t method = METHOD_DIRECT;
     if (args.options.count("method")) {
       std::string name = args.options.at("method");
-      while (method < 3 && name != METHOD_NAMES[method]) ++method;
-      if (method == 3) throw std::runtime_error("--opt method= takes direct, baked or hybrid, not " + name);
+      while (method < METHOD_COUNT && name != METHOD_NAMES[method]) ++method;
+      if (method == METHOD_COUNT)
+        throw std::runtime_error("--opt method= takes direct, baked, hybrid or select, not " + name);
     }
     std::uint32_t recent = args.options.count("recent") ? std::stoul(args.options.at("recent")) : HYBRID_RECENT;
     bool          rebakeAll  = args.options.count("rebake") && args.options.at("rebake") == "all";
@@ -251,15 +256,16 @@ int main(int argc, char** argv) {
       for (std::uint32_t i = index; i < baked; ++i) markStroke(atlasLayout, strokes[i], reach(strokes[i]), tiles);
       baked = index;
     };
-    // After the strokes change: baked shows everything; hybrid re-bakes once more than
-    // `recent` strokes are waiting; direct leaves the bake alone.
+    // After the strokes change: baked shows everything; hybrid and select re-bake once more
+    // than `recent` strokes are waiting; direct leaves the bake alone.
+    auto usesRecent = [&] { return method == METHOD_HYBRID || method == METHOD_SELECT; };
     auto bakePolicy = [&] {
       auto count = static_cast<std::uint32_t>(strokes.size());
       if (method == METHOD_BAKED) setBaked(count);
-      if (method == METHOD_HYBRID && count - baked > recent) setBaked(count);
+      if (usesRecent() && count - baked > recent) setBaked(count);
     };
     if (method == METHOD_BAKED) setBaked(static_cast<std::uint32_t>(strokes.size()));
-    if (method == METHOD_HYBRID)
+    if (usesRecent())
       setBaked(static_cast<std::uint32_t>(strokes.size()) - std::min<std::uint32_t>(recent, strokes.size()));
 
     // Frames are submitted and waited for one at a time, so neither buffer is in use here.
@@ -348,6 +354,37 @@ int main(int argc, char** argv) {
     std::vector<std::uint8_t> rgba = renderOnce(dev, target, uniform, params, record);
     readPassTimer(dev, timer);
 
+    // --opt accumulate=N: a reference image from N short frames instead of one long one (a
+    // single many-sample frame can run long enough for the driver to reset the GPU). Each
+    // frame shifts the whole image by a sub-stratum offset, so marble()'s n x n grid lands on
+    // jittered points inside its strata; the average is a jittered stratified box filter over
+    // each pixel with N * n * n samples. Averaged in linear light.
+    if (args.options.count("accumulate")) {
+      std::uint32_t frames = std::stoul(args.options.at("accumulate"));
+      std::uint32_t grid   = args.knob ? args.knob : MARBLE_DEFAULT_GRID;
+      if (usesRecent()) grid = std::min(grid, MARBLE_HYBRID_MAX_GRID);
+      Stopwatch     watch;
+      std::vector<double> sum(std::size_t(width) * height * 3, 0.0);
+      glm::mat4           proj = params.proj;
+      for (std::uint32_t i = 0; i < frames; ++i) {
+        // R2 low-discrepancy sequence in [0, 1)^2, centred on the stratum.
+        glm::dvec2 r = glm::fract(glm::dvec2(0.5) + double(i) * glm::dvec2(0.7548776662466927, 0.5698402909980532));
+        glm::dvec2 o = (r - 0.5) / double(grid);  // pixels
+        Params     p = params;
+        p.proj[2][0] = proj[2][0] - static_cast<float>(2.0 * o.x / width);
+        p.proj[2][1] = proj[2][1] - static_cast<float>(2.0 * o.y / height);
+        std::vector<std::uint8_t> frame = renderOnce(dev, target, uniform, p, record);
+        for (std::size_t px = 0; px < std::size_t(width) * height; ++px)
+          for (int c = 0; c < 3; ++c) sum[3 * px + c] += byteToLinear(frame[4 * px + c]);
+      }
+      for (std::size_t px = 0; px < std::size_t(width) * height; ++px)
+        for (int c = 0; c < 3; ++c)
+          rgba[4 * px + c] = static_cast<std::uint8_t>(toByte(linearToSrgb(sum[3 * px + c] / frames)));
+      std::cout << label("accumulated") << frames << " frames x " << grid * grid << " samples = "
+                << frames * grid * grid << " samples a pixel in " << std::fixed << std::setprecision(1)
+                << watch.ms() / 1000.0 << " s" << std::endl;
+    }
+
     // --opt bakecheck=1: move the bake boundary over the strokes not yet baked, re-baking only
     // their tiles, then re-bake everything, and compare the two atlases byte for byte.
     if (args.options.count("bakecheck")) {
@@ -397,7 +434,7 @@ int main(int argc, char** argv) {
               << atlasLayout.texelsPerMetre << " texels/m, "
               << atlasLayout.width * double(atlasLayout.height) * 4.0 * 4.0 / 3.0 / (1 << 20)
               << " MB with mips), " << baked << " of " << strokes.size() << " strokes baked"
-              << (method == METHOD_HYBRID ? ", " + std::to_string(recent) + " kept direct" : "")
+              << (usesRecent() ? ", " + std::to_string(recent) + " kept direct" : "")
               << "\n" << std::setprecision(3);
     std::cout << label("resolution") << width << "x" << height << ", vsync off (offscreen)\n";
     printPassTable(timer);
@@ -419,7 +456,7 @@ int main(int argc, char** argv) {
                         "left-drag on a surface adds a stroke; Backspace undoes, Delete clears,\n"
                         "F5 saves them to report/strokes.txt\n"
                         "F3 shows the aim ring, the drag and the strokes\n"
-                        "M cycles direct / baked / hybrid, B bakes every stroke now";
+                        "M cycles direct / baked / hybrid / select, B bakes every stroke now";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, crossProg);
@@ -433,7 +470,7 @@ int main(int argc, char** argv) {
           showAim = !showAim;
           std::cout << label("overlay") << (showAim ? "on" : "off") << std::endl;
         } else if (key == GLFW_KEY_M) {
-          method = (method + 1) % 3;
+          method = (method + 1) % METHOD_COUNT;
           bakePolicy();
           uploadStrokes();
           std::cout << label("method") << METHOD_NAMES[method] << ", " << baked << " of "

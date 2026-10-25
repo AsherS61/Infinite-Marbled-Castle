@@ -8,6 +8,7 @@
 //   bakeCovers(trayUV)            the bake for drawSurface() has this point (a filter's
 //                                 width inside the region's edge)
 //   sampleBake(trayUV, dx, dy)    linear RGB, filtered over the footprint dx, dy (tray metres)
+//   bakeTexelMetres()             edge of one bake texel on drawSurface()'s tray, metres
 
 #include <params.glsl>
 #include <strokes.glsl>
@@ -25,6 +26,11 @@ bool bakeCovers(vec2 trayUV) {
   vec2    edge  = BAKE_EDGE_TEXELS / (b.map.xy * strokeBuffer.atlasSize);  // metres
   return all(greaterThanEqual(trayUV, b.covers.xy + edge)) &&
          all(lessThanEqual(trayUV, b.covers.zw - edge));
+}
+
+float bakeTexelMetres() {
+  vec2 texel = 1.0 / (strokeBuffer.bake[drawSurface()].map.xy * strokeBuffer.atlasSize);
+  return max(texel.x, texel.y);
 }
 
 vec3 sampleBake(vec2 trayUV, vec2 dUVdx, vec2 dUVdy) {
