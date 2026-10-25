@@ -31,6 +31,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--save f.png` | write the first frame to a PNG |
 | `--mode m` | start in debug mode m (see keys) |
 | `--time T` | freeze shader time at T |
+| `--knob n` | Mixwell samples a pixel: an n x n grid (0 = default 2 x 2, max 16). Reserved for `marble()` |
 | `--opt strokes=f.txt` | load strokes from a file (the format F5 writes) |
 | `--opt overlay=1` | start with the F3 overlay on |
 
@@ -113,5 +114,7 @@ Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r ext
   - a first-person camera
   - `arcWall()`
   - a warning when validation layers are missing
+- `shaders/mixwell_brush.glsl`, and the brush maths ported in `reference/mixwell_ref.py`: from the Mixwell release, MIT, (c) 2026 Doug L. James and Ethan James, github.com/dougjam/mixwell-2026 @ cd55250. The SPDX header is kept in the GLSL file.
+- lowbias32 integer hash (in `shaders/mixwell_paint.glsl`): Chris Wellons, hash-prospector (public domain).
 - stb_image / stb_image_write: public domain / MIT (`external/stb-LICENSE.txt`).
 - AI use: the W1 skeleton (framework adaptation, room, camera, placeholder shader) was written with Claude Code. Every step was built and checked by rendering headless screenshots of each debug mode.

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -56,8 +57,11 @@ void writePng(const std::string& path,
               std::uint32_t width,
               std::uint32_t height)
 {
-  stbi_write_png(path.c_str(), static_cast<int>(width), static_cast<int>(height), 4, rgba.data(),
-                 static_cast<int>(width) * 4);
+  std::filesystem::path parent = std::filesystem::path(path).parent_path();
+  if (!parent.empty()) std::filesystem::create_directories(parent);
+  if (stbi_write_png(path.c_str(), static_cast<int>(width), static_cast<int>(height), 4, rgba.data(),
+                     static_cast<int>(width) * 4) == 0)
+    throw std::runtime_error("could not write " + path);
 }
 
 void writePng(const std::string& path, const Image& image) {

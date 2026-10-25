@@ -7,7 +7,7 @@ layout(set = 0, binding = 0) uniform Params {
   uint  mode;
   vec4  light;
   vec4  eye;
-  uint  knob;
+  uint  knob;      // reserved for marble(): n x n samples a pixel (0 = its default)
   float knobf;
   vec2  texSize;
   mat4  model;
