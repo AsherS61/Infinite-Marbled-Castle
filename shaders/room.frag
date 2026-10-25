@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include <params.glsl>
+#include <strokes.glsl>
 #include <marble.glsl>
 
 layout(location = 0) in vec3 inWorld;
@@ -9,11 +10,6 @@ layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUV;
 
 layout(location = 0) out vec4 outColor;
-
-// Which surface of the room this draw is (floor 0, then walls in build order).
-layout(push_constant) uniform Surface {
-  uint id;
-} surface;
 
 const float AIM_RADIUS = 0.08;  // metres
 const float AIM_WIDTH  = 0.012; // metres
@@ -25,18 +21,34 @@ float segmentDistance(vec2 p, vec2 a, vec2 b) {
   return length(p - (a + t * ab));
 }
 
-// Coverage of the aim ring and, while the mouse is held, the drag line, on this surface.
-float aimMarks(vec2 uv, float pixel) {
+// u.aim.w flags, as in src/utils/Params.h.
+const uint AIM_HIT  = 1u;
+const uint AIM_HELD = 2u;
+const uint AIM_SHOW = 4u;
+
+float lineCoverage(float distance, float pixel) {
+  return 1.0 - smoothstep(AIM_WIDTH, AIM_WIDTH + pixel, distance);
+}
+
+// F3 overlay on this surface: the aim ring, the drag in progress (orange) and every
+// recorded stroke (blue). x = drag/aim coverage, y = recorded-stroke coverage.
+vec2 overlayMarks(vec2 uv, float pixel) {
   uint flags = uint(u.aim.w);
-  float marks = 0.0;
-  if ((flags & 1u) != 0u && uint(u.aim.z) == surface.id) {
-    float ring = abs(length(uv - u.aim.xy) - AIM_RADIUS);
-    marks = max(marks, 1.0 - smoothstep(AIM_WIDTH, AIM_WIDTH + pixel, ring));
-  }
+  vec2 marks = vec2(0.0);
+  if ((flags & AIM_SHOW) == 0u) return marks;
+
+  uint here = drawSurface();
+  if ((flags & AIM_HIT) != 0u && uint(u.aim.z) == here)
+    marks.x = max(marks.x, lineCoverage(abs(length(uv - u.aim.xy) - AIM_RADIUS), pixel));
   // The line only makes sense while both ends are on this surface's tray.
-  if ((flags & 3u) == 3u && uint(u.dragFrom.z) == surface.id && uint(u.aim.z) == surface.id) {
-    float line = segmentDistance(uv, u.dragFrom.xy, u.aim.xy);
-    marks = max(marks, 1.0 - smoothstep(AIM_WIDTH, AIM_WIDTH + pixel, line));
+  if ((flags & (AIM_HIT | AIM_HELD)) == (AIM_HIT | AIM_HELD) && uint(u.dragFrom.z) == here &&
+      uint(u.aim.z) == here)
+    marks.x = max(marks.x, lineCoverage(segmentDistance(uv, u.dragFrom.xy, u.aim.xy), pixel));
+
+  for (uint i = 0u; i < strokeCount(); ++i) {
+    Stroke s = strokeAt(i);
+    if (s.surface != here) continue;
+    marks.y = max(marks.y, lineCoverage(segmentDistance(uv, s.a, s.b), pixel));
   }
   return marks;
 }
@@ -77,6 +89,8 @@ void main() {
   }
 
   float pixel = max(length(dx), length(dy));
-  col = mix(col, vec3(1.0, 0.35, 0.1), aimMarks(inUV, pixel));
+  vec2  marks = overlayMarks(inUV, pixel);
+  col = mix(col, vec3(0.15, 0.45, 1.0), marks.y);
+  col = mix(col, vec3(1.0, 0.35, 0.1), marks.x);
   outColor = vec4(col, 1.0);
 }
