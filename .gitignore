@@ -20,6 +20,7 @@ CMakeUserPresets.json
 
 # Build output, downloaded headers, local screenshots
 build/
+build-*/
 external/stb/*.h
 *.o
 *.spv

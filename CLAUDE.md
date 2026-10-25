@@ -7,7 +7,7 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 - **Build and run:** `make imc` (Release). `make imc TYPE=Debug` turns on validation.
 - **Check headless:** `./build/imc --headless --save report/x.png --mode 0..3`, then look at the PNG.
 - **Framework:** copied from the user's `../Lab08-Textures` lab code. It's a function-style Vulkan wrapper in `src/core` (`createX` / `destroyX`), and the frame loop is `runWindow` + `FrameHooks` in `src/core/Frame.h`. `Params.h` must stay byte-identical with `shaders/params.glsl`.
-- **Integration point between the engine (Ashi, Person A) and Mixwell (Tawan, Person B):** `vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)` in `shaders/marble.glsl`. Tray UV is in metres on the unrolled surface.
+- **Integration point between the engine (Ashi, Person A) and Mixwell (Tawan, Person B):** `vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)` in `shaders/marble.glsl`. Tray UV is in metres on the unrolled surface. The strokes come from `shaders/strokes.glsl` (engine-owned): `drawSurface()`, `strokeCount()`, `strokeAt(i)`, `struct Stroke` (32 bytes, mirrors `src/utils/Stroke.h`).
 - **Git:** IMC is a submodule of `../` (the ComputerGraphics repo). Commit freely; always ask before `git push`.
 
 ## Team

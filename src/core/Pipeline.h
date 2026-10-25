@@ -10,6 +10,9 @@
 
 inline constexpr std::uint32_t TEXTURE_SLOTS = 3;
 
+// Binding of the one storage buffer every set has, after the uniform and the textures.
+inline constexpr std::uint32_t STORAGE_BINDING = 1 + TEXTURE_SLOTS;
+
 struct Descriptors {
   VkDescriptorSetLayout        layout = VK_NULL_HANDLE;
   VkDescriptorPool             pool   = VK_NULL_HANDLE;
@@ -17,6 +20,7 @@ struct Descriptors {
   VkDescriptorSet              set    = VK_NULL_HANDLE;
   Texture                      dummy;
   VkSampler                    dummySampler = VK_NULL_HANDLE;
+  Buffer                       dummyStorage;
 };
 
 Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uint32_t setCount = 1);
@@ -26,6 +30,8 @@ void bindTexture(const Device& dev, VkDescriptorSet set, std::uint32_t slot, VkI
                  VkSampler sampler);
 
 void bindUniform(const Device& dev, VkDescriptorSet set, const Buffer& uniform);
+
+void bindStorage(const Device& dev, VkDescriptorSet set, const Buffer& storage);
 
 VkPipelineLayout createPipelineLayout(const Device& dev, const Descriptors& descs,
                                       std::uint32_t pushSize = 0);
