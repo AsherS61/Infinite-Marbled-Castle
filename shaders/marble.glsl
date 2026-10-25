@@ -12,13 +12,23 @@
 #include <strokes.glsl>
 #include <mixwell_brush.glsl>
 #include <mixwell_paint.glsl>
+#include <mixwell_segment.glsl>
 
 const int MW_COMB_PASSES = 4;  // nearby tines summed per point by rdNonpareil
 const int MW_DEFAULT_GRID = 2; // samples per pixel = grid * grid
 
+// Adaptive step of the segment brush's integrator, as a fraction of max(r, R).
+float mwBrushStep() {
+#ifdef PARAMS_GLSL_INCLUDED
+  // --knobf x > 0 overrides it for experiments; larger is faster and less exact.
+  if (u.knobf > 0.0) return u.knobf;
+#endif
+  return MW_BRUSH_STEP;
+}
+
 // Reverse drift of one stroke at p. Line and comb strokes are infinite, through a along b - a.
 vec2 mwReverseDrift(Stroke s, vec2 p) {
-  if (s.brush == BRUSH_SEGMENT) return rdSegment(p, s.r, s.a, s.b);
+  if (s.brush == BRUSH_SEGMENT) return mwRdSegment(p, s.r, s.a, s.b, mwBrushStep());
   if (s.brush == BRUSH_LINE) return rdLine(p - s.a, s.r, s.b - s.a);
   return rdNonpareil(p - s.a, s.r, s.b - s.a, s.extra, MW_COMB_PASSES);
 }

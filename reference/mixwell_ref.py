@@ -328,6 +328,8 @@ def main():
     ap.add_argument("--surface", type=int, default=1, help="whose tray (1 = back wall)")
     ap.add_argument("--region", type=float, nargs=4, default=[0, 0, 8, 4],
                     metavar=("U0", "V0", "U1", "V1"), help="tray rectangle, metres")
+    ap.add_argument("--step", type=float, default=0.10,
+                    help="segment integrator step (marble.glsl MW_BRUSH_STEP / --knobf)")
     ap.add_argument("--ppm", type=float, default=100.0, help="pixels per metre")
     ap.add_argument("--ss", type=int, default=8, help="ss x ss samples per pixel")
     ap.add_argument("--jobs", type=int, default=None, help="worker processes")
@@ -335,7 +337,7 @@ def main():
     a = ap.parse_args()
 
     strokes = load_strokes(a.strokes, a.surface)
-    col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs)
+    col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs, step=a.step)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     Image.fromarray(to_png8(encode_srgb(col))).save(a.out)
     print(f"{len(strokes)} strokes, {col.shape[1]}x{col.shape[0]} px, {a.ss * a.ss} spp -> {a.out}")
