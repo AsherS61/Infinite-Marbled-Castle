@@ -1,5 +1,6 @@
 #include "core/Frame.h"
 #include "core/Geometry.h"
+#include "core/PassTimer.h"
 #include "core/Timer.h"
 #include "utils/image.h"
 
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 static constexpr float ROOM     = 8.0f;  // floor is ROOM x ROOM metres, centred on the origin
@@ -17,6 +19,10 @@ static constexpr float FAR      = 100.0f;
 static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 
 static constexpr float PI = 3.14159265358979f;
+
+static constexpr std::uint32_t TIMED_PASSES  = 8;
+static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass
+static constexpr double        TITLE_EVERY_MS = 500.0;
 
 // One surface of the room: a run of the room mesh's indices with its own tray uv.
 struct Surface {
@@ -61,6 +67,23 @@ static Room buildRoom() {
 
 // What the crosshair points at: the ray through the centre of the screen.
 // Returns (tray uv, surface id, AIM_HIT), or all zeros when it points at the sky.
+static void printPassTable(const PassTimer& timer) {
+  std::cout << label("gpu passes") << "ms per pass over the last " << timer.window << " frames\n"
+            << indent() << "pass          median      p99\n";
+  for (const PassStats& p : passStats(timer))
+    std::cout << indent() << std::left << std::setw(12) << p.name << std::right << std::setw(8)
+              << p.medianMs << " " << std::setw(8) << p.p99Ms << "\n";
+  std::cout << std::flush;
+}
+
+static std::string passTitle(const PassTimer& timer) {
+  std::ostringstream title;
+  title << std::fixed << std::setprecision(3) << "Infinite Marbled Castle";
+  for (const PassStats& p : passStats(timer))
+    title << "  |  " << p.name << " " << p.medianMs << " ms (p99 " << p.p99Ms << ")";
+  return title.str();
+}
+
 static glm::vec4 aimAt(const Room& room, const FlyCamera& cam) {
   RayHit hit{};
   if (!raycast(room.mesh, cam.eye(), cam.forward(), hit)) return glm::vec4(0.0f);
@@ -121,22 +144,41 @@ int main(int argc, char** argv) {
     glm::vec4 startAim = aimAt(roomData, cam);
     params.aim         = showAim ? startAim : glm::vec4(0.0f);
 
-    auto record = [&](VkCommandBuffer cmd, const Params&) {
+    // Every pass gets a GPU timestamp pair; "frame" spans all of them.
+    PassTimer timer  = createPassTimer(dev, TIMED_PASSES);
+    auto      record = [&](VkCommandBuffer cmd, const Params&) {
+      resetPassTimer(cmd, timer);
+      std::uint32_t frame = beginTimed(cmd, timer, "frame");
       beginPass(cmd, pass);
+
+      std::uint32_t t = beginTimed(cmd, timer, "room");
       bindProgram(cmd, roomProg, descs.set);
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(s), &s);
         drawMeshRange(cmd, room, roomData.surfaces[s].firstIndex, roomData.surfaces[s].indexCount);
       }
+      endTimed(cmd, timer, t);
+
+      t = beginTimed(cmd, timer, "overlay");
       bindProgram(cmd, crossProg, descs.set);
       drawFullscreen(cmd);
+      endTimed(cmd, timer, t);
+
       endPass(cmd);
+      endTimed(cmd, timer, frame);
     };
 
     std::vector<std::uint8_t> rgba = renderOnce(dev, target, uniform, params, record);
-    Timing timing = timePass(dev, WARMUP_FRAMES, MEASURED_FRAMES,
-                             [&](VkCommandBuffer cmd) { record(cmd, params); });
+    readPassTimer(dev, timer);
+    timePass(dev, WARMUP_FRAMES, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
+    timer.history.clear();
+    timer.historyNames.clear();
+    timer.pending = false;
+    for (std::uint32_t i = 0; i < TIMED_FRAMES; ++i) {
+      timePass(dev, 0, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
+      readPassTimer(dev, timer);
+    }
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
@@ -146,8 +188,8 @@ int main(int argc, char** argv) {
     if (startAim.w >= AIM_HIT)
       std::cout << label("aim") << roomData.surfaces[static_cast<std::size_t>(startAim.z)].name
                 << " at tray (" << startAim.x << ", " << startAim.y << ") m\n";
-    std::cout << label("gpu time") << timing.medianMs << " ms median, " << timing.p95Ms
-              << " ms p95 at " << WIDTH << "x" << HEIGHT << std::endl;
+    std::cout << label("resolution") << WIDTH << "x" << HEIGHT << ", vsync off (offscreen)\n";
+    printPassTable(timer);
 
     if (!args.save.empty()) {
       writePng(args.save, rgba, target.width, target.height);
@@ -159,10 +201,9 @@ int main(int argc, char** argv) {
 
       FrameHooks hooks{};
       hooks.record    = record;
-      hooks.shaders   = { "room.vert", "room.frag" };
+      hooks.shaders   = { "room.vert", "room.frag", "crosshair.frag" };
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
-      hooks.shaders.push_back("crosshair.frag");
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
                         "left-drag on a surface records a drag, printed on release\n"
                         "F3 shows the aim ring and drag line";
@@ -179,9 +220,17 @@ int main(int argc, char** argv) {
 
       // Left button: press starts a drag at the aimed point, release reports it.
       // This is where Mixwell strokes will be recorded.
-      bool wasDown  = false;
-      bool dragging = false;
+      bool      wasDown  = false;
+      bool      dragging = false;
+      Stopwatch sinceTitle;
       hooks.onFrame = [&](Params& live) {
+        // runWindow waits for each frame's submit, so last frame's timestamps are ready.
+        readPassTimer(dev, timer);
+        if (sinceTitle.ms() >= TITLE_EVERY_MS) {
+          sinceTitle.restart();
+          glfwSetWindowTitle(handle, passTitle(timer).c_str());
+        }
+
         bool      down = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
         glm::vec4 aim  = aimAt(roomData, cam);
         bool      hit  = aim.w == AIM_HIT;
@@ -209,8 +258,10 @@ int main(int argc, char** argv) {
 
       runWindow(dev, win, target, uniform, params, args, hooks);
       destroySwapchain(dev, win);
+      printPassTable(timer);
     }
 
+    destroyPassTimer(dev, timer);
     destroyMesh(dev, room);
     destroyProgram(dev, crossProg);
     destroyProgram(dev, roomProg);

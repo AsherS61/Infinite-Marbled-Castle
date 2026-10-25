@@ -70,6 +70,7 @@ add_library(imccore STATIC
   src/core/Shader.cpp
   src/core/Frame.cpp
   src/core/Timer.cpp
+  src/core/PassTimer.cpp
   src/core/Window.cpp
   src/utils/Args.cpp
   src/utils/utils.cpp

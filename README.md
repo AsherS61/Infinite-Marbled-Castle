@@ -25,7 +25,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 
 | Flag | Meaning |
 | :- | :- |
-| `--headless` | no window: render one frame, print GPU time, exit |
+| `--headless` | no window: render, time 240 frames per pass, print the table, exit |
 | `--save f.png` | write the first frame to a PNG |
 | `--mode m` | start in debug mode m (see keys) |
 | `--time T` | freeze shader time at T |
@@ -50,6 +50,14 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Esc | quit |
 
 Shaders hot-reload on save: edit anything in `shaders/` while the window is open.
+
+### GPU timing
+
+Every pass is wrapped in a pair of GPU timestamps (`src/core/PassTimer.h`), with `frame` spanning all of them.
+- **In the window:** the title bar shows each pass's median and p99 ms over the last 240 frames. The same table is printed when the window closes.
+- **Headless:** `--headless` prints the table directly.
+
+To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src/imc.cpp`.
 
 ## Layout
 
