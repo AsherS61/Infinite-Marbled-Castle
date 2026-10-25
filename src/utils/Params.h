@@ -12,7 +12,7 @@ struct Params {
   std::uint32_t mode  = 0;
   glm::vec4     light{0.0f, 1.0f, 0.0f, 1.0f};
   glm::vec4     eye{0.0f, 0.0f, 3.0f, 1.0f};
-  std::uint32_t knob  = 0;
+  std::uint32_t knob  = 0;     // reserved for marble(): n x n samples a pixel (0 = its default)
   float         knobf = 0.0f;
   glm::vec2     texSize{1.0f};
   glm::mat4     model{1.0f};
