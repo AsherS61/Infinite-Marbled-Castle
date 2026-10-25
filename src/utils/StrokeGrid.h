@@ -18,7 +18,7 @@
 
 inline constexpr float         MIXWELL_MASK_R_FACTOR = 10.0f;   // RDSEGMENT_MASK_R_FACTOR
 inline constexpr float         GRID_PAD              = 1e-3f;   // metres: covers float rounding
-inline constexpr std::uint32_t GRID_MAX_SURFACES     = 8;
+inline constexpr std::uint32_t GRID_MAX_SURFACES     = STROKE_MAX_SURFACES;
 inline constexpr std::uint32_t GRID_MAX_DIM          = 1024;    // cells per axis per surface
 
 // std430 layout of the StrokeGrid buffer, in 32-bit words:

@@ -78,6 +78,7 @@ add_library(imccore STATIC
   src/utils/Mesh.cpp
   src/utils/Stroke.cpp
   src/utils/StrokeGrid.cpp
+  src/utils/BakeAtlas.cpp
 )
 
 target_include_directories(imccore PUBLIC

@@ -1,11 +1,14 @@
 #include "core/Frame.h"
 #include "core/Geometry.h"
 #include "core/PassTimer.h"
+#include "core/Sampler.h"
 #include "core/Timer.h"
+#include "utils/BakeAtlas.h"
 #include "utils/Stroke.h"
 #include "utils/StrokeGrid.h"
 #include "utils/image.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -28,8 +31,15 @@ static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes fro
 static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags are clicks, not strokes
 static constexpr float         CELL_SIZE    = 0.25f;  // metres: stroke grid cell edge (--opt cell=)
 
+static constexpr float         BAKE_RES      = 256.0f;  // bake texels per metre (--opt bakeres=)
+static constexpr float         BAKE_MARGIN   = 0.5f;    // metres baked around each tray
+static constexpr std::uint32_t BAKE_MAX_SIDE = 8192;    // atlas width limit, texels
+static constexpr std::uint32_t HYBRID_RECENT = 8;       // hybrid: strokes kept direct (--opt recent=)
+
+static const char* METHOD_NAMES[3] = { "direct", "baked", "hybrid" };
+
 static constexpr std::uint32_t TIMED_PASSES  = 8;
-static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass
+static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass (--opt frames=)
 static constexpr double        TITLE_EVERY_MS = 500.0;
 
 // One surface of the room: a run of the room mesh's indices with its own tray uv.
@@ -121,7 +131,9 @@ int main(int argc, char** argv) {
     Pass   pass   = createTargetPass(dev, target, Load::Clear, SKY);
 
     Buffer uniform = createBuffer(dev, sizeof(Params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-    Descriptors      descs  = createDescriptors(dev, uniform);
+    // Set 0 draws the room (tex0 = the bake atlas); set 1 draws the bake itself, which must not
+    // see the atlas it renders into, so its tex0 stays the dummy.
+    Descriptors      descs  = createDescriptors(dev, uniform, 2);
     VkPipelineLayout layout = createPipelineLayout(dev, descs, sizeof(std::uint32_t));
 
     PipelineState state{};
@@ -137,7 +149,20 @@ int main(int argc, char** argv) {
     Room    roomData = buildRoom();
     GpuMesh room     = uploadMesh(dev, roomData.mesh);
 
-    FlyCamera cam = FlyCamera::looking(glm::vec3(0.0f, 1.6f, 3.5f), glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
+    // --opt eye=x,y,z / look=x,y,z place the camera (metres), e.g. for close-up comparisons.
+    auto vec3Option = [&](const char* name, glm::vec3 fallback) {
+      if (!args.options.count(name)) return fallback;
+      glm::vec3          v{};
+      std::istringstream in(args.options.at(name));
+      char               c1 = 0, c2 = 0;
+      if (!(in >> v.x >> c1 >> v.y >> c2 >> v.z) || c1 != ',' || c2 != ',')
+        throw std::runtime_error(std::string("--opt ") + name + "= wants x,y,z");
+      return v;
+    };
+    glm::vec3 eye  = vec3Option("eye", glm::vec3(0.0f, 1.6f, 3.5f));
+    glm::vec3 look = vec3Option("look", glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
+    if (glm::length(look - eye) < 1e-6f) throw std::runtime_error("--opt look= must differ from eye");
+    FlyCamera cam = FlyCamera::looking(eye, look);
 
     Params params{};
     params.resolution = glm::vec2(width, height);
@@ -165,7 +190,7 @@ int main(int argc, char** argv) {
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    bindStorage(dev, descs.set, 0, strokeBuffer);
+    for (VkDescriptorSet set : descs.sets) bindStorage(dev, set, 0, strokeBuffer);
 
     // The stroke grid (strokes.glsl's binned walk), rebuilt on the CPU whenever the strokes
     // change. --opt binning=0 keeps the header only, so the shader walks every stroke.
@@ -175,12 +200,82 @@ int main(int argc, char** argv) {
     for (const Surface& s : roomData.surfaces) traySizes.push_back(s.traySize);
     Buffer    gridBuffer = createBuffer(dev, 1 << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     GridStats gridStats{};
-    bindStorage(dev, descs.set, 1, gridBuffer);
+    for (VkDescriptorSet set : descs.sets) bindStorage(dev, set, 1, gridBuffer);
+
+    // The bake: strokes [0, baked) rendered into one mipmapped sRGB atlas, a region per surface.
+    // Moving `baked` re-bakes only the tiles the strokes it crosses can reach (exact).
+    float         bakeRes = args.options.count("bakeres") ? std::stof(args.options.at("bakeres")) : BAKE_RES;
+    std::uint32_t maxSide = std::min(BAKE_MAX_SIDE, dev.props.limits.maxImageDimension2D);
+    BakeAtlas     atlasLayout = packBakeAtlas(traySizes, bakeRes, BAKE_MARGIN, maxSide);
+    if (atlasLayout.height > maxSide)
+      throw std::runtime_error("the bake atlas is taller than " + std::to_string(maxSide) +
+                               " texels; lower --opt bakeres");
+    Texture  atlas    = createRenderTexture(dev, atlasLayout.width, atlasLayout.height,
+                                            VK_FORMAT_R8G8B8A8_SRGB,
+                                            fullMipCount(atlasLayout.width, atlasLayout.height));
+    Pass     bakePass = createPass(dev, { { &atlas, Load::Keep } });
+    Samplers samplers = createSamplers(dev);
+    bindTexture(dev, descs.sets[0], 0, atlas.view, samplers.get(Filter::Aniso16, Wrap::Clamp));
+
+    VertexLayout rectLayout{};
+    rectLayout.binding(0, sizeof(glm::uvec4), VK_VERTEX_INPUT_RATE_INSTANCE)
+              .attr(0, 0, VK_FORMAT_R32G32B32A32_UINT, 0);
+    Program   bakeProg   = createProgram(dev, bakePass, layout, "bake.vert", "bake.frag", rectLayout);
+    BakeTiles tiles      = bakeTiles(atlasLayout);
+    Buffer    rectBuffer = createBuffer(dev, std::max<std::size_t>(tiles.dirty.size(), 1) * sizeof(glm::uvec4),
+                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+
+    std::uint32_t method = METHOD_DIRECT;
+    if (args.options.count("method")) {
+      std::string name = args.options.at("method");
+      while (method < 3 && name != METHOD_NAMES[method]) ++method;
+      if (method == 3) throw std::runtime_error("--opt method= takes direct, baked or hybrid, not " + name);
+    }
+    std::uint32_t recent = args.options.count("recent") ? std::stoul(args.options.at("recent")) : HYBRID_RECENT;
+    bool          rebakeAll  = args.options.count("rebake") && args.options.at("rebake") == "all";
+    std::uint32_t baked      = 0;  // strokes in the atlas once the pending tiles are baked
+    std::uint32_t lastTiles  = 0;  // tiles drawn by the last bake
+    for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);  // base paint
+
+    auto reach = [](const Stroke& s) { return MIXWELL_MASK_R_FACTOR * s.r + GRID_PAD; };
+    // Moves the bake boundary to `target`, marking the tiles of every stroke it crosses.
+    auto setBaked = [&](std::uint32_t target) {
+      target = std::min<std::uint32_t>(target, static_cast<std::uint32_t>(strokes.size()));
+      for (std::uint32_t i = std::min(target, baked); i < std::max(target, baked); ++i)
+        markStroke(atlasLayout, strokes[i], reach(strokes[i]), tiles);
+      baked = target;
+    };
+    // Before a stroke leaves the list: if it is in the bake, the bake has to lose it.
+    auto removing = [&](std::uint32_t index) {
+      if (index >= baked) return;
+      for (std::uint32_t i = index; i < baked; ++i) markStroke(atlasLayout, strokes[i], reach(strokes[i]), tiles);
+      baked = index;
+    };
+    // After the strokes change: baked shows everything; hybrid re-bakes once more than
+    // `recent` strokes are waiting; direct leaves the bake alone.
+    auto bakePolicy = [&] {
+      auto count = static_cast<std::uint32_t>(strokes.size());
+      if (method == METHOD_BAKED) setBaked(count);
+      if (method == METHOD_HYBRID && count - baked > recent) setBaked(count);
+    };
+    if (method == METHOD_BAKED) setBaked(static_cast<std::uint32_t>(strokes.size()));
+    if (method == METHOD_HYBRID)
+      setBaked(static_cast<std::uint32_t>(strokes.size()) - std::min<std::uint32_t>(recent, strokes.size()));
 
     // Frames are submitted and waited for one at a time, so neither buffer is in use here.
     auto uploadStrokes = [&] {
       StrokeHeader header{};
-      header.count = static_cast<std::uint32_t>(strokes.size());
+      header.count     = static_cast<std::uint32_t>(strokes.size());
+      header.baked     = baked;
+      header.method    = method;
+      header.atlasSize = glm::vec2(atlasLayout.width, atlasLayout.height);
+      for (std::size_t s = 0; s < atlasLayout.regions.size(); ++s) {
+        const BakeRegion& r    = atlasLayout.regions[s];
+        glm::vec2         size = header.atlasSize;
+        float             tpm  = atlasLayout.texelsPerMetre;
+        header.bake[s].map     = glm::vec4(glm::vec2(tpm) / size, (glm::vec2(r.origin) - r.trayMin * tpm) / size);
+        header.bake[s].covers  = glm::vec4(r.trayMin, r.trayMax);
+      }
       auto* bytes  = static_cast<std::uint8_t*>(strokeBuffer.mapped);
       std::memcpy(bytes, &header, sizeof(header));
       if (!strokes.empty())
@@ -192,7 +287,7 @@ int main(int argc, char** argv) {
         vkDeviceWaitIdle(dev.device);
         destroyBuffer(dev, gridBuffer);
         gridBuffer = createBuffer(dev, std::max(need, 2 * gridBuffer.size), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        bindStorage(dev, descs.set, 1, gridBuffer);
+        for (VkDescriptorSet set : descs.sets) bindStorage(dev, set, 1, gridBuffer);
       }
       std::memcpy(gridBuffer.mapped, grid.data(), need);
     };
@@ -203,6 +298,33 @@ int main(int argc, char** argv) {
     auto      record = [&](VkCommandBuffer cmd, const Params&) {
       resetPassTimer(cmd, timer);
       std::uint32_t frame = beginTimed(cmd, timer, "frame");
+
+      if (rebakeAll)
+        for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
+      if (std::find(tiles.dirty.begin(), tiles.dirty.end(), true) != tiles.dirty.end()) {
+        std::uint32_t t = beginTimed(cmd, timer, "bake");
+        beginPass(cmd, bakePass);
+        bindProgram(cmd, bakeProg, descs.sets[1]);
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &rectBuffer.handle, &zero);
+        auto*         rects = static_cast<glm::uvec4*>(rectBuffer.mapped);
+        std::uint32_t drawn = 0;
+        for (std::uint32_t s = 0; s < traySizes.size(); ++s) {
+          std::vector<glm::uvec4> mine = dirtyRects(atlasLayout, tiles, s);
+          if (mine.empty()) continue;
+          std::copy(mine.begin(), mine.end(), rects + drawn);
+          vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                             sizeof(s), &s);
+          vkCmdDraw(cmd, 6, static_cast<std::uint32_t>(mine.size()), 0, drawn);
+          drawn += static_cast<std::uint32_t>(mine.size());
+        }
+        endPass(cmd);
+        generateMips(cmd, atlas);
+        endTimed(cmd, timer, t);
+        std::fill(tiles.dirty.begin(), tiles.dirty.end(), false);
+        lastTiles = drawn;
+      }
+
       beginPass(cmd, pass);
 
       std::uint32_t t = beginTimed(cmd, timer, "room");
@@ -225,11 +347,31 @@ int main(int argc, char** argv) {
 
     std::vector<std::uint8_t> rgba = renderOnce(dev, target, uniform, params, record);
     readPassTimer(dev, timer);
+
+    // --opt bakecheck=1: move the bake boundary over the strokes not yet baked, re-baking only
+    // their tiles, then re-bake everything, and compare the two atlases byte for byte.
+    if (args.options.count("bakecheck")) {
+      std::uint32_t from = baked;
+      setBaked(static_cast<std::uint32_t>(strokes.size()));
+      uploadStrokes();
+      renderOnce(dev, target, uniform, params, record);
+      std::uint32_t             partial = lastTiles;
+      std::vector<std::uint8_t> stepped = readTextureBytes(dev, atlas, 0);
+      for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
+      renderOnce(dev, target, uniform, params, record);
+      std::vector<std::uint8_t> full = readTextureBytes(dev, atlas, 0);
+      std::size_t               differ = 0;
+      for (std::size_t i = 0; i < full.size(); ++i) differ += full[i] != stepped[i];
+      std::cout << label("bake check") << "baked " << from << " -> " << baked << " re-baked "
+                << partial << " of " << lastTiles << " tiles; " << differ
+                << " atlas bytes differ from a full bake " << (differ ? "FAIL" : "PASS") << std::endl;
+    }
     timePass(dev, WARMUP_FRAMES, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
     timer.history.clear();
     timer.historyNames.clear();
     timer.pending = false;
-    for (std::uint32_t i = 0; i < TIMED_FRAMES; ++i) {
+    std::uint32_t timedFrames = args.options.count("frames") ? std::stoul(args.options.at("frames")) : TIMED_FRAMES;
+    for (std::uint32_t i = 0; i < timedFrames; ++i) {
       timePass(dev, 0, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
       readPassTimer(dev, timer);
     }
@@ -250,6 +392,13 @@ int main(int argc, char** argv) {
                 << gridStats.maxPerCell << " at most\n" << std::setprecision(3);
     else
       std::cout << label("stroke grid") << "off: every pixel walks every stroke on its surface\n";
+    std::cout << label("bake") << METHOD_NAMES[method] << ", atlas " << atlasLayout.width << "x"
+              << atlasLayout.height << " (" << std::setprecision(0)
+              << atlasLayout.texelsPerMetre << " texels/m, "
+              << atlasLayout.width * double(atlasLayout.height) * 4.0 * 4.0 / 3.0 / (1 << 20)
+              << " MB with mips), " << baked << " of " << strokes.size() << " strokes baked"
+              << (method == METHOD_HYBRID ? ", " + std::to_string(recent) + " kept direct" : "")
+              << "\n" << std::setprecision(3);
     std::cout << label("resolution") << width << "x" << height << ", vsync off (offscreen)\n";
     printPassTable(timer);
 
@@ -263,27 +412,44 @@ int main(int argc, char** argv) {
 
       FrameHooks hooks{};
       hooks.record    = record;
-      hooks.shaders   = { "room.vert", "room.frag", "crosshair.frag" };
+      hooks.shaders   = { "room.vert", "room.frag", "crosshair.frag", "bake.vert", "bake.frag" };
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
                         "left-drag on a surface adds a stroke; Backspace undoes, Delete clears,\n"
                         "F5 saves them to report/strokes.txt\n"
-                        "F3 shows the aim ring, the drag and the strokes";
+                        "F3 shows the aim ring, the drag and the strokes\n"
+                        "M cycles direct / baked / hybrid, B bakes every stroke now";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, crossProg);
+        reloadProgram(dev, bakeProg);
+        // The marbling code may have changed: bake everything again.
+        for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
       };
 
       hooks.onKey = [&](int key, Params&) {
         if (key == GLFW_KEY_F3) {
           showAim = !showAim;
           std::cout << label("overlay") << (showAim ? "on" : "off") << std::endl;
+        } else if (key == GLFW_KEY_M) {
+          method = (method + 1) % 3;
+          bakePolicy();
+          uploadStrokes();
+          std::cout << label("method") << METHOD_NAMES[method] << ", " << baked << " of "
+                    << strokes.size() << " strokes baked" << std::endl;
+        } else if (key == GLFW_KEY_B) {
+          setBaked(static_cast<std::uint32_t>(strokes.size()));
+          uploadStrokes();
+          std::cout << label("bake") << baked << " strokes" << std::endl;
         } else if (key == GLFW_KEY_BACKSPACE && !strokes.empty()) {
+          removing(static_cast<std::uint32_t>(strokes.size() - 1));
           strokes.pop_back();
+          bakePolicy();
           uploadStrokes();
           std::cout << label("undo") << strokes.size() << " strokes left" << std::endl;
         } else if (key == GLFW_KEY_DELETE) {
+          removing(0);
           strokes.clear();
           uploadStrokes();
           std::cout << label("cleared") << "all strokes" << std::endl;
@@ -334,6 +500,7 @@ int main(int argc, char** argv) {
             std::cout << ": buffer full (" << MAX_STROKES << "), dropped";
           } else {
             strokes.push_back(stroke);
+            bakePolicy();
             uploadStrokes();
             std::cout << " to (" << stroke.b.x << ", " << stroke.b.y << "), " << length << " m, #"
                       << strokes.size();
@@ -352,6 +519,11 @@ int main(int argc, char** argv) {
       printPassTable(timer);
     }
 
+    destroyBuffer(dev, rectBuffer);
+    destroyProgram(dev, bakeProg);
+    destroySamplers(dev, samplers);
+    destroyPass(dev, bakePass);
+    destroyTexture(dev, atlas);
     destroyBuffer(dev, gridBuffer);
     destroyBuffer(dev, strokeBuffer);
     destroyPassTimer(dev, timer);
