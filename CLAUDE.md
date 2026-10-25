@@ -1,0 +1,230 @@
+# Infinite Marbled Castle — Project Context
+
+Planning context for the 2110479 Computer Graphics term project (Chula, 2026). It was compiled from the proposal drafts and the Claude planning session of 2026-10-16. The latest proposal is **V2**, which lives in Tawan's shared Google Doc ("Real" tab). This file summarizes it plus the decisions and open issues raised in review.
+
+## Code
+
+- **Build and run:** `make imc` (Release). `make imc TYPE=Debug` turns on validation.
+- **Check headless:** `./build/imc --headless --save report/x.png --mode 0..3`, then look at the PNG.
+- **Framework:** copied from the user's `../Lab08-Textures` lab code. It's a function-style Vulkan wrapper in `src/core` (`createX` / `destroyX`), and the frame loop is `runWindow` + `FrameHooks` in `src/core/Frame.h`. `Params.h` must stay byte-identical with `shaders/params.glsl`.
+- **Integration point between the engine (Ashi, Person A) and Mixwell (Tawan, Person B):** `vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)` in `shaders/marble.glsl`. Tray UV is in metres on the unrolled surface.
+- **Git:** IMC is a submodule of `../` (the ComputerGraphics repo). Commit freely; always ask before `git push`.
+
+## Team
+
+- **Tawan Jitroongruangnij** (Day): owns the shared proposal Google Doc
+- **Ashira Boonfongmanee** (Ashi)
+
+The weekly plan still uses "Person A / Person B". Roles must be traceable from commits.
+
+## One-line pitch
+
+The player paints Mixwell marbling strokes onto 3D surfaces (flat, curved, spherical walls) in a first-person Vulkan room, in real time. We measure when marbling should be **baked**, **evaluated directly**, or **hybrid**.
+
+The inspiration is the endless rooms of the Infinity Castle (*Demon Slayer*). The long-term vision is a castle where every room has procedural GPU-generated marbled walls. The 5-week scope is only the core technique.
+
+## Research anchor
+
+**Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing.** James & James, SIGGRAPH 2026 Best Paper, TOG 45(4).
+
+- We reimplement the core evaluation (inverse brush map + the periodic trick) in GLSL compute shaders. We start from the authors' MIT-licensed GLSL.
+- We keep only 2–3 brushes: comb, tine, drop.
+- Demo: https://dougjam.github.io/mixwell-2026/demos/webgpu/app/Mixwell.html
+- The course lists Mixwell as a ★★ topic ("fluid brush, infinite-resolution marble pattern; measured by FPS at 4K and pattern sharpness"). That fits a 1–2 person team.
+
+## Research question
+
+When should marbling on a 3D surface be baked into a texture, evaluated directly per pixel, or mixed? And can a hybrid that picks the best method **per tile** beat both?
+
+What we explore:
+- **Surface topology:** flat walls, curved walls, spheres
+- **Baked vs rendered:** baked texture with mipmaps vs direct per-pixel evaluation
+- **Static vs dynamic:** surfaces nobody is painting vs surfaces getting new strokes
+- **Hybrid optimization:** use the best method at the best time, per tile. This is the main contribution.
+
+## Problem
+
+Mixwell is sharp and resolution-independent, but only on a still 2D canvas. In a first-person 3D room:
+- (a) the camera moves, so accumulated samples go stale
+- (b) walls at grazing angles alias, and there are no mipmaps to fall back on
+- (c) every stroke adds a deformation step, so cost grows as the player paints
+- (d) no single method wins everywhere:
+  - baked is cheap, but blurs up close and goes stale while painting
+  - direct is sharp, but expensive
+
+## Goals (V2)
+
+**Primary**
+- Create and evaluate static Mixwell texture in a regular first-person 3D room.
+- Create and evaluate dynamic Mixwell texture in the same room.
+
+Suggested rewording from the review, to put the research in the goal: "Compare baked, direct and hybrid evaluation of Mixwell on static and dynamic surfaces in a first-person 3D room (quality vs frame time)."
+
+**Stretch**
+- Mixwell in a section of an Infinity-Castle-style model. Use self-made geometry; see the ethics note below.
+- An interactive wall or door that reacts to a user mixing action. The door is a **stretch** goal in V2.
+
+## Design pipeline
+
+V2 says Vulkan 1.4+; see the decisions section. There is one GPU timestamp per pass.
+
+1. **Stroke input + binning**
+   - A mouse ray hits a surface, and the stroke is stored in tray UV.
+   - A compute pass bins strokes into surface tiles (like tiled light culling) and marks touched tiles dirty.
+2. **G-buffer**
+   - Contents: surface ID, tray UV, UV derivatives, depth.
+   - Surface mappings:
+     - flat walls unroll into one strip
+     - curved walls unroll by arc length
+     - spheres use a cube-sphere mapping, so the pattern doesn't pinch at the poles
+3. **Method selection**
+   - Each tile is *static* (unpainted for N frames) or *dynamic*.
+   - From its state, screen footprint and stroke count, each tile uses one of:
+     - **baked**: static and far away
+     - **direct**: close up or dynamic
+     - **hybrid**: old strokes baked, new strokes evaluated directly
+   - A short cross-fade on each switch avoids pops.
+4. **Bake + resolve**
+   - Static tiles are baked into a mipmapped cache atlas, under a per-frame tile budget.
+   - Direct pixels trace back only through their own tile's strokes, with samples adapted to the pixel footprint.
+5. **Temporal accumulation in surface UV, not screen space**
+   - Each frame takes a few samples and blends them into a running average stored per point on the surface.
+   - A wall gets sharper the longer it stays in view, even while the camera moves. This fixes problem (a); screen-space TAA would smear instead.
+   - A stroke resets the history of the tiles it touches, so old paint doesn't ghost. V2 dropped this sentence; it should be re-added.
+   - This matters most for direct-evaluated tiles. Baked tiles are already stable.
+6. **Door check** (stretch)
+   - Measures the painted share of the door from stroke coverage, not from the rendered image, so accumulation never delays it.
+   - Opens the door past a threshold.
+
+## Success criteria
+
+These targets are for the **AMD RX 6650 XT**, proposed on 2026-10-16 to replace V2's table. Conditions: RADV/Mesa, vsync off, GPU timestamps. They are spec-based estimates, not measured; we re-check them at the W3 midpoint once the first per-pass timing table exists.
+
+| Metric | Minimum | Stretch |
+| :- | :- | :- |
+| Frame time @1080p, p99, scripted walk (no painting) | ≤ 16.6 ms | ≤ 8.3 ms |
+| Frame time @1080p, p99, while painting (100 strokes) | ≤ 16.6 ms | ≤ 11 ms |
+| Frame time @1440p, median | ≤ 25 ms | ≤ 16.6 ms |
+| Cost with 1,000 strokes vs 10 strokes | ≤ 3× | ≤ 1.5× |
+| Hybrid vs best single method, at equal FLIP | no slower | ≥ 20% faster |
+| PSNR vs 256-sample reference | ≥ 30 dB | ≥ 35 dB |
+| FLIP vs 1 sample + TAA | 20% lower | 40% lower |
+| Stroke → sharp result | ≤ 5 frames | ≤ 2 frames |
+| Cache atlas VRAM | ≤ 1 GB | ≤ 512 MB |
+| Surfaces supported (from V2) | flat + curved | + sphere |
+
+Notes on the targets:
+- **1440p, not 4K:** the 6650 XT's bandwidth is modest (128-bit bus, ~280 GB/s, 32 MB Infinity Cache).
+- **VRAM budget:** the card has 8 GB.
+- **Intel Arc 125H:** runs correctly at 1080p, and its numbers are reported for comparison only. It isn't graded against these targets.
+- **Placeholders:** the N-frame static threshold, "equal quality" and "≥ 20% faster" were invented, so tune them.
+- **If space is tight:** drop the 1440p and VRAM rows first.
+
+## Evaluation
+
+- **Baselines:** 1 sample + TAA, baked only, direct only, brute force (256-sample reference).
+- **Metrics:** PSNR / FLIP, flicker, frame time per pass, VRAM.
+- **Scenes:** scripted walks through flat, curved and spherical rooms, with and without live painting (10 / 100 / 1,000 strokes). One scripted test compares a static scene against painting while moving.
+- **Ablations:** method (baked / direct / hybrid), topology, stroke culling, samples per pixel, and how soon a static tile gets baked.
+
+## Risks and Plan B
+
+| Risk | Plan B |
+| :- | :- |
+| Inverse map is not per-pixel closed form | Evaluate on a fixed grid per wall and resample |
+| Hybrid switching pops or flickers | Longer cross-fade; switch per surface, not per tile |
+| Sphere mapping has bad seams | Triplanar on the sphere, or keep flat + curved only |
+| Too much game scope | 3 handmade rooms, one door rule, no level generator |
+
+## Weekly plan
+
+| Week | Person A | Person B |
+| :- | :- | :- |
+| W1 | Vulkan skeleton, room geometry, camera, timestamps | Read paper, Python Mixwell reference, proposal |
+| W2 | G-buffer and tray UV (flat, curved, sphere), mouse picking | GLSL Mixwell port, stroke SSBO, 1 sample + TAA |
+| W3 | Stroke binning, dirty tiles, first ms table (midpoint) | Direct footprint sampling, baked baseline, reference renderer |
+| W4 | Cache atlas, static/dynamic tiles, hybrid selector | Door check, evaluation scripts, ablations |
+| W5 | Bug fixes, validation, one-command build | Report, video, project page |
+
+## Decisions made
+
+- **Vulkan version:**
+  - The course requires 1.3+, which is a floor, not a cap.
+  - Everything the design needs is core in 1.3: dynamic rendering, sync2, timeline semaphores, BDA, descriptor indexing.
+  - Recommendation: require 1.3 in code, and use 1.4 features (push descriptors, maintenance5/6, dynamic rendering local read) only when the device reports them.
+  - V2 says "1.4+". Before promising that, run `vulkaninfo --summary` on the Intel Arc 125H machine, especially on Windows.
+- **Temporal accumulation is image quality only.** It doesn't drive the door logic.
+- **The hybrid's "bake old strokes every K strokes"** used to be a Plan B. It is now part of the main design.
+- **Name:**
+  - Current: "Infinite Marbled Castle: Mixwell applications in interactive wall structures".
+  - Suggested subtitle: "Hybrid Baked and Direct Mixwell Marbling on 3D Surfaces in Real Time".
+  - Alternative main title: *Suminagashi Castle*.
+
+## Open issues in V2 (as of 2026-10-16, may be fixed since)
+
+1. V2 is **4 pages**, and the limit is 1–2. Shrink the concept images, for example to Fig 1 + Fig 3 side by side, or move them to an appendix.
+2. The door is a stretch goal, but the Motivation, the W4 plan and Risks still treat it as core. Pick one.
+3. The Primary Goal doesn't mention the hybrid, even though the hybrid is the research question.
+4. "Dynamic (moving or mixing)": "moving" is undefined. The design's "dynamic" means "being painted".
+5. **Rights:**
+   - Fig 4 is third-party ArtStation art (Omorphia Visual).
+   - Fig 7 is a ChatGPT edit of that art.
+   - The course forbids game or film assets. Drop Fig 7, label Fig 4 "mood reference only", and give Fig 2 a source.
+6. Success criteria should name the 6650 XT as the target (see the table above).
+7. Design step 5 is missing the tile-history-reset sentence.
+8. Polish:
+   - the Research anchor sentence is cut off ("…2–3 brushes (comb, tine, drop).")
+   - the indentation of problem (a)–(d) is uneven
+   - bullet styles are mixed
+   - there's a stray space in "1.4+ ,"
+
+## Course requirements (from the template in this repo)
+
+The full template is `2110479 Computer Graphics — Term Project Template 2026 (1).docx`, dated Oct 7, 2026.
+
+**Hard requirements**
+- The core algorithm runs on **Vulkan 1.3+** (graphics/compute).
+- Shaders are GLSL or Slang compiled to SPIR-V.
+- No game engine as the core.
+- At least one SIGGRAPH / SIGGRAPH Asia / TOG 2024–2026 paper as the research anchor.
+- Measure ms/frame **per pass** with GPU timestamps, plus a quality metric vs a reference.
+- Reproducible: one-command build, and a README that states the GPU, driver and dataset.
+- Honest: an AI-use log plus a license/ethics statement. Missing either costs −5 each.
+- Recommended libraries: vk-bootstrap, VMA, volk.
+- Keep validation and sync validation on, vsync off when timing, and compare GPU output against a CPU/Python reference.
+
+**Deliverables**
+
+| # | Deliverable | When | Spec | Pts |
+| :- | :- | :- | :- | :- |
+| D1 | Proposal | end W1 | template (1–2 pages) + repo with a running Vulkan skeleton | 10 |
+| D2 | Midpoint demo | end W3 | 5-min demo, core on GPU, RenderDoc capture + first per-pass ms table | 15 |
+| D3 | Source | W5 | 1-command build, README, no validation errors, tag `v1.0` | |
+| D4 | Report | W5 | 4–6 pages ACM acmart: method, results, ablation, limitations, AI-use log | |
+| D5 | Video | W5 | 60–90 s + 30 s cut | |
+| D6 | Project page | W5 | 1 page, GitHub Pages | |
+| D7 | Final demo | W5 | 10 min + 5 min Q&A, everyone must answer | |
+| D8 | Peer eval | W5 | ±10% individual adjustment | |
+
+**Rubric**
+
+| Criterion | Pts |
+| :- | :- |
+| Proposal | 10 |
+| Midpoint | 15 |
+| Technical depth (correct pipeline/sync, no validation errors) | 25 |
+| Performance engineering (find the bottleneck from the profile, measure before/after) | 15 |
+| Evaluation & visual QA (baselines, ≥ 2 ablations, failure cases) | 15 |
+| Reproducibility | 10 |
+| Video/page/demo | 10 |
+
+Bonus is up to +5 if the report can be turned into a SIGGRAPH Posters / SRC abstract.
+
+## Hardware
+
+- **Primary:** AMD Radeon RX 6650 XT (RADV NAVI23), Mesa 26.2.3, Vulkan 1.4.354, on CachyOS Linux.
+- **Secondary:** Intel Arc Graphics (Core Ultra 125H iGPU), a second machine. Its driver and Vulkan version are unchecked.
+
+## AI use (proposal statement)
+
+AI is used for Vulkan boilerplate, debugging and plotting scripts. All AI-written code is logged, checked with validation layers, and compared against the Python reference.

@@ -1,1 +1,95 @@
-# Infinite-Marbled-Castle
+# Infinite Marbled Castle
+
+Real-time Mixwell marbling painted onto 3D surfaces (flat, curved and spherical walls) in Vulkan, for the 2110479 Computer Graphics term project (Chula, 2026).
+
+Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (James & James, SIGGRAPH 2026, TOG 45(4)).
+
+**Status:** W1 skeleton.
+- A first-person test room (floor, flat walls, a curved wall) renders a placeholder pattern through `marble()`.
+- A centre crosshair picks a surface and a tray point (CPU raycast), and left-drag records a drag on it (F3 shows it).
+- Mixwell itself is not in yet.
+
+## Build and run
+
+```sh
+make imc                       # configure + build (Release) + run
+make imc TYPE=Debug            # Debug build: Vulkan validation layers on
+make imc ARGS="--headless --save report/room.png"
+```
+
+On Windows: `make.bat imc [args]`.
+
+Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMake downloads the two stb headers into `external/stb` at a pinned commit and checks their SHA-256. Debug builds need `VK_LAYER_KHRONOS_validation`. Arch: `vulkan-validation-layers`.
+
+### Flags
+
+| Flag | Meaning |
+| :- | :- |
+| `--headless` | no window: render, time 240 frames per pass, print the table, exit |
+| `--save f.png` | write the first frame to a PNG |
+| `--mode m` | start in debug mode m (see keys) |
+| `--time T` | freeze shader time at T |
+
+### Keys
+
+| Key | Action |
+| :- | :- |
+| Mouse | look around (the cursor is captured, first-person style) |
+| W A S D | walk (5 m/s) |
+| Space / C | up / down |
+| Shift | run (3x) |
+| Scroll | walking speed |
+| Left-drag | drag across the surface under the crosshair; printed on release |
+| F3 | debug overlay: aim ring at the crosshair hit, drag line while dragging |
+| Tab | free / recapture the mouse |
+| 0 | marble |
+| 1 | tray UV (1 colour cycle per metre) |
+| 2 | pixel footprint heat map (blue 1 mm/px to red 10 cm/px) |
+| 3 | normals |
+| F12 | save `report/room.png` |
+| Esc | quit |
+
+Shaders hot-reload on save: edit anything in `shaders/` while the window is open.
+
+### GPU timing
+
+Every pass is wrapped in a pair of GPU timestamps (`src/core/PassTimer.h`), with `frame` spanning all of them.
+- **In the window:** the title bar shows each pass's median and p99 ms over the last 240 frames. The same table is printed when the window closes.
+- **Headless:** `--headless` prints the table directly.
+
+To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src/imc.cpp`.
+
+## Layout
+
+| Path | What |
+| :- | :- |
+| `src/imc.cpp` | the app: builds the room, sets up the pass, runs the frame loop |
+| `src/core/` | thin Vulkan wrapper (device, buffers, passes, pipelines, timer, window) |
+| `src/utils/` | meshes, cameras, args, image I/O; `Params.h` mirrors `shaders/params.glsl` |
+| `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line |
+| `shaders/crosshair.frag` | screen-centre crosshair overlay |
+| `shaders/marble.glsl` | **`vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)`**: the marbling hook |
+
+### The `marble()` contract
+
+Every surface carries a *tray UV*: its position on the unrolled surface, in metres.
+- Flat walls use their plane coordinates.
+- Curved walls are unrolled by arc length (`arcWall()` in `src/utils/Mesh.cpp`).
+
+`room.frag` calls `marble(trayUV, dFdx(uv), dFdy(uv))` and expects linear RGB back. The two derivatives are the pixel footprint, which lets the pattern filter itself at a distance. The current body is a filtered checker with stripes as a placeholder. Replace it with the Mixwell evaluation and keep the signature.
+
+## Hardware tested
+
+| GPU | Driver | Vulkan |
+| :- | :- | :- |
+| AMD Radeon RX 6650 XT (RADV NAVI23) | Mesa 26.2.3 | 1.4.354 |
+
+## Credits, licenses, AI use
+
+- `src/core/`, `src/utils/`, the CMake/Make scripts and `shaders/params.glsl` / `fullscreen.vert` come from the 2110479 Lab 08 framework. The changes are:
+  - IMC-specific trimming
+  - a first-person camera
+  - `arcWall()`
+  - a warning when validation layers are missing
+- stb_image / stb_image_write: public domain / MIT (`external/stb-LICENSE.txt`).
+- AI use: the W1 skeleton (framework adaptation, room, camera, placeholder shader) was written with Claude Code. Every step was built and checked by rendering headless screenshots of each debug mode.
