@@ -18,28 +18,58 @@ static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 
 static constexpr float PI = 3.14159265358979f;
 
+// One surface of the room: a run of the room mesh's indices with its own tray uv.
+struct Surface {
+  const char*   name       = "";
+  std::uint32_t firstIndex = 0;
+  std::uint32_t indexCount = 0;
+};
+
+struct Room {
+  Mesh                 mesh;
+  std::vector<Surface> surfaces;
+};
+
 // A test room: floor, a flat back wall, a flat left wall and a curved right wall.
 // Every surface's uv is its unrolled tray position in metres.
-static Mesh buildRoom() {
+static Room buildRoom() {
   // A quarter cylinder whose ends meet the back corners at (ROOM/2, +-ROOM/2) bulges out
   // to x = radius, so the floor is sized to reach under it.
   float radius = ROOM / 2.0f * std::sqrt(2.0f);
-  Mesh  room   = plane(2.0f * radius, 2.0f * radius);
+  Room  room{};
+  auto  add    = [&](const char* name, const Mesh& part) {
+    std::uint32_t first = append(room.mesh, part);
+    room.surfaces.push_back({ name, first, static_cast<std::uint32_t>(part.indices.size()) });
+  };
+  add("floor", plane(2.0f * radius, 2.0f * radius));
 
   Mesh wall = quad(ROOM, HEIGHT_M);
   for (Vertex& v : wall.vertices) v.uv *= glm::vec2(ROOM, HEIGHT_M);
 
   glm::mat4 back = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, HEIGHT_M / 2.0f, -ROOM / 2.0f));
-  append(room, transformed(wall, back));
+  add("back wall", transformed(wall, back));
 
   glm::mat4 left = glm::translate(glm::mat4(1.0f), glm::vec3(-ROOM / 2.0f, HEIGHT_M / 2.0f, 0.0f)) *
                    glm::rotate(glm::mat4(1.0f), PI / 2.0f, glm::vec3(0.0f, 1.0f, 0.0f));
-  append(room, transformed(wall, left));
+  add("left wall", transformed(wall, left));
 
   glm::mat4 right = glm::rotate(glm::mat4(1.0f), -PI / 2.0f, glm::vec3(0.0f, 1.0f, 0.0f));
-  append(room, transformed(arcWall(radius, PI / 2.0f, HEIGHT_M, 48), right));
+  add("curved wall", transformed(arcWall(radius, PI / 2.0f, HEIGHT_M, 48), right));
 
   return room;
+}
+
+// What the crosshair points at: the ray through the centre of the screen.
+// Returns (tray uv, surface id, AIM_HIT), or all zeros when it points at the sky.
+static glm::vec4 aimAt(const Room& room, const FlyCamera& cam) {
+  RayHit hit{};
+  if (!raycast(room.mesh, cam.eye(), cam.forward(), hit)) return glm::vec4(0.0f);
+  std::uint32_t first = hit.triangle * 3;
+  for (std::size_t s = 0; s < room.surfaces.size(); ++s)
+    if (first >= room.surfaces[s].firstIndex &&
+        first < room.surfaces[s].firstIndex + room.surfaces[s].indexCount)
+      return glm::vec4(hit.uv, static_cast<float>(s), AIM_HIT);
+  return glm::vec4(0.0f);
 }
 
 int main(int argc, char** argv) {
@@ -55,15 +85,20 @@ int main(int argc, char** argv) {
 
     Buffer uniform = createBuffer(dev, sizeof(Params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     Descriptors      descs  = createDescriptors(dev, uniform);
-    VkPipelineLayout layout = createPipelineLayout(dev, descs);
+    VkPipelineLayout layout = createPipelineLayout(dev, descs, sizeof(std::uint32_t));
 
     PipelineState state{};
     state.depthCompare = VK_COMPARE_OP_GREATER;
     state.depthWrite   = true;
     Program roomProg   = createProgram(dev, pass, layout, "room.vert", "room.frag", meshLayout(), state);
 
-    Mesh    roomMesh = buildRoom();
-    GpuMesh room     = uploadMesh(dev, roomMesh);
+    PipelineState overlay{};
+    overlay.blend[0]   = BlendMode::Over;
+    Program crossProg  = createProgram(dev, pass, layout, "fullscreen.vert", "crosshair.frag",
+                                       VertexLayout{}, overlay);
+
+    Room    roomData = buildRoom();
+    GpuMesh room     = uploadMesh(dev, roomData.mesh);
 
     FlyCamera cam = FlyCamera::looking(glm::vec3(0.0f, 1.6f, 3.5f), glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
 
@@ -80,10 +115,22 @@ int main(int argc, char** argv) {
                                              static_cast<float>(WIDTH) / static_cast<float>(HEIGHT),
                                              NEAR, FAR);
 
+    // The aim ring and drag line are a debug overlay, off until F3. Picking and drag
+    // reporting run either way; only what reaches the GPU changes.
+    bool      showAim  = false;
+    glm::vec4 startAim = aimAt(roomData, cam);
+    params.aim         = showAim ? startAim : glm::vec4(0.0f);
+
     auto record = [&](VkCommandBuffer cmd, const Params&) {
       beginPass(cmd, pass);
       bindProgram(cmd, roomProg, descs.set);
-      drawMesh(cmd, room);
+      for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(s), &s);
+        drawMeshRange(cmd, room, roomData.surfaces[s].firstIndex, roomData.surfaces[s].indexCount);
+      }
+      bindProgram(cmd, crossProg, descs.set);
+      drawFullscreen(cmd);
       endPass(cmd);
     };
 
@@ -93,8 +140,12 @@ int main(int argc, char** argv) {
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
-    std::cout << label("room") << roomMesh.vertices.size() << " vertices, "
-              << roomMesh.indices.size() / 3 << " triangles\n";
+    std::cout << label("room") << roomData.surfaces.size() << " surfaces, "
+              << roomData.mesh.vertices.size() << " vertices, " << roomData.mesh.indices.size() / 3
+              << " triangles\n";
+    if (startAim.w >= AIM_HIT)
+      std::cout << label("aim") << roomData.surfaces[static_cast<std::size_t>(startAim.z)].name
+                << " at tray (" << startAim.x << ", " << startAim.y << ") m\n";
     std::cout << label("gpu time") << timing.medianMs << " ms median, " << timing.p95Ms
               << " ms p95 at " << WIDTH << "x" << HEIGHT << std::endl;
 
@@ -111,14 +162,57 @@ int main(int argc, char** argv) {
       hooks.shaders   = { "room.vert", "room.frag" };
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
-      hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals";
-      hooks.onReload  = [&](const std::vector<std::string>&) { reloadProgram(dev, roomProg); };
+      hooks.shaders.push_back("crosshair.frag");
+      hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
+                        "left-drag on a surface records a drag, printed on release\n"
+                        "F3 shows the aim ring and drag line";
+      hooks.onReload  = [&](const std::vector<std::string>&) {
+        reloadProgram(dev, roomProg);
+        reloadProgram(dev, crossProg);
+      };
+
+      hooks.onKey = [&](int key, Params&) {
+        if (key != GLFW_KEY_F3) return;
+        showAim = !showAim;
+        std::cout << label("aim overlay") << (showAim ? "on" : "off") << std::endl;
+      };
+
+      // Left button: press starts a drag at the aimed point, release reports it.
+      // This is where Mixwell strokes will be recorded.
+      bool wasDown  = false;
+      bool dragging = false;
+      hooks.onFrame = [&](Params& live) {
+        bool      down = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        glm::vec4 aim  = aimAt(roomData, cam);
+        bool      hit  = aim.w == AIM_HIT;
+
+        if (down && !wasDown && hit) {
+          dragging      = true;
+          live.dragFrom = glm::vec4(aim.x, aim.y, aim.z, 0.0f);
+        }
+        if (!down && dragging) {
+          dragging = false;
+          std::cout << label("drag") << roomData.surfaces[static_cast<std::size_t>(live.dragFrom.z)].name
+                    << " from (" << live.dragFrom.x << ", " << live.dragFrom.y << ")";
+          if (hit && aim.z == live.dragFrom.z)
+            std::cout << " to (" << aim.x << ", " << aim.y << "), "
+                      << glm::length(glm::vec2(aim) - glm::vec2(live.dragFrom)) << " m";
+          else
+            std::cout << ", released off that surface";
+          std::cout << std::endl;
+        }
+        wasDown = down;
+
+        if (dragging) aim.w += AIM_HELD;
+        live.aim = showAim ? aim : glm::vec4(0.0f);
+      };
 
       runWindow(dev, win, target, uniform, params, args, hooks);
       destroySwapchain(dev, win);
     }
 
     destroyMesh(dev, room);
+    destroyProgram(dev, crossProg);
     destroyProgram(dev, roomProg);
     vkDestroyPipelineLayout(dev.device, layout, nullptr);
     destroyDescriptors(dev, descs);

@@ -132,8 +132,8 @@ static void printKeys(const FrameHooks& hooks) {
   if (hooks.camera != nullptr)
     std::cout << indent() << "left-drag orbits the camera, the scroll wheel moves it in and out\n";
   if (hooks.fly != nullptr)
-    std::cout << indent() << "WASD walks, Space/C up and down, Shift runs, right-drag looks around,\n"
-              << indent() << "the scroll wheel changes walking speed\n";
+    std::cout << indent() << "the mouse looks around, WASD walks, Space/C up and down, Shift runs,\n"
+              << indent() << "the scroll wheel changes walking speed, Tab frees the mouse\n";
   std::istringstream extra(hooks.extraKeys);
   for (std::string line; std::getline(extra, line);)
     if (!line.empty()) std::cout << indent() << line << "\n";
@@ -185,6 +185,17 @@ void runWindow(const Device& dev,
   double            lastX    = 0.0;
   double            lastY    = 0.0;
 
+  // First-person: the cursor is hidden and locked, so every mouse move turns the camera.
+  bool captured = false;
+  auto capture  = [&](bool on) {
+    captured = on;
+    glfwSetInputMode(win.handle, GLFW_CURSOR, on ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    if (glfwRawMouseMotionSupported())
+      glfwSetInputMode(win.handle, GLFW_RAW_MOUSE_MOTION, on ? GLFW_TRUE : GLFW_FALSE);
+    glfwGetCursorPos(win.handle, &lastX, &lastY);
+  };
+  if (hooks.fly != nullptr) capture(true);
+
   while (windowOpen(win)) {
     Clock::time_point now = Clock::now();
 
@@ -213,12 +224,7 @@ void runWindow(const Device& dev,
       double x = 0.0;
       double y = 0.0;
       glfwGetCursorPos(win.handle, &x, &y);
-      bool down = glfwGetMouseButton(win.handle, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
-      if (down != dragging)
-        glfwSetInputMode(win.handle, GLFW_CURSOR, down ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
-      if (down && dragging)
-        hooks.fly->look(static_cast<float>(x - lastX), static_cast<float>(y - lastY));
-      dragging = down;
+      if (captured) hooks.fly->look(static_cast<float>(x - lastX), static_cast<float>(y - lastY));
       lastX    = x;
       lastY    = y;
       if (pendingScroll != 0.0)
@@ -229,6 +235,7 @@ void runWindow(const Device& dev,
       auto held = [&](int key) { return glfwGetKey(win.handle, key) == GLFW_PRESS ? 1.0f : 0.0f; };
       glm::vec3 move(held(GLFW_KEY_D) - held(GLFW_KEY_A), held(GLFW_KEY_SPACE) - held(GLFW_KEY_C),
                      held(GLFW_KEY_W) - held(GLFW_KEY_S));
+      if (glm::length(move) > 1.0f) move = glm::normalize(move);
       float run = held(GLFW_KEY_LEFT_SHIFT) > 0.0f ? 3.0f : 1.0f;
       hooks.fly->walk(move * run, std::min(step.count(), 0.1f));
 
@@ -244,6 +251,7 @@ void runWindow(const Device& dev,
     keys.swap(pendingKeys);
     for (int key : keys) {
       if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(win.handle, GLFW_TRUE);
+      else if (key == GLFW_KEY_TAB && hooks.fly != nullptr) capture(!captured);
       else handleKey(key, params, dev, target, hooks);
     }
 
@@ -260,6 +268,7 @@ void runWindow(const Device& dev,
     presentTarget(dev, win, target);
   }
 
+  if (captured) capture(false);
   glfwSetKeyCallback(win.handle, nullptr);
   glfwSetScrollCallback(win.handle, nullptr);
 }

@@ -54,7 +54,7 @@ struct FlyCamera {
   glm::vec3 position{0.0f, 1.6f, 0.0f};
   float     yaw   = 0.0f;
   float     pitch = 0.0f;
-  float     speed = 3.0f;
+  float     speed = 5.0f;  // metres a second; Shift runs at 3x
 
   glm::vec3 forward() const {
     return glm::vec3(-std::cos(pitch) * std::sin(yaw), std::sin(pitch),
@@ -79,8 +79,8 @@ struct FlyCamera {
   }
 
   void look(float dx, float dy) {
-    yaw  -= dx * 0.0025f;
-    pitch = std::clamp(pitch - dy * 0.0025f, -1.55f, 1.55f);
+    yaw  -= dx * 0.002f;
+    pitch = std::clamp(pitch - dy * 0.002f, -1.55f, 1.55f);
   }
 
   // move.x right, move.y up, move.z forward; walking stays level whatever the pitch.

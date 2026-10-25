@@ -18,9 +18,14 @@ struct Params {
   glm::mat4     model{1.0f};
   glm::mat4     view{1.0f};
   glm::mat4     proj{1.0f};
+  glm::vec4     aim{0.0f};       // tray uv under the crosshair, surface id, AIM_* flags
+  glm::vec4     dragFrom{0.0f};  // tray uv where the current drag started, surface id
 };
 
-static_assert(sizeof(Params) == 256,               "Params must match the std140 block in params.glsl");
+inline constexpr float AIM_HIT  = 1.0f;
+inline constexpr float AIM_HELD = 2.0f;
+
+static_assert(sizeof(Params) == 288,               "Params must match the std140 block in params.glsl");
 static_assert(offsetof(Params, resolution) ==   0, "resolution must start at byte 0");
 static_assert(offsetof(Params, time)       ==   8, "time must start at byte 8");
 static_assert(offsetof(Params, mode)       ==  12, "mode must start at byte 12");
@@ -32,5 +37,7 @@ static_assert(offsetof(Params, texSize)    ==  56, "texSize must start at byte 5
 static_assert(offsetof(Params, model)      ==  64, "model must start at byte 64");
 static_assert(offsetof(Params, view)       == 128, "view must start at byte 128");
 static_assert(offsetof(Params, proj)       == 192, "proj must start at byte 192");
+static_assert(offsetof(Params, aim)        == 256, "aim must start at byte 256");
+static_assert(offsetof(Params, dragFrom)   == 272, "dragFrom must start at byte 272");
 
 #endif

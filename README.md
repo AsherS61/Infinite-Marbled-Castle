@@ -4,7 +4,10 @@ Real-time Mixwell marbling painted onto 3D surfaces (flat, curved and spherical 
 
 Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (James & James, SIGGRAPH 2026, TOG 45(4)).
 
-**Status:** W1 skeleton. A first-person test room (floor, flat walls, a curved wall) renders a placeholder pattern through `marble()`. Mixwell itself is not in yet.
+**Status:** W1 skeleton.
+- A first-person test room (floor, flat walls, a curved wall) renders a placeholder pattern through `marble()`.
+- A centre crosshair picks a surface and a tray point (CPU raycast), and left-drag records a drag on it (F3 shows it).
+- Mixwell itself is not in yet.
 
 ## Build and run
 
@@ -31,11 +34,14 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 
 | Key | Action |
 | :- | :- |
-| W A S D | walk |
+| Mouse | look around (the cursor is captured, first-person style) |
+| W A S D | walk (5 m/s) |
 | Space / C | up / down |
-| Shift | run |
-| Right-drag | look around |
+| Shift | run (3x) |
 | Scroll | walking speed |
+| Left-drag | drag across the surface under the crosshair; printed on release |
+| F3 | debug overlay: aim ring at the crosshair hit, drag line while dragging |
+| Tab | free / recapture the mouse |
 | 0 | marble |
 | 1 | tray UV (1 colour cycle per metre) |
 | 2 | pixel footprint heat map (blue 1 mm/px to red 10 cm/px) |
@@ -52,7 +58,8 @@ Shaders hot-reload on save: edit anything in `shaders/` while the window is open
 | `src/imc.cpp` | the app: builds the room, sets up the pass, runs the frame loop |
 | `src/core/` | thin Vulkan wrapper (device, buffers, passes, pipelines, timer, window) |
 | `src/utils/` | meshes, cameras, args, image I/O; `Params.h` mirrors `shaders/params.glsl` |
-| `shaders/room.vert`, `room.frag` | the room pass and its debug modes |
+| `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line |
+| `shaders/crosshair.frag` | screen-centre crosshair overlay |
 | `shaders/marble.glsl` | **`vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)`**: the marbling hook |
 
 ### The `marble()` contract

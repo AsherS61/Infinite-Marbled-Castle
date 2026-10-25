@@ -43,6 +43,15 @@ Mesh arcWall(float radius, float angle, float height, std::uint32_t segments);
 
 Mesh transformed(const Mesh& mesh, const glm::mat4& m);
 
+struct RayHit {
+  float         t        = 0.0f;  // distance along the (unit) ray
+  std::uint32_t triangle = 0;     // which triangle: its first index is 3 * triangle
+  glm::vec2     uv{0.0f};         // interpolated vertex uv at the hit
+};
+
+// Nearest triangle the ray hits in front of origin, both faces counted.
+bool raycast(const Mesh& mesh, glm::vec3 origin, glm::vec3 dir, RayHit& hit);
+
 std::uint32_t append(Mesh& into, const Mesh& more);
 
 #endif

@@ -13,6 +13,8 @@ layout(set = 0, binding = 0) uniform Params {
   mat4  model;
   mat4  view;
   mat4  proj;
+  vec4  aim;       // tray uv under the crosshair, surface id, flags (1 hit, 2 held)
+  vec4  dragFrom;  // tray uv where the current drag started, surface id
 } u;
 
 layout(set = 0, binding = 1) uniform sampler2D tex0;

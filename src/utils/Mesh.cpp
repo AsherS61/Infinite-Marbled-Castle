@@ -159,6 +159,37 @@ Mesh transformed(const Mesh& mesh, const glm::mat4& m) {
   return out;
 }
 
+bool raycast(const Mesh& mesh, glm::vec3 origin, glm::vec3 dir, RayHit& hit) {
+  bool found = false;
+  for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+    const Vertex& a = mesh.vertices[mesh.indices[i]];
+    const Vertex& b = mesh.vertices[mesh.indices[i + 1]];
+    const Vertex& c = mesh.vertices[mesh.indices[i + 2]];
+
+    // Moller-Trumbore.
+    glm::vec3 e1  = b.pos - a.pos;
+    glm::vec3 e2  = c.pos - a.pos;
+    glm::vec3 p   = glm::cross(dir, e2);
+    float     det = glm::dot(e1, p);
+    if (std::fabs(det) < 1e-8f) continue;
+    float     inv = 1.0f / det;
+    glm::vec3 s   = origin - a.pos;
+    float     w1  = glm::dot(s, p) * inv;
+    if (w1 < 0.0f || w1 > 1.0f) continue;
+    glm::vec3 q   = glm::cross(s, e1);
+    float     w2  = glm::dot(dir, q) * inv;
+    if (w2 < 0.0f || w1 + w2 > 1.0f) continue;
+    float     t   = glm::dot(e2, q) * inv;
+    if (t <= 0.0f || (found && t >= hit.t)) continue;
+
+    found        = true;
+    hit.t        = t;
+    hit.triangle = static_cast<std::uint32_t>(i / 3);
+    hit.uv       = a.uv * (1.0f - w1 - w2) + b.uv * w1 + c.uv * w2;
+  }
+  return found;
+}
+
 std::uint32_t append(Mesh& into, const Mesh& more) {
   std::uint32_t base  = static_cast<std::uint32_t>(into.vertices.size());
   std::uint32_t first = static_cast<std::uint32_t>(into.indices.size());
