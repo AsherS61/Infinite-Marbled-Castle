@@ -34,8 +34,8 @@ def render(imc, strokes, out, *opts, knob=0, view=()):
         cmd += ["--opt", o]
     for o in opts:
         cmd += ["--opt", o]
-    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=600)
-    return np.asarray(Image.open(out).convert("RGB"))
+    log = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=600).stdout
+    return np.asarray(Image.open(out).convert("RGB")), log
 
 
 def main():
@@ -43,6 +43,8 @@ def main():
     ap.add_argument("--strokes", default=os.path.join(ROOT, "reference", "test_strokes.txt"))
     ap.add_argument("--eye", type=float, nargs=3, default=list(cv.EYE), help="camera, metres")
     ap.add_argument("--look", type=float, nargs=3, default=list(cv.TARGET), help="look-at point")
+    ap.add_argument("--opt", action="append", default=[],
+                    help="extra engine --opt name=value for every render, e.g. bakeres=512")
     ap.add_argument("--recent", type=int, nargs="+", default=[0, 3, 50], help="hybrid windows")
     ap.add_argument("--python", action="store_true", help="truth from the Python reference")
     ap.add_argument("--ss", type=int, default=8, help="Python truth: ss x ss samples a pixel")
@@ -56,6 +58,8 @@ def main():
     view = ["eye=" + ",".join(f"{x:g}" for x in a.eye), "look=" + ",".join(f"{x:g}" for x in a.look)]
     name = os.path.splitext(os.path.basename(a.strokes))[0]
     name += "_" + "_".join(view).replace(",", "_").replace("=", "")
+    name += "".join("_" + o.replace("=", "") for o in a.opt)
+    view += a.opt
     mask = cv.wall_mask()
     ys, xs = np.nonzero(mask)
 
@@ -63,8 +67,8 @@ def main():
         truth = cv.shade(cv.reference(mask, a.ss, a.strokes, None, a.out))
         label = f"Python {a.ss * a.ss} spp"
     else:
-        img = render(a.imc, a.strokes, os.path.join(a.out, f"{name}_truth.png"), "method=direct",
-                     knob=a.truth_knob, view=view)
+        img, _ = render(a.imc, a.strokes, os.path.join(a.out, f"{name}_truth.png"), "method=direct",
+                        knob=a.truth_knob, view=view)
         truth = img[ys, xs]
         label = f"GPU direct {a.truth_knob ** 2} spp"
 
@@ -74,8 +78,11 @@ def main():
     print(f"{name}: PSNR over {len(ys)} back-wall px against {label}")
     for title, opts in runs:
         tag = title.replace(",", "").replace(" ", "_").replace("=", "")
-        img = render(a.imc, a.strokes, os.path.join(a.out, f"{name}_{tag}.png"), *opts, view=view)[ys, xs]
-        print(f"  {title:18} {cv.psnr(img, truth):6.2f} dB")
+        img, log = render(a.imc, a.strokes, os.path.join(a.out, f"{name}_{tag}.png"), *opts, view=view)
+        print(f"  {title:18} {cv.psnr(img[ys, xs], truth):6.2f} dB")
+        if title == "baked":
+            atlas = [l.strip() for l in log.splitlines() if "atlas" in l]
+            print(f"  ({atlas[0] if atlas else 'no atlas line'})")
 
 
 if __name__ == "__main__":
