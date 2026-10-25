@@ -34,6 +34,9 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--knob n` | Mixwell samples a pixel: an n x n grid (0 = default 2 x 2, max 16). Reserved for `marble()` |
 | `--opt strokes=f.txt` | load strokes from a file (the format F5 writes) |
 | `--opt overlay=1` | start with the F3 overlay on |
+| `--size WxH` | render size, e.g. `1920x1080` (default 1280x720) |
+| `--opt binning=0` | walk every stroke instead of the stroke grid (a reference: renders are bit-identical) |
+| `--opt cell=h` | stroke grid cell edge in metres (default 0.25) |
 
 ### Keys
 
@@ -98,6 +101,21 @@ Stroke strokeAt(uint i);
 ```
 
 `marble()` should apply only the strokes whose `surface` equals `drawSurface()`. For Mixwell's reverse drift, walk them newest to oldest.
+
+#### Binned walk
+
+Undo strokes through the stroke grid rather than looping over all of them:
+
+```glsl
+StrokeCursor c = strokeCursor();
+Stroke s;
+while (nextStroke(c, p, s)) p += reverseDrift(s, p);   // newest to oldest, following p
+```
+
+Each surface's tray has a grid (`src/utils/StrokeGrid.h`, rebuilt on the CPU when strokes change).
+- **What a cell lists:** oldest first, the strokes that can move a point inside it. For a segment stroke, that's any cell within 10·r + 1 mm of it, where 10·r is the reach of `rdSegment`'s mask. Line and comb strokes are listed in every cell of their surface.
+- **How the walk follows the point:** undoing a stroke moves the point, so the walk always reads the list of the cell the point is in now, resuming below the last stroke it applied.
+- **Exactness:** a stroke missing from that list contributes exactly zero there, so the output is bit-identical to `--opt binning=0`.
 
 Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r extra`. Use them for repeatable scenes, for example the 10 / 100 / 1,000-stroke evaluation runs.
 

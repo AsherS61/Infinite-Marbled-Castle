@@ -77,6 +77,7 @@ add_library(imccore STATIC
   src/utils/image.cpp
   src/utils/Mesh.cpp
   src/utils/Stroke.cpp
+  src/utils/StrokeGrid.cpp
 )
 
 target_include_directories(imccore PUBLIC

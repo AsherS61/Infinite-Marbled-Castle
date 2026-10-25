@@ -10,8 +10,10 @@
 
 inline constexpr std::uint32_t TEXTURE_SLOTS = 3;
 
-// Binding of the one storage buffer every set has, after the uniform and the textures.
+// Storage buffers every set has, after the uniform and the textures: slot i is at
+// binding STORAGE_BINDING + i.
 inline constexpr std::uint32_t STORAGE_BINDING = 1 + TEXTURE_SLOTS;
+inline constexpr std::uint32_t STORAGE_SLOTS   = 2;
 
 struct Descriptors {
   VkDescriptorSetLayout        layout = VK_NULL_HANDLE;
@@ -31,7 +33,7 @@ void bindTexture(const Device& dev, VkDescriptorSet set, std::uint32_t slot, VkI
 
 void bindUniform(const Device& dev, VkDescriptorSet set, const Buffer& uniform);
 
-void bindStorage(const Device& dev, VkDescriptorSet set, const Buffer& storage);
+void bindStorage(const Device& dev, VkDescriptorSet set, std::uint32_t slot, const Buffer& storage);
 
 VkPipelineLayout createPipelineLayout(const Device& dev, const Descriptors& descs,
                                       std::uint32_t pushSize = 0);
