@@ -22,12 +22,28 @@ const uint BRUSH_SEGMENT   = 0u;
 const uint BRUSH_LINE      = 1u;
 const uint BRUSH_NONPAREIL = 2u;
 
+// How the room pass gets its colour; see renderMethod().
+const uint METHOD_DIRECT = 0u;  // marble() evaluates every stroke
+const uint METHOD_BAKED  = 1u;  // sample the bake only
+const uint METHOD_HYBRID = 2u;  // marble() may use the bake for strokes [0, bakedCount())
+const uint METHOD_SELECT = 3u;  // per pixel: direct where the bake would be magnified, else hybrid
+
+// Where a surface is in the bake atlas (bake.glsl): atlasUV = trayUV * map.xy + map.zw,
+// valid for trayUV in [covers.xy, covers.zw].
+struct BakeMap {
+  vec4 map;
+  vec4 covers;
+};
+
 layout(std430, set = 0, binding = 4) readonly buffer StrokeBuffer {
-  uint   count;
-  uint   pad0;
-  uint   pad1;
-  uint   pad2;
-  Stroke strokes[];
+  uint    count;
+  uint    baked;   // strokes [0, baked) are in the bake atlas
+  uint    method;  // METHOD_*
+  uint    pad0;
+  vec2    atlasSize;  // bake atlas, texels
+  vec2    pad1;
+  BakeMap bake[8];
+  Stroke  strokes[];
 } strokeBuffer;
 
 layout(push_constant) uniform DrawSurface {
@@ -36,6 +52,8 @@ layout(push_constant) uniform DrawSurface {
 
 uint   drawSurface()       { return drawSurfaceBlock.id; }
 uint   strokeCount()       { return strokeBuffer.count; }
+uint   bakedCount()        { return strokeBuffer.baked; }
+uint   renderMethod()      { return strokeBuffer.method; }
 Stroke strokeAt(uint i)    { return strokeBuffer.strokes[i]; }
 
 // ---------------------------------------------------------------------------------------
@@ -70,6 +88,7 @@ const uint NO_CELL = 0xffffffffu;
 
 struct StrokeCursor {
   uint        surface;
+  uint        lowest;  // strokes with index < lowest are not visited
   bool        binned;  // false: walk every stroke on the surface
   GridSurface grid;    // the surface's grid, read once
   uint cell;   // grid cell whose list is being walked, NO_CELL before the first step
@@ -85,22 +104,28 @@ uint strokeCell(GridSurface g, vec2 p) {
   return g.cellBase + uint(f.y) * g.dimX + uint(f.x);
 }
 
-StrokeCursor strokeCursor() {
+// Walks only strokes with lowest <= index < below.
+StrokeCursor strokeCursorRange(uint lowest, uint below) {
   StrokeCursor c;
   c.surface = drawSurface();
+  c.lowest  = lowest;
   c.binned  = strokeGrid.enabled != 0u && c.surface < strokeGrid.surfaceCount;
   if (c.binned) c.grid = strokeGrid.surfaces[c.surface];
   c.cell    = NO_CELL;
   c.first   = 0u;
   c.next    = 0u;
-  c.below   = strokeCount();
+  c.below   = min(below, strokeCount());
   return c;
+}
+
+StrokeCursor strokeCursor() {
+  return strokeCursorRange(0u, strokeCount());
 }
 
 // The next older stroke that can move p, on the cursor's surface. False when none is left.
 bool nextStroke(inout StrokeCursor c, vec2 p, out Stroke s) {
   if (!c.binned) {
-    while (c.below > 0u) {
+    while (c.below > c.lowest) {
       --c.below;
       s = strokeAt(c.below);
       if (s.surface == c.surface) return true;
@@ -124,9 +149,11 @@ bool nextStroke(inout StrokeCursor c, vec2 p, out Stroke s) {
     c.next = lo;
   }
   if (c.next == 0u) return false;
+  uint index = strokeGrid.data[c.first + c.next - 1u];
+  if (index < c.lowest) return false;  // lists are ascending: nothing older is wanted
   --c.next;
-  c.below = strokeGrid.data[c.first + c.next];
-  s = strokeAt(c.below);
+  c.below = index;
+  s = strokeAt(index);
   return true;
 }
 

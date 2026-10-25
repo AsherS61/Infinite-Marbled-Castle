@@ -143,8 +143,10 @@ Texture createTexture(const Device& dev, const std::vector<Image>& levels, VkFor
 }
 
 Texture createRenderTexture(const Device& dev, std::uint32_t width, std::uint32_t height,
-                            VkFormat format)
+                            VkFormat format, std::uint32_t levels)
 {
+  if (levels == 0 || levels > fullMipCount(width, height))
+    throw std::runtime_error("createRenderTexture: bad level count");
   texelBytes(format);
 
   VkFormatProperties support{};
@@ -156,21 +158,33 @@ Texture createRenderTexture(const Device& dev, std::uint32_t width, std::uint32_
   texture.format       = format;
   texture.width        = width;
   texture.height       = height;
-  texture.levels       = 1;
+  texture.levels       = levels;
   texture.renderTarget = true;
 
-  createImage(dev, width, height, 1, format,
+  if (levels > 1) {
+    VkFormatProperties props{};
+    vkGetPhysicalDeviceFormatProperties(dev.gpu, format, &props);
+    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if ((props.optimalTilingFeatures & need) != need)
+      throw std::runtime_error(std::string("this GPU cannot blit mips of ") + formatName(format));
+  }
+
+  createImage(dev, width, height, levels, format,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT, isRgba8(format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
               texture.image, texture.memory, texture.view);
   createViews(dev, texture);
+  texture.attachView = levels > 1
+    ? createView(dev, texture.image, format, VK_IMAGE_ASPECT_COLOR_BIT, 1)
+    : texture.view;
 
   submitNow(dev, [&](VkCommandBuffer cmd) {
     transitionImage(cmd, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue       zero{};
-    VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1 };
     vkCmdClearColorImage(cmd, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
     transitionImage(cmd, texture.image, VK_IMAGE_ASPECT_COLOR_BIT,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -178,8 +192,32 @@ Texture createRenderTexture(const Device& dev, std::uint32_t width, std::uint32_
   return texture;
 }
 
+void generateMips(VkCommandBuffer cmd, const Texture& texture) {
+  constexpr VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+  constexpr VkImageLayout      READ  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  for (std::uint32_t level = 1; level < texture.levels; ++level) {
+    transitionImage(cmd, texture.image, COLOR, READ, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, level - 1, 1);
+    transitionImage(cmd, texture.image, COLOR, READ, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, level, 1);
+
+    VkImageBlit blit{};
+    blit.srcSubresource = { COLOR, level - 1, 0, 1 };
+    blit.srcOffsets[1]  = { static_cast<std::int32_t>(levelWidth(texture, level - 1)),
+                            static_cast<std::int32_t>(levelHeight(texture, level - 1)), 1 };
+    blit.dstSubresource = { COLOR, level, 0, 1 };
+    blit.dstOffsets[1]  = { static_cast<std::int32_t>(levelWidth(texture, level)),
+                            static_cast<std::int32_t>(levelHeight(texture, level)), 1 };
+    vkCmdBlitImage(cmd, texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, texture.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+    transitionImage(cmd, texture.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, READ, level - 1, 1);
+    transitionImage(cmd, texture.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, READ, level, 1);
+  }
+}
+
 void destroyTexture(const Device& dev, Texture& texture) {
   if (texture.image == VK_NULL_HANDLE) return;
+  if (texture.attachView != VK_NULL_HANDLE && texture.attachView != texture.view)
+    vkDestroyImageView(dev.device, texture.attachView, nullptr);
   if (texture.srgbView != VK_NULL_HANDLE && texture.srgbView != texture.view)
     vkDestroyImageView(dev.device, texture.srgbView, nullptr);
   if (texture.unormView != VK_NULL_HANDLE && texture.unormView != texture.view)

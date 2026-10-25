@@ -26,13 +26,35 @@ static_assert(offsetof(Stroke, surface) == 20, "surface must start at byte 20");
 static_assert(offsetof(Stroke, brush)   == 24, "brush must start at byte 24");
 static_assert(offsetof(Stroke, extra)   == 28, "extra must start at byte 28");
 
-// The buffer starts with this header, then the strokes.
-struct StrokeHeader {
-  std::uint32_t count = 0;
-  std::uint32_t pad[3]{};
+// How the room pass gets its colour (StrokeHeader::method).
+inline constexpr std::uint32_t METHOD_DIRECT = 0;  // marble() evaluates every stroke
+inline constexpr std::uint32_t METHOD_BAKED  = 1;  // sample the bake only
+inline constexpr std::uint32_t METHOD_HYBRID = 2;  // marble() may use the bake for strokes [0, baked)
+inline constexpr std::uint32_t METHOD_SELECT = 3;  // per pixel: direct where the bake would be magnified, else hybrid
+inline constexpr std::uint32_t METHOD_COUNT  = 4;
+
+inline constexpr std::uint32_t STROKE_MAX_SURFACES = 8;
+
+// Where surface s is in the bake atlas: atlasUV = trayUV * map.xy + map.zw, valid for trayUV
+// in [covers.xy, covers.zw].
+struct BakeMap {
+  glm::vec4 map{0.0f};
+  glm::vec4 covers{0.0f};
 };
 
-static_assert(sizeof(StrokeHeader) == 16, "the strokes array starts at byte 16 in strokes.glsl");
+// The buffer starts with this header, then the strokes.
+struct StrokeHeader {
+  std::uint32_t count  = 0;
+  std::uint32_t baked  = 0;  // strokes [0, baked) are in the bake atlas
+  std::uint32_t method = METHOD_DIRECT;
+  std::uint32_t pad0   = 0;
+  glm::vec2     atlasSize{1.0f};  // texels
+  glm::vec2     pad1{0.0f};
+  BakeMap       bake[STROKE_MAX_SURFACES]{};
+};
+
+static_assert(sizeof(BakeMap) == 32, "BakeMap must match strokes.glsl");
+static_assert(sizeof(StrokeHeader) == 288, "the strokes array starts at byte 288 in strokes.glsl");
 
 inline constexpr std::uint32_t BRUSH_SEGMENT   = 0;
 inline constexpr std::uint32_t BRUSH_LINE      = 1;
