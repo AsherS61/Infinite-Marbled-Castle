@@ -7,7 +7,7 @@ Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uin
   if (setCount == 0) throw std::runtime_error("createDescriptors needs at least one set");
   Descriptors descs{};
 
-  VkDescriptorSetLayoutBinding bindings[2 + TEXTURE_SLOTS]{};
+  VkDescriptorSetLayoutBinding bindings[1 + TEXTURE_SLOTS + STORAGE_SLOTS]{};
   bindings[0].binding         = 0;
   bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
   bindings[0].descriptorCount = 1;
@@ -18,14 +18,16 @@ Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uin
     bindings[i].descriptorCount = 1;
     bindings[i].stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
   }
-  bindings[STORAGE_BINDING].binding         = STORAGE_BINDING;
-  bindings[STORAGE_BINDING].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  bindings[STORAGE_BINDING].descriptorCount = 1;
-  bindings[STORAGE_BINDING].stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  for (std::uint32_t i = STORAGE_BINDING; i < STORAGE_BINDING + STORAGE_SLOTS; ++i) {
+    bindings[i].binding         = i;
+    bindings[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[i].descriptorCount = 1;
+    bindings[i].stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  }
 
   VkDescriptorSetLayoutCreateInfo layoutCI{};
   layoutCI.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  layoutCI.bindingCount = 2 + TEXTURE_SLOTS;
+  layoutCI.bindingCount = 1 + TEXTURE_SLOTS + STORAGE_SLOTS;
   layoutCI.pBindings    = bindings;
   check(vkCreateDescriptorSetLayout(dev.device, &layoutCI, nullptr, &descs.layout),
         "vkCreateDescriptorSetLayout");
@@ -36,7 +38,7 @@ Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uin
   poolSizes[1].type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   poolSizes[1].descriptorCount = setCount * TEXTURE_SLOTS;
   poolSizes[2].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  poolSizes[2].descriptorCount = setCount;
+  poolSizes[2].descriptorCount = setCount * STORAGE_SLOTS;
 
   VkDescriptorPoolCreateInfo poolCI{};
   poolCI.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -75,7 +77,8 @@ Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uin
 
   for (VkDescriptorSet set : descs.sets) {
     bindUniform(dev, set, uniform);
-    bindStorage(dev, set, descs.dummyStorage);
+    for (std::uint32_t slot = 0; slot < STORAGE_SLOTS; ++slot)
+      bindStorage(dev, set, slot, descs.dummyStorage);
     for (std::uint32_t slot = 0; slot < TEXTURE_SLOTS; ++slot)
       bindTexture(dev, set, slot, descs.dummy.view, descs.dummySampler);
   }
@@ -277,7 +280,9 @@ VkPipeline createPipeline(const Device& dev,
   return pipeline;
 }
 
-void bindStorage(const Device& dev, VkDescriptorSet set, const Buffer& storage) {
+void bindStorage(const Device& dev, VkDescriptorSet set, std::uint32_t slot, const Buffer& storage) {
+  if (slot >= STORAGE_SLOTS) throw std::runtime_error("bindStorage: slot is 0 or 1");
+
   VkDescriptorBufferInfo bufInfo{};
   bufInfo.buffer = storage.handle;
   bufInfo.offset = 0;
@@ -286,7 +291,7 @@ void bindStorage(const Device& dev, VkDescriptorSet set, const Buffer& storage) 
   VkWriteDescriptorSet write{};
   write.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
   write.dstSet          = set;
-  write.dstBinding      = STORAGE_BINDING;
+  write.dstBinding      = STORAGE_BINDING + slot;
   write.descriptorCount = 1;
   write.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   write.pBufferInfo     = &bufInfo;

@@ -15,6 +15,8 @@ struct Args {
   bool          knobSet   = false;
   float         knobf     = 0.0f;
   bool          knobfSet  = false;
+  std::uint32_t width     = 0;  // --size WxH; 0 keeps the program's default
+  std::uint32_t height    = 0;
 
   std::map<std::string, std::string> options;
 };
