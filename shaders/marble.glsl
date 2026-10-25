@@ -23,14 +23,12 @@ vec2 mwReverseDrift(Stroke s, vec2 p) {
   return rdNonpareil(p - s.a, s.r, s.b - s.a, s.extra, MW_COMB_PASSES);
 }
 
-// The marbling at one exact point on the tray of the surface being drawn.
+// The marbling at one exact point on the tray of the surface being drawn. The cursor walks
+// that surface's strokes newest to oldest, only those that can reach where p is now.
 vec3 mwEvaluate(vec2 p) {
-  uint surface = drawSurface();
-  for (uint k = strokeCount(); k-- > 0u;) {
-    Stroke s = strokeAt(k);
-    if (s.surface != surface) continue;
-    p += mwReverseDrift(s, p);
-  }
+  StrokeCursor c = strokeCursor();
+  Stroke s;
+  while (nextStroke(c, p, s)) p += mwReverseDrift(s, p);
   return mwBasePaint(p);
 }
 

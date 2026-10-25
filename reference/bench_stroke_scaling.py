@@ -28,9 +28,11 @@ PASS_ROW = re.compile(r"^\s+(\w+)\s+([\d.]+)\s+([\d.]+)\s*$")
 GPU_ROW = re.compile(r"^\s+gpu\s+(.+?)\s*$")
 
 
-def run_imc(imc, strokes, knob, save=None, timeout=120):
+def run_imc(imc, strokes, knob, cell=None, save=None, timeout=120):
     """{pass: (median ms, p99 ms)} and the gpu name from one headless run."""
     cmd = [imc, "--headless", "--knob", str(knob), "--opt", f"strokes={strokes}"]
+    if cell is not None:
+        cmd += ["--opt", f"cell={cell}"]
     if save:
         cmd += ["--save", save]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True).stdout
@@ -56,12 +58,15 @@ def main():
     ap.add_argument("--layouts", nargs="+", default=["spread", "back"])
     ap.add_argument("--knobs", type=int, nargs="+", default=[1, 0],
                     help="--knob values: n x n samples a pixel, 0 = marble.glsl default (2)")
+    ap.add_argument("--cells", type=float, nargs="+", default=[None],
+                    help="stroke grid cell sizes in metres (--opt cell=h); default the engine's")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--max-frame-ms", type=float, default=100.0,
                     help="skip larger counts of a series once its room median exceeds this")
     ap.add_argument("--save-at", type=int, default=1000, help="save one PNG per layout at this count")
     ap.add_argument("--imc", default=os.path.join(ROOT, "build", "imc"))
     ap.add_argument("--out", default=os.path.join(ROOT, "reference", "results"))
+    ap.add_argument("--name", default="stroke_scaling", help="CSV file name prefix")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -69,66 +74,65 @@ def main():
     commit = git_head()
     raw, summary = [], []
 
-    for layout in a.layouts:
-        for knob in a.knobs:
-            spp = (knob or 2) ** 2
-            too_slow = False
-            for count in sorted(a.counts):
-                key = dict(layout=layout, count=count, spp=spp, knob=knob)
-                if too_slow:
-                    summary.append(dict(key, status="skipped"))
-                    print(f"{layout:6} N={count:5} {spp:2} spp: skipped (previous count too slow)")
-                    continue
-                path = os.path.join(stroke_dir, f"{layout}_{count}.txt")
-                gen_strokes.write(path, gen_strokes.generate(layout, count),
-                                  f"gen_strokes.py --layout {layout} --count {count} --seed 0")
-                runs = []
-                for rep in range(a.reps):
-                    save = None
-                    if rep == 0 and knob == 0 and count == a.save_at:
-                        save = os.path.join(ROOT, "report", f"stroke_scaling_{layout}_{count}.png")
-                    passes, gpu = run_imc(a.imc, path, knob, save)
-                    runs.append(passes)
-                    raw.append(dict(key, rep=rep, commit=commit, gpu=gpu,
-                                    room_median_ms=passes["room"][0], room_p99_ms=passes["room"][1],
-                                    frame_median_ms=passes.get("frame", (np.nan,))[0],
-                                    frame_p99_ms=passes.get("frame", (np.nan, np.nan))[1]))
-                med = float(np.median([r["room"][0] for r in runs]))
-                p99 = float(np.median([r["room"][1] for r in runs]))
-                summary.append(dict(key, status="ok", room_median_ms=med, room_p99_ms=p99))
-                print(f"{layout:6} N={count:5} {spp:2} spp: room median {med:8.3f} ms, p99 {p99:8.3f} ms")
-                too_slow = med > a.max_frame_ms
+    for layout, knob, cell in [(l, k, c) for l in a.layouts for k in a.knobs for c in a.cells]:
+        spp = (knob or 2) ** 2
+        too_slow = False
+        for count in sorted(a.counts):
+            key = dict(layout=layout, count=count, spp=spp, knob=knob, cell=cell or "default")
+            if too_slow:
+                summary.append(dict(key, status="skipped"))
+                print(f"{layout:6} N={count:5} {spp:2} spp cell {key['cell']}: skipped (previous count too slow)")
+                continue
+            path = os.path.join(stroke_dir, f"{layout}_{count}.txt")
+            gen_strokes.write(path, gen_strokes.generate(layout, count),
+                              f"gen_strokes.py --layout {layout} --count {count} --seed 0")
+            runs = []
+            for rep in range(a.reps):
+                save = None
+                if rep == 0 and knob == 0 and count == a.save_at and cell == a.cells[0]:
+                    save = os.path.join(ROOT, "report", f"stroke_scaling_{layout}_{count}.png")
+                passes, gpu = run_imc(a.imc, path, knob, cell, save)
+                runs.append(passes)
+                raw.append(dict(key, rep=rep, commit=commit, gpu=gpu,
+                                room_median_ms=passes["room"][0], room_p99_ms=passes["room"][1],
+                                frame_median_ms=passes.get("frame", (np.nan,))[0],
+                                frame_p99_ms=passes.get("frame", (np.nan, np.nan))[1]))
+            med = float(np.median([r["room"][0] for r in runs]))
+            p99 = float(np.median([r["room"][1] for r in runs]))
+            summary.append(dict(key, status="ok", room_median_ms=med, room_p99_ms=p99))
+            print(f"{layout:6} N={count:5} {spp:2} spp cell {key['cell']}: room median {med:8.3f} ms, p99 {p99:8.3f} ms")
+            too_slow = med > a.max_frame_ms
 
     # Ratios against the smallest measured count of the same layout and spp.
     for row in summary:
         if row["status"] != "ok":
             continue
         base = min((r for r in summary if r["status"] == "ok" and r["layout"] == row["layout"]
-                    and r["spp"] == row["spp"]), key=lambda r: r["count"])
+                    and r["spp"] == row["spp"] and r["cell"] == row["cell"]), key=lambda r: r["count"])
         row["ratio_median"] = row["room_median_ms"] / base["room_median_ms"]
         row["ratio_p99"] = row["room_p99_ms"] / base["room_p99_ms"]
 
-    fields = ["layout", "count", "spp", "knob", "rep", "commit", "gpu", "room_median_ms",
+    fields = ["layout", "count", "spp", "knob", "cell", "rep", "commit", "gpu", "room_median_ms",
               "room_p99_ms", "frame_median_ms", "frame_p99_ms"]
-    with open(os.path.join(a.out, "stroke_scaling.csv"), "w", newline="") as f:
+    with open(os.path.join(a.out, f"{a.name}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(raw)
-    fields = ["layout", "count", "spp", "knob", "status", "room_median_ms", "room_p99_ms",
+    fields = ["layout", "count", "spp", "knob", "cell", "status", "room_median_ms", "room_p99_ms",
               "ratio_median", "ratio_p99"]
-    with open(os.path.join(a.out, "stroke_scaling_summary.csv"), "w", newline="") as f:
+    with open(os.path.join(a.out, f"{a.name}_summary.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields, restval="")
         w.writeheader()
         w.writerows(summary)
 
-    print(f"\n| layout | N | spp | room median ms | room p99 ms | x vs smallest N |")
-    print("|---|---|---|---|---|---|")
+    print(f"\n| layout | N | spp | cell | room median ms | room p99 ms | x vs smallest N |")
+    print("|---|---|---|---|---|---|---|")
     for r in summary:
         if r["status"] == "ok":
-            print(f"| {r['layout']} | {r['count']} | {r['spp']} | {r['room_median_ms']:.3f} | "
+            print(f"| {r['layout']} | {r['count']} | {r['spp']} | {r['cell']} | {r['room_median_ms']:.3f} | "
                   f"{r['room_p99_ms']:.3f} | {r['ratio_median']:.2f} |")
         else:
-            print(f"| {r['layout']} | {r['count']} | {r['spp']} | skipped | | |")
+            print(f"| {r['layout']} | {r['count']} | {r['spp']} | {r['cell']} | skipped | | |")
 
 
 if __name__ == "__main__":
