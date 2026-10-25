@@ -19,6 +19,8 @@ make imc ARGS="--headless --save report/room.png"
 
 On Windows: `make.bat imc [args]`.
 
+Validation: Debug builds turn on `VK_LAYER_KHRONOS_validation`. For synchronization validation as well, run with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`.
+
 Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMake downloads the two stb headers into `external/stb` at a pinned commit and checks their SHA-256. Debug builds need `VK_LAYER_KHRONOS_validation`. Arch: `vulkan-validation-layers`.
 
 ### Flags
@@ -29,6 +31,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--save f.png` | write the first frame to a PNG |
 | `--mode m` | start in debug mode m (see keys) |
 | `--time T` | freeze shader time at T |
+| `--opt strokes=f.txt` | load strokes from a file (the format F5 writes) |
+| `--opt overlay=1` | start with the F3 overlay on |
 
 ### Keys
 
@@ -39,8 +43,10 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Space / C | up / down |
 | Shift | run (3x) |
 | Scroll | walking speed |
-| Left-drag | drag across the surface under the crosshair; printed on release |
-| F3 | debug overlay: aim ring at the crosshair hit, drag line while dragging |
+| Left-drag | drag across the surface under the crosshair; on release it becomes a stroke |
+| Backspace / Delete | undo the last stroke / clear all strokes |
+| F5 | save the strokes to `report/strokes.txt` |
+| F3 | debug overlay: aim ring, drag in progress (orange), recorded strokes (blue) |
 | Tab | free / recapture the mouse |
 | 0 | marble |
 | 1 | tray UV (1 colour cycle per metre) |
@@ -69,6 +75,7 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 | `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line |
 | `shaders/crosshair.frag` | screen-centre crosshair overlay |
 | `shaders/marble.glsl` | **`vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)`**: the marbling hook |
+| `shaders/strokes.glsl` | the stroke buffer `marble()` reads; mirrors `src/utils/Stroke.h` |
 
 ### The `marble()` contract
 
@@ -77,6 +84,21 @@ Every surface carries a *tray UV*: its position on the unrolled surface, in metr
 - Curved walls are unrolled by arc length (`arcWall()` in `src/utils/Mesh.cpp`).
 
 `room.frag` calls `marble(trayUV, dFdx(uv), dFdy(uv))` and expects linear RGB back. The two derivatives are the pixel footprint, which lets the pattern filter itself at a distance. The current body is a filtered checker with stripes as a placeholder. Replace it with the Mixwell evaluation and keep the signature.
+
+### Strokes
+
+Each left-drag released on the surface it started on becomes one stroke: a tine of radius 3 cm dragged from `a` to `b` in that surface's tray. Strokes go into a storage buffer (binding 4) that `shaders/strokes.glsl` exposes to `marble()`:
+
+```glsl
+uint   drawSurface();   // the surface being shaded
+uint   strokeCount();   // strokes in the buffer, all surfaces, oldest first
+Stroke strokeAt(uint i);
+// struct Stroke { vec2 a, b; float r; uint surface; uint brush; float extra; }   // 32 bytes
+```
+
+`marble()` should apply only the strokes whose `surface` equals `drawSurface()`. For Mixwell's reverse drift, walk them newest to oldest.
+
+Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r extra`. Use them for repeatable scenes, for example the 10 / 100 / 1,000-stroke evaluation runs.
 
 ## Hardware tested
 

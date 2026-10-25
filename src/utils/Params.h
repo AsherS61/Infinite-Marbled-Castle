@@ -22,8 +22,10 @@ struct Params {
   glm::vec4     dragFrom{0.0f};  // tray uv where the current drag started, surface id
 };
 
-inline constexpr float AIM_HIT  = 1.0f;
-inline constexpr float AIM_HELD = 2.0f;
+// aim.w is a sum of these flags.
+inline constexpr float AIM_HIT  = 1.0f;  // the crosshair is on a surface
+inline constexpr float AIM_HELD = 2.0f;  // a drag is in progress
+inline constexpr float AIM_SHOW = 4.0f;  // the F3 overlay is on
 
 static_assert(sizeof(Params) == 288,               "Params must match the std140 block in params.glsl");
 static_assert(offsetof(Params, resolution) ==   0, "resolution must start at byte 0");

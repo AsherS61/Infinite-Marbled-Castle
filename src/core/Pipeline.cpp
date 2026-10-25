@@ -1,12 +1,13 @@
 #include "core/Pipeline.h"
 
+#include <cstring>
 #include <stdexcept>
 
 Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uint32_t setCount) {
   if (setCount == 0) throw std::runtime_error("createDescriptors needs at least one set");
   Descriptors descs{};
 
-  VkDescriptorSetLayoutBinding bindings[1 + TEXTURE_SLOTS]{};
+  VkDescriptorSetLayoutBinding bindings[2 + TEXTURE_SLOTS]{};
   bindings[0].binding         = 0;
   bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
   bindings[0].descriptorCount = 1;
@@ -17,24 +18,30 @@ Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uin
     bindings[i].descriptorCount = 1;
     bindings[i].stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
   }
+  bindings[STORAGE_BINDING].binding         = STORAGE_BINDING;
+  bindings[STORAGE_BINDING].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  bindings[STORAGE_BINDING].descriptorCount = 1;
+  bindings[STORAGE_BINDING].stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
   VkDescriptorSetLayoutCreateInfo layoutCI{};
   layoutCI.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  layoutCI.bindingCount = 1 + TEXTURE_SLOTS;
+  layoutCI.bindingCount = 2 + TEXTURE_SLOTS;
   layoutCI.pBindings    = bindings;
   check(vkCreateDescriptorSetLayout(dev.device, &layoutCI, nullptr, &descs.layout),
         "vkCreateDescriptorSetLayout");
 
-  VkDescriptorPoolSize poolSizes[2]{};
+  VkDescriptorPoolSize poolSizes[3]{};
   poolSizes[0].type            = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
   poolSizes[0].descriptorCount = setCount;
   poolSizes[1].type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   poolSizes[1].descriptorCount = setCount * TEXTURE_SLOTS;
+  poolSizes[2].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  poolSizes[2].descriptorCount = setCount;
 
   VkDescriptorPoolCreateInfo poolCI{};
   poolCI.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   poolCI.maxSets       = setCount;
-  poolCI.poolSizeCount = 2;
+  poolCI.poolSizeCount = 3;
   poolCI.pPoolSizes    = poolSizes;
   check(vkCreateDescriptorPool(dev.device, &poolCI, nullptr, &descs.pool), "vkCreateDescriptorPool");
 
@@ -62,8 +69,13 @@ Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uin
   samplerCI.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   check(vkCreateSampler(dev.device, &samplerCI, nullptr, &descs.dummySampler), "vkCreateSampler");
 
+  // Zeroed, so a shader that reads a leading count from it sees no entries.
+  descs.dummyStorage = createBuffer(dev, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+  std::memset(descs.dummyStorage.mapped, 0, 256);
+
   for (VkDescriptorSet set : descs.sets) {
     bindUniform(dev, set, uniform);
+    bindStorage(dev, set, descs.dummyStorage);
     for (std::uint32_t slot = 0; slot < TEXTURE_SLOTS; ++slot)
       bindTexture(dev, set, slot, descs.dummy.view, descs.dummySampler);
   }
@@ -71,6 +83,7 @@ Descriptors createDescriptors(const Device& dev, const Buffer& uniform, std::uin
 }
 
 void destroyDescriptors(const Device& dev, Descriptors& descs) {
+  destroyBuffer(dev, descs.dummyStorage);
   vkDestroySampler(dev.device, descs.dummySampler, nullptr);
   destroyTexture(dev, descs.dummy);
   vkDestroyDescriptorPool(dev.device, descs.pool, nullptr);
@@ -262,4 +275,20 @@ VkPipeline createPipeline(const Device& dev,
   check(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &pipeline),
         "vkCreateGraphicsPipelines");
   return pipeline;
+}
+
+void bindStorage(const Device& dev, VkDescriptorSet set, const Buffer& storage) {
+  VkDescriptorBufferInfo bufInfo{};
+  bufInfo.buffer = storage.handle;
+  bufInfo.offset = 0;
+  bufInfo.range  = storage.size;
+
+  VkWriteDescriptorSet write{};
+  write.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet          = set;
+  write.dstBinding      = STORAGE_BINDING;
+  write.descriptorCount = 1;
+  write.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write.pBufferInfo     = &bufInfo;
+  vkUpdateDescriptorSets(dev.device, 1, &write, 0, nullptr);
 }

@@ -2,16 +2,19 @@
 
 A direct numpy port, in float64, of the parts of the authors' MixwellBrush.glsl we use
 (rdLine1DS, rdLine, rdNonpareil, the adaptive-midpoint Mixwell brush behind rdSegment) and
-of our base paint (shaders/mixwell_paint.glsl). The stroke list is parsed from
-shaders/mixwell_test_strokes.glsl, so GPU and reference always share one source.
+of our base paint (shaders/mixwell_paint.glsl). Strokes come from a stroke file in the
+engine's format (reference/test_strokes.txt by default), the same file the engine loads with
+--opt strokes=FILE, so GPU and reference always share one scene.
 
-Run as a script to render a tray region to a PNG at high supersampling:
+The reverse-drift functions are translated from MixwellBrush.glsl, MIT licensed,
+Copyright (c) 2026 Doug L. James and Ethan James (github.com/dougjam/mixwell-2026 @ cd55250).
+
+Run as a script to render one surface's tray region to a PNG at high supersampling:
     python3 reference/mixwell_ref.py --out report/ref_tray.png
 """
 
 import argparse
 import os
-import re
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
@@ -38,20 +41,28 @@ MW_INKS = np.array([
 
 # --- strokes ----------------------------------------------------------------------------
 
-_STROKE = re.compile(
-    r"Stroke\(\s*vec2\(([^,]+),([^)]+)\),\s*vec2\(([^,]+),([^)]+)\),"
-    r"\s*([^,]+),\s*(\d+)u,\s*(\d+)u,\s*([^)]+)\)")
+TEST_STROKES = os.path.join(ROOT, "reference", "test_strokes.txt")
 
 
-def load_strokes(path=os.path.join(SHADERS, "mixwell_test_strokes.glsl")):
-    """The Stroke(...) records of MW_TEST_STROKES, oldest first, as dicts."""
+def load_strokes(path=TEST_STROKES, surface=None):
+    """Strokes of a stroke file, oldest first, as dicts; only `surface`'s if given.
+
+    One stroke a line, 'surface brush ax ay bx by r extra', '#' starts a comment
+    (src/utils/Stroke.cpp loadStrokes).
+    """
     strokes = []
-    for m in _STROKE.finditer(open(path).read()):
-        ax, ay, bx, by, r, surface, brush, extra = m.groups()
-        strokes.append(dict(a=np.array([float(ax), float(ay)]),
-                            b=np.array([float(bx), float(by)]),
-                            r=float(r), surface=int(surface), brush=int(brush),
-                            extra=float(extra)))
+    for number, line in enumerate(open(path), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        f = line.split()
+        if len(f) != 8:
+            raise ValueError(f"{path}:{number}: want 'surface brush ax ay bx by r extra'")
+        s = dict(surface=int(f[0]), brush=int(f[1]),
+                 a=np.array([float(f[2]), float(f[3])]), b=np.array([float(f[4]), float(f[5])]),
+                 r=float(f[6]), extra=float(f[7]))
+        if surface is None or s["surface"] == surface:
+            strokes.append(s)
     return strokes
 
 
@@ -300,6 +311,8 @@ def render_tray(u0, v0, u1, v1, px_per_m, ss, strokes, jobs=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--strokes", default=TEST_STROKES, help="stroke file")
+    ap.add_argument("--surface", type=int, default=1, help="whose tray (1 = back wall)")
     ap.add_argument("--region", type=float, nargs=4, default=[0, 0, 8, 4],
                     metavar=("U0", "V0", "U1", "V1"), help="tray rectangle, metres")
     ap.add_argument("--ppm", type=float, default=100.0, help="pixels per metre")
@@ -308,7 +321,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "report", "ref_tray.png"))
     a = ap.parse_args()
 
-    strokes = load_strokes()
+    strokes = load_strokes(a.strokes, a.surface)
     col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     Image.fromarray(to_png8(encode_srgb(col))).save(a.out)

@@ -5,9 +5,10 @@ vertical fov, 1280x720) and ray-casts every pixel onto the back wall, whose tray
 u = x + 4, v = 4 - y in metres. Only pixels that lie wholly on the back wall are compared,
 minus a box around the crosshair.
 
+    S=reference/test_strokes.txt
     ./build/imc --headless --mode 1 --save report/uv.png
-    ./build/imc --headless --mode 0 --knob 2 --save report/gpu_k2.png
-    python3 reference/compare_view.py --uv report/uv.png report/gpu_k2.png
+    ./build/imc --headless --mode 0 --knob 2 --opt strokes=$S --save report/gpu_k2.png
+    python3 reference/compare_view.py --strokes $S --uv report/uv.png report/gpu_k2.png
 
 For each GPU image --knob k (k x k samples a pixel; the file name must end in _k<k>.png,
 k = 0 meaning marble.glsl's default of 2) it reports PSNR against
@@ -36,6 +37,7 @@ LIGHT = np.array([0.4, 0.8, 0.5])
 NORMAL = np.array([0.0, 0.0, 1.0])
 CROSSHAIR_BOX = 20  # pixels either side of the centre
 DEFAULT_GRID = 2  # MW_DEFAULT_GRID in marble.glsl
+BACK_WALL = 1  # surface id
 
 
 def camera_basis():
@@ -77,9 +79,9 @@ def shade(linear):
     return mw.to_png8(mw.encode_srgb(linear * (0.35 + 0.65 * diff)))
 
 
-def reference(mask, ss, jobs, cache_dir):
+def reference(mask, ss, strokes_path, jobs, cache_dir):
     """Box-filtered reference over each masked pixel with ss x ss samples, cached on disk."""
-    src = open(os.path.join(mw.SHADERS, "mixwell_test_strokes.glsl")).read()
+    src = open(strokes_path).read()
     src += open(os.path.join(mw.SHADERS, "mixwell_paint.glsl")).read()
     key = hashlib.sha1((src + open(mw.__file__).read() + open(__file__).read()).encode())
     path = os.path.join(cache_dir, f"ref_view_ss{ss}_{key.hexdigest()[:10]}.npy")
@@ -90,7 +92,7 @@ def reference(mask, ss, jobs, cache_dir):
     offs = mw.stratified_offsets(ss)
     sx = (xs[:, None] + 0.5 + offs[None, :, 0]).ravel()
     sy = (ys[:, None] + 0.5 + offs[None, :, 1]).ravel()
-    col = mw.evaluate_parallel(tray_at(sx, sy), mw.load_strokes(), jobs)
+    col = mw.evaluate_parallel(tray_at(sx, sy), mw.load_strokes(strokes_path, BACK_WALL), jobs)
     col = col.reshape(len(xs), ss * ss, 3).mean(1)
     np.save(path, col)
     return col
@@ -117,6 +119,7 @@ def check_uv(path, mask):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("gpu", nargs="*", help="engine mode-0 PNGs named ..._k<knob>.png")
+    ap.add_argument("--strokes", default=mw.TEST_STROKES, help="the stroke file the GPU used")
     ap.add_argument("--uv", help="engine mode-1 PNG, to check the camera reproduction")
     ap.add_argument("--ss", type=int, default=16, help="ground truth ss x ss samples a pixel")
     ap.add_argument("--jobs", type=int, default=None)
@@ -129,7 +132,7 @@ def main():
     if a.uv:
         check_uv(a.uv, mask)
 
-    truth = shade(reference(mask, a.ss, a.jobs, a.out))
+    truth = shade(reference(mask, a.ss, a.strokes, a.jobs, a.out))
     full = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
     full[ys, xs] = truth
     Image.fromarray(full).save(os.path.join(a.out, f"ref_view_ss{a.ss}.png"))
@@ -140,7 +143,7 @@ def main():
             sys.exit(f"{path}: name must end in _k<knob>.png")
         k = int(m.group(1)) or DEFAULT_GRID
         gpu = np.asarray(Image.open(path).convert("RGB"))[ys, xs]
-        matched = shade(reference(mask, k, a.jobs, a.out))
+        matched = shade(reference(mask, k, a.strokes, a.jobs, a.out))
         d = np.abs(gpu.astype(int) - matched.astype(int)).max(1)
         print(f"{os.path.basename(path)} ({k * k} spp): "
               f"matched PSNR {psnr(gpu, matched):.2f} dB (px off by >2: {np.mean(d > 2) * 100:.3f}%), "

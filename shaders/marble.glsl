@@ -9,23 +9,28 @@
 // Mixwell evaluated directly: each sample undoes the strokes newest to oldest with the
 // authors' reverse-drift fields, then reads the base paint where the point started.
 
+#include <strokes.glsl>
 #include <mixwell_brush.glsl>
 #include <mixwell_paint.glsl>
-#include <mixwell_test_strokes.glsl>
 
 const int MW_COMB_PASSES = 4;  // nearby tines summed per point by rdNonpareil
 const int MW_DEFAULT_GRID = 2; // samples per pixel = grid * grid
 
 // Reverse drift of one stroke at p. Line and comb strokes are infinite, through a along b - a.
 vec2 mwReverseDrift(Stroke s, vec2 p) {
-  if (s.brush == 0u) return rdSegment(p, s.r, s.a, s.b);
-  if (s.brush == 1u) return rdLine(p - s.a, s.r, s.b - s.a);
+  if (s.brush == BRUSH_SEGMENT) return rdSegment(p, s.r, s.a, s.b);
+  if (s.brush == BRUSH_LINE) return rdLine(p - s.a, s.r, s.b - s.a);
   return rdNonpareil(p - s.a, s.r, s.b - s.a, s.extra, MW_COMB_PASSES);
 }
 
-// The marbling at one exact tray point.
+// The marbling at one exact point on the tray of the surface being drawn.
 vec3 mwEvaluate(vec2 p) {
-  for (int k = mwStrokeCount() - 1; k >= 0; --k) p += mwReverseDrift(mwStroke(k), p);
+  uint surface = drawSurface();
+  for (uint k = strokeCount(); k-- > 0u;) {
+    Stroke s = strokeAt(k);
+    if (s.surface != surface) continue;
+    p += mwReverseDrift(s, p);
+  }
   return mwBasePaint(p);
 }
 

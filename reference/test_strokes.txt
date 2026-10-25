@@ -1,0 +1,12 @@
+# Test scene for the Mixwell port, in the engine's stroke-file format (src/utils/Stroke.cpp):
+# surface brush ax ay bx by r extra   (tray metres; oldest first)
+# Surfaces: 0 floor, 1 back wall (8 x 4 m, v grows downwards), 2 left wall, 3 curved wall.
+# Brushes: 0 segment, 1 line, 2 nonpareil comb (extra = comb gap).
+#   ./build/imc --headless --opt strokes=reference/test_strokes.txt --save report/x.png
+1 2 0.0 0.0 1.0 0.0 0.04 0.15   # comb, rightwards
+1 1 2.0 0.0 2.0 1.0 0.08 0.0    # line, downwards
+1 1 6.0 4.0 6.0 3.0 0.08 0.0    # line, upwards
+1 0 1.0 3.2 2.8 1.0 0.12 0.0    # zig-zag drag
+1 0 2.8 1.0 4.0 3.0 0.12 0.0
+1 0 4.0 3.0 5.2 1.0 0.12 0.0
+1 0 5.2 1.0 7.0 3.2 0.12 0.0

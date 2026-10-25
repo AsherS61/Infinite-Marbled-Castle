@@ -2,9 +2,11 @@
 #include "core/Geometry.h"
 #include "core/PassTimer.h"
 #include "core/Timer.h"
+#include "utils/Stroke.h"
 #include "utils/image.h"
 
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -19,6 +21,10 @@ static constexpr float FAR      = 100.0f;
 static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 
 static constexpr float PI = 3.14159265358979f;
+
+static constexpr std::uint32_t MAX_STROKES  = 4096;
+static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes from the mouse
+static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags are clicks, not strokes
 
 static constexpr std::uint32_t TIMED_PASSES  = 8;
 static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass
@@ -138,11 +144,30 @@ int main(int argc, char** argv) {
                                              static_cast<float>(WIDTH) / static_cast<float>(HEIGHT),
                                              NEAR, FAR);
 
-    // The aim ring and drag line are a debug overlay, off until F3. Picking and drag
-    // reporting run either way; only what reaches the GPU changes.
-    bool      showAim  = false;
+    // The aim ring, drag line and stroke lines are a debug overlay, off until F3
+    // (or --opt overlay=1). Picking and stroke recording run either way.
+    bool      showAim  = args.options.count("overlay") > 0 && args.options.at("overlay") != "0";
     glm::vec4 startAim = aimAt(roomData, cam);
-    params.aim         = showAim ? startAim : glm::vec4(0.0f);
+    params.aim         = startAim + glm::vec4(0.0f, 0.0f, 0.0f, showAim ? AIM_SHOW : 0.0f);
+
+    // Strokes, oldest first, mirrored into a storage buffer that strokes.glsl reads.
+    std::vector<Stroke> strokes;
+    if (args.options.count("strokes")) strokes = loadStrokes(args.options.at("strokes"));
+    if (strokes.size() > MAX_STROKES)
+      throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
+    Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    bindStorage(dev, descs.set, strokeBuffer);
+    // Frames are submitted and waited for one at a time, so the buffer is never in use here.
+    auto uploadStrokes = [&] {
+      StrokeHeader header{};
+      header.count = static_cast<std::uint32_t>(strokes.size());
+      auto* bytes  = static_cast<std::uint8_t*>(strokeBuffer.mapped);
+      std::memcpy(bytes, &header, sizeof(header));
+      if (!strokes.empty())
+        std::memcpy(bytes + sizeof(header), strokes.data(), strokes.size() * sizeof(Stroke));
+    };
+    uploadStrokes();
 
     // Every pass gets a GPU timestamp pair; "frame" spans all of them.
     PassTimer timer  = createPassTimer(dev, TIMED_PASSES);
@@ -188,6 +213,8 @@ int main(int argc, char** argv) {
     if (startAim.w >= AIM_HIT)
       std::cout << label("aim") << roomData.surfaces[static_cast<std::size_t>(startAim.z)].name
                 << " at tray (" << startAim.x << ", " << startAim.y << ") m\n";
+    std::cout << label("strokes") << strokes.size() << " loaded"
+              << (showAim ? ", overlay on" : "") << "\n";
     std::cout << label("resolution") << WIDTH << "x" << HEIGHT << ", vsync off (offscreen)\n";
     printPassTable(timer);
 
@@ -205,21 +232,35 @@ int main(int argc, char** argv) {
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
-                        "left-drag on a surface records a drag, printed on release\n"
-                        "F3 shows the aim ring and drag line";
+                        "left-drag on a surface adds a stroke; Backspace undoes, Delete clears,\n"
+                        "F5 saves them to report/strokes.txt\n"
+                        "F3 shows the aim ring, the drag and the strokes";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, crossProg);
       };
 
       hooks.onKey = [&](int key, Params&) {
-        if (key != GLFW_KEY_F3) return;
-        showAim = !showAim;
-        std::cout << label("aim overlay") << (showAim ? "on" : "off") << std::endl;
+        if (key == GLFW_KEY_F3) {
+          showAim = !showAim;
+          std::cout << label("overlay") << (showAim ? "on" : "off") << std::endl;
+        } else if (key == GLFW_KEY_BACKSPACE && !strokes.empty()) {
+          strokes.pop_back();
+          uploadStrokes();
+          std::cout << label("undo") << strokes.size() << " strokes left" << std::endl;
+        } else if (key == GLFW_KEY_DELETE) {
+          strokes.clear();
+          uploadStrokes();
+          std::cout << label("cleared") << "all strokes" << std::endl;
+        } else if (key == GLFW_KEY_F5) {
+          std::string path = std::string(REPORT_DIR) + "/strokes.txt";
+          saveStrokes(path, strokes);
+          std::cout << label("saved") << strokes.size() << " strokes to " << path << std::endl;
+        }
       };
 
-      // Left button: press starts a drag at the aimed point, release reports it.
-      // This is where Mixwell strokes will be recorded.
+      // Left button: press starts a drag at the aimed point; release on the same surface
+      // turns it into a segment stroke (a tine dragged from a to b).
       bool      wasDown  = false;
       bool      dragging = false;
       Stopwatch sinceTitle;
@@ -241,19 +282,34 @@ int main(int argc, char** argv) {
         }
         if (!down && dragging) {
           dragging = false;
-          std::cout << label("drag") << roomData.surfaces[static_cast<std::size_t>(live.dragFrom.z)].name
-                    << " from (" << live.dragFrom.x << ", " << live.dragFrom.y << ")";
-          if (hit && aim.z == live.dragFrom.z)
-            std::cout << " to (" << aim.x << ", " << aim.y << "), "
-                      << glm::length(glm::vec2(aim) - glm::vec2(live.dragFrom)) << " m";
-          else
-            std::cout << ", released off that surface";
+          Stroke stroke{};
+          stroke.a       = glm::vec2(live.dragFrom);
+          stroke.b       = glm::vec2(aim);
+          stroke.r       = TINE_RADIUS;
+          stroke.surface = static_cast<std::uint32_t>(live.dragFrom.z);
+          stroke.brush   = BRUSH_SEGMENT;
+          float length   = glm::length(stroke.b - stroke.a);
+          std::cout << label("stroke") << roomData.surfaces[stroke.surface].name << " from ("
+                    << stroke.a.x << ", " << stroke.a.y << ")";
+          if (!hit || aim.z != live.dragFrom.z) {
+            std::cout << ": released off that surface, dropped";
+          } else if (length < MIN_STROKE) {
+            std::cout << ": too short, dropped";
+          } else if (strokes.size() >= MAX_STROKES) {
+            std::cout << ": buffer full (" << MAX_STROKES << "), dropped";
+          } else {
+            strokes.push_back(stroke);
+            uploadStrokes();
+            std::cout << " to (" << stroke.b.x << ", " << stroke.b.y << "), " << length << " m, #"
+                      << strokes.size();
+          }
           std::cout << std::endl;
         }
         wasDown = down;
 
         if (dragging) aim.w += AIM_HELD;
-        live.aim = showAim ? aim : glm::vec4(0.0f);
+        if (showAim) aim.w += AIM_SHOW;
+        live.aim = aim;
       };
 
       runWindow(dev, win, target, uniform, params, args, hooks);
@@ -261,6 +317,7 @@ int main(int argc, char** argv) {
       printPassTable(timer);
     }
 
+    destroyBuffer(dev, strokeBuffer);
     destroyPassTimer(dev, timer);
     destroyMesh(dev, room);
     destroyProgram(dev, crossProg);
