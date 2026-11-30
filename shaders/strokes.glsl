@@ -48,6 +48,7 @@ layout(std430, set = 0, binding = 4) readonly buffer StrokeBuffer {
 
 layout(push_constant) uniform DrawSurface {
   uint id;
+  uint bakeTo;  // the bake pass: bake strokes [0, bakeTo) (the room pass doesn't set it)
 } drawSurfaceBlock;
 
 uint   drawSurface()       { return drawSurfaceBlock.id; }

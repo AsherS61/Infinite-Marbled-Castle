@@ -37,7 +37,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
 | `--opt bakeres=t` | bake texels per metre (default 256) |
 | `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
-| `--opt bakecheck=1` | self-test: an incremental re-bake must match a full bake byte for byte |
+| `--opt bakebudget=N` | bake tiles a frame when the bake boundary moves forward (default 8; 0 bakes them all in one frame) |
+| `--opt bakecheck=1` | self-test: move the boundary over the unbaked strokes through the budget, then check the atlas matches a full bake byte for byte at every mip level |
 | `--opt frames=N` | headless: frames timed per pass (default 240) |
 | `--opt accumulate=N` | headless reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
 | `--opt eye=x,y,z` / `look=x,y,z` | camera position and the point it looks at, metres (default 0,1.6,3.5 looking at 0,1.4,-4) |
@@ -152,7 +153,25 @@ Strokes `[0, baked)` can be rendered into one mipmapped sRGB atlas. Each surface
 - **hybrid:** `marble()` walks only the recent strokes `[baked, count)`, then reads the atlas at the point it ends on. Once more than `recent` strokes are waiting, the rest are baked.
 - **select:** decided per pixel. A pixel smaller than half a bake texel (`bakeTexelMetres()`) would see the bake magnified, so it is drawn direct. A pixel at least one texel wide is drawn hybrid. In between, `marble()` cross-fades the two, so switching never pops. Baking works as in hybrid.
 
-Moving `baked` changes the atlas only inside the reach of the strokes it crosses, so only those 64 x 64 tiles are re-baked (`src/utils/BakeAtlas.h`). `--opt bakecheck=1` confirms the result equals a full bake.
+Moving `baked` changes the atlas only inside the reach of the strokes it crosses, so only those 64 x 64 tiles are re-baked (`src/utils/BakeAtlas.h`). Their mips are rebuilt only under those tiles (`generateMipsIn()`): 64 x 64 cells per level while levels halve exactly, then whole levels from the first odd one.
+
+**Bake budget.** Forward moves (painting, the hybrid's re-bakes) go through a per-frame budget, `--opt bakebudget` (8 tiles a frame by default):
+- **Staging.** The tiles a move reaches are baked at the new boundary into a separate 2048² staging texture (1,024 tiles), N a frame. The room keeps reading the old atlas, which still matches the old `baked`, so every frame is exact.
+- **Flip.** The frame the last tile is done copies them all into the atlas (one `vkCmdCopyImage`, about 0.05 ms), and `baked` moves in that same frame. Each tile is baked once.
+- **Waiting.** Strokes that arrive meanwhile stay direct. The next move starts when this one lands.
+- **Immediate moves.** Backward moves (undo, clear), B, start-up, and moves reaching more tiles than staging holds bake every tile at once, as before.
+- **Self-test.** `--opt bakecheck=1` runs the budgeted path and compares every mip level against a full bake with full mips.
+
+Painting 94 segments over back-1000 in hybrid (6650 XT, 720p, `--opt paint=1`):
+
+| Budget (tiles/frame) | Frame median | Frame p99 | Bake pass p99 | Most strokes drawn direct |
+| :- | :- | :- | :- | :- |
+| 0 (all at once) | 0.28 ms | 17.2 ms | 110 ms | 8 |
+| 4 | 0.44 ms | 5.8 ms | 5.6 ms | 32 |
+| 8 (default) | 0.28 ms | 8.5 ms | 8.4 ms | 19 |
+| 16 | 0.28 ms | 12.5 ms | 14.2 ms | 14 |
+
+A tile costs about 0.7 ms here, in the densest scene. Tiles are far cheaper where there are fewer strokes, so a fixed tile budget is conservative there.
 
 For `marble()` (`shaders/bake.glsl`, `strokes.glsl`):
 
@@ -165,7 +184,7 @@ vec3 sampleBake(vec2 trayUV, vec2 dUVdx, vec2 dUVdy);     // linear RGB, filtere
 float bakeTexelMetres();                                  // one bake texel on drawSurface()'s tray
 ```
 
-The bake pass (`bake.vert` / `bake.frag`) calls `marbleRange(trayUV, dUVdx, dUVdy, 0, bakedCount())` with a one-texel footprint when `marble.glsl` defines `MARBLE_HAS_RANGE`; otherwise it falls back to `marble()`.
+The bake pass (`bake.vert` / `bake.frag`) calls `marbleRange(trayUV, dUVdx, dUVdy, 0, bakeTo)`, where `bakeTo` is a push constant: `baked` for the atlas, the batch's boundary for staging. It does this with a one-texel footprint when `marble.glsl` defines `MARBLE_HAS_RANGE`; otherwise it falls back to `marble()`.
 
 Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r extra`. Use them for repeatable scenes, for example the 10 / 100 / 1,000-stroke evaluation runs.
 

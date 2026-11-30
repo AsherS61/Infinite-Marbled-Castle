@@ -109,3 +109,18 @@ std::vector<glm::uvec4> dirtyRects(const BakeAtlas& atlas, const BakeTiles& tile
         rects.push_back({ x * BAKE_ALIGN, y * BAKE_ALIGN, (x + 1) * BAKE_ALIGN, (y + 1) * BAKE_ALIGN });
   return rects;
 }
+
+glm::uvec4 tileRect(const BakeTiles& tiles, std::uint32_t tile) {
+  std::uint32_t x = tile % tiles.columns, y = tile / tiles.columns;
+  return { x * BAKE_ALIGN, y * BAKE_ALIGN, (x + 1) * BAKE_ALIGN, (y + 1) * BAKE_ALIGN };
+}
+
+std::uint32_t tileSurface(const BakeAtlas& atlas, const BakeTiles& tiles, std::uint32_t tile) {
+  glm::uvec2 at = glm::uvec2(tile % tiles.columns, tile / tiles.columns) * BAKE_ALIGN;
+  for (std::uint32_t s = 0; s < atlas.regions.size(); ++s) {
+    const BakeRegion& r = atlas.regions[s];
+    if (at.x >= r.origin.x && at.y >= r.origin.y && at.x < r.origin.x + r.size.x && at.y < r.origin.y + r.size.y)
+      return s;
+  }
+  return static_cast<std::uint32_t>(atlas.regions.size());
+}

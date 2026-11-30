@@ -40,6 +40,8 @@ static constexpr float         BAKE_RES      = 256.0f;  // bake texels per metre
 static constexpr float         BAKE_MARGIN   = 0.5f;    // metres baked around each tray
 static constexpr std::uint32_t BAKE_MAX_SIDE = 8192;    // atlas width limit, texels
 static constexpr std::uint32_t HYBRID_RECENT = 8;       // hybrid: strokes kept direct (--opt recent=)
+static constexpr std::uint32_t BAKE_BUDGET   = 8;       // bake tiles a frame when the boundary moves (--opt bakebudget=)
+static constexpr std::uint32_t STAGING_SIDE  = 2048;    // texels: the budgeted bake's staging texture (1024 tiles)
 
 static const char* METHOD_NAMES[METHOD_COUNT] = { "direct", "baked", "hybrid", "select" };
 
@@ -165,7 +167,7 @@ int main(int argc, char** argv) {
     // Set 0 draws the room (tex0 = the bake atlas); set 1 draws the bake itself, which must not
     // see the atlas it renders into, so its tex0 stays the dummy.
     Descriptors      descs  = createDescriptors(dev, uniform, 2);
-    VkPipelineLayout layout = createPipelineLayout(dev, descs, sizeof(std::uint32_t));
+    VkPipelineLayout layout = createPipelineLayout(dev, descs, 2 * sizeof(std::uint32_t));  // surface, bakeTo
 
     PipelineState state{};
     state.depthCompare = VK_COMPARE_OP_GREATER;
@@ -249,13 +251,37 @@ int main(int argc, char** argv) {
     Samplers samplers = createSamplers(dev);
     bindTexture(dev, descs.sets[0], 0, atlas.view, samplers.get(Filter::Aniso16, Wrap::Clamp));
 
+    // Bake tiles are instanced quads: the tile's atlas rect and where it is drawn (bake.vert).
+    struct BakeQuad {
+      glm::uvec4 rect;  // atlas texels x0, y0, x1, y1
+      glm::uvec4 slot;  // target texels x, y, and the target's width, height
+    };
     VertexLayout rectLayout{};
-    rectLayout.binding(0, sizeof(glm::uvec4), VK_VERTEX_INPUT_RATE_INSTANCE)
-              .attr(0, 0, VK_FORMAT_R32G32B32A32_UINT, 0);
+    rectLayout.binding(0, sizeof(BakeQuad), VK_VERTEX_INPUT_RATE_INSTANCE)
+              .attr(0, 0, VK_FORMAT_R32G32B32A32_UINT, 0)
+              .attr(1, 0, VK_FORMAT_R32G32B32A32_UINT, sizeof(glm::uvec4));
     Program   bakeProg   = createProgram(dev, bakePass, layout, "bake.vert", "bake.frag", rectLayout);
     BakeTiles tiles      = bakeTiles(atlasLayout);
-    Buffer    rectBuffer = createBuffer(dev, std::max<std::size_t>(tiles.dirty.size(), 1) * sizeof(glm::uvec4),
-                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+
+    // Budgeted bake (--opt bakebudget=N tiles a frame; 0 bakes every tile at once). Moving the
+    // boundary forward from `baked` to `bakeTarget` re-bakes the union of the tiles the crossed
+    // strokes reach. Those tiles are baked at the new boundary into `staging`, N a frame,
+    // while the room keeps reading the old atlas, which stays consistent with `baked`. The
+    // frame the last one is done copies them all into the atlas and moves `baked`, so every
+    // frame is exact and each tile is baked once.
+    Texture       staging      = createRenderTexture(dev, STAGING_SIDE, STAGING_SIDE, VK_FORMAT_R8G8B8A8_SRGB, 1);
+    Pass          stagingPass  = createPass(dev, { { &staging, Load::Keep } });
+    Program       stageProg    = createProgram(dev, stagingPass, layout, "bake.vert", "bake.frag", rectLayout);
+    std::uint32_t stagingSlots = (STAGING_SIDE / BAKE_ALIGN) * (STAGING_SIDE / BAKE_ALIGN);
+    std::uint32_t bakeBudget   = args.options.count("bakebudget") ? std::stoul(args.options.at("bakebudget")) : BAKE_BUDGET;
+    struct BakeBatch {
+      bool                       active = false;
+      std::uint32_t              target = 0;  // the boundary the staged tiles are baked at
+      std::vector<std::uint32_t> tiles;       // atlas tile indices; tile i goes to staging slot i
+      std::size_t                next   = 0;  // tiles [0, next) are in staging
+    } batch;
+    Buffer rectBuffer = createBuffer(dev, (tiles.dirty.size() + stagingSlots) * sizeof(BakeQuad),
+                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 
     std::uint32_t method = METHOD_DIRECT;
     if (args.options.count("method")) {
@@ -266,22 +292,42 @@ int main(int argc, char** argv) {
     }
     std::uint32_t recent = args.options.count("recent") ? std::stoul(args.options.at("recent")) : HYBRID_RECENT;
     bool          rebakeAll  = args.options.count("rebake") && args.options.at("rebake") == "all";
-    std::uint32_t baked      = 0;  // strokes in the atlas once the pending tiles are baked
+    std::uint32_t baked      = 0;  // strokes in the atlas once the dirty tiles are baked
+    std::uint32_t bakeTarget = 0;  // where the budgeted bake is taking `baked`
     std::uint32_t lastTiles  = 0;  // tiles drawn by the last bake
     std::uint32_t bakeRuns   = 0;  // frames that ran the bake pass, and the tiles they drew
     std::uint64_t bakedTiles = 0;
+    std::uint32_t bakeFlips  = 0;  // budgeted moves of `baked` completed
+    bool          fullMips   = false;  // rebuild every mip level after a bake (the bakecheck reference)
+    auto stagingSlot = [](std::uint32_t i) {
+      std::uint32_t columns = STAGING_SIDE / BAKE_ALIGN;
+      return glm::uvec2(i % columns, i / columns) * BAKE_ALIGN;
+    };
     for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);  // base paint
 
     auto reach = [](const Stroke& s) { return MIXWELL_MASK_R_FACTOR * s.r + GRID_PAD; };
-    // Moves the bake boundary to `target`, marking the tiles of every stroke it crosses.
+    // Moves the bake boundary to `target` now: every tile the crossed strokes reach is marked
+    // and re-baked in the next frame, whatever the budget. A staged batch is dropped (its
+    // tiles are among the ones marked, or the strokes it baked are gone).
     auto setBaked = [&](std::uint32_t target) {
       target = std::min<std::uint32_t>(target, static_cast<std::uint32_t>(strokes.size()));
       for (std::uint32_t i = std::min(target, baked); i < std::max(target, baked); ++i)
         markStroke(atlasLayout, strokes[i], reach(strokes[i]), tiles);
-      baked = target;
+      baked      = target;
+      bakeTarget = target;
+      batch      = BakeBatch{};
     };
-    // Before a stroke leaves the list: if it is in the bake, the bake has to lose it.
+    // Asks for `baked` to reach `target`: forward moves go through the budget, others at once.
+    auto aimBake = [&](std::uint32_t target) {
+      target = std::min<std::uint32_t>(target, static_cast<std::uint32_t>(strokes.size()));
+      if (bakeBudget == 0 || target < baked) setBaked(target);
+      else bakeTarget = target;
+    };
+    // Before a stroke leaves the list: if it is in the bake, the bake has to lose it, and a
+    // batch staged with it is stale.
     auto removing = [&](std::uint32_t index) {
+      if (batch.active && index < batch.target) batch = BakeBatch{};
+      bakeTarget = std::min(bakeTarget, index);
       if (index >= baked) return;
       for (std::uint32_t i = index; i < baked; ++i) markStroke(atlasLayout, strokes[i], reach(strokes[i]), tiles);
       baked = index;
@@ -291,17 +337,20 @@ int main(int argc, char** argv) {
     auto usesRecent = [&] { return method == METHOD_HYBRID || method == METHOD_SELECT; };
     auto bakePolicy = [&] {
       auto count = static_cast<std::uint32_t>(strokes.size());
-      if (method == METHOD_BAKED) setBaked(count);
-      if (usesRecent() && count - baked > recent) setBaked(count);
+      if (method == METHOD_BAKED) aimBake(count);
+      if (usesRecent() && count - bakeTarget > recent) aimBake(count);
     };
+    // At start-up the bake is made whole at once.
     if (method == METHOD_BAKED) setBaked(static_cast<std::uint32_t>(strokes.size()));
     if (usesRecent())
       setBaked(static_cast<std::uint32_t>(strokes.size()) - std::min<std::uint32_t>(recent, strokes.size()));
 
     // Frames are submitted and waited for one at a time, so neither buffer is in use here.
     // Both are host-mapped: the writes below land straight in them.
-    LiveGrid liveGrid{};
+    LiveGrid      liveGrid{};
+    std::uint32_t shownCount = 0;  // strokes the header last said, live tail included
     auto writeHeader = [&](std::uint32_t count) {
+      shownCount = count;
       StrokeHeader header{};
       header.count     = count;
       header.baked     = baked;
@@ -400,35 +449,123 @@ int main(int argc, char** argv) {
 
       if (rebakeAll)
         for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
-      if (std::find(tiles.dirty.begin(), tiles.dirty.end(), true) != tiles.dirty.end()) {
-        std::uint32_t t = beginTimed(cmd, timer, "bake");
-        beginPass(cmd, bakePass);
-        bindProgram(cmd, bakeProg, descs.sets[1]);
+
+      // A budgeted move of the boundary starts once the last one has landed.
+      bool movedBaked = false;
+      if (!batch.active && bakeTarget > baked) {
+        BakeTiles reached = bakeTiles(atlasLayout);
+        for (std::uint32_t i = baked; i < bakeTarget; ++i) markStroke(atlasLayout, strokes[i], reach(strokes[i]), reached);
+        std::vector<std::uint32_t> list;
+        for (std::uint32_t t = 0; t < reached.dirty.size(); ++t)
+          if (reached.dirty[t]) list.push_back(t);  // a dirty one too: it is baked below at the old boundary
+        if (list.size() > stagingSlots) {
+          setBaked(bakeTarget);  // too many to stage: every tile this frame
+        } else if (list.empty()) {
+          baked = bakeTarget;
+        } else {
+          // Grouped by surface, so each surface's quads are one draw.
+          std::stable_sort(list.begin(), list.end(), [&](std::uint32_t a, std::uint32_t b) {
+            return tileSurface(atlasLayout, tiles, a) < tileSurface(atlasLayout, tiles, b);
+          });
+          batch = BakeBatch{ true, bakeTarget, std::move(list), 0 };
+        }
+        movedBaked = !batch.active;
+      }
+
+      // Draws quads[first, first + count) with bakeTo, one draw per run of one surface.
+      auto drawQuads = [&](const std::vector<std::uint32_t>& surfaceOf, std::uint32_t first,
+                           std::uint32_t bakeTo) {
         VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &rectBuffer.handle, &zero);
-        auto*         rects = static_cast<glm::uvec4*>(rectBuffer.mapped);
-        std::uint32_t drawn = 0;
-        for (std::uint32_t s = 0; s < traySizes.size(); ++s) {
-          std::vector<glm::uvec4> mine = dirtyRects(atlasLayout, tiles, s);
-          if (mine.empty()) continue;
-          std::copy(mine.begin(), mine.end(), rects + drawn);
+        for (std::size_t i = 0; i < surfaceOf.size();) {
+          std::size_t j = i;
+          while (j < surfaceOf.size() && surfaceOf[j] == surfaceOf[i]) ++j;
+          std::uint32_t push[2] = { surfaceOf[i], bakeTo };
           vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                             sizeof(s), &s);
-          vkCmdDraw(cmd, 6, static_cast<std::uint32_t>(mine.size()), 0, drawn);
-          drawn += static_cast<std::uint32_t>(mine.size());
+                             sizeof(push), push);
+          vkCmdDraw(cmd, 6, static_cast<std::uint32_t>(j - i), 0, first + static_cast<std::uint32_t>(i));
+          i = j;
         }
+      };
+      auto*                   quads     = static_cast<BakeQuad*>(rectBuffer.mapped);
+      std::uint32_t           drawn     = 0;
+      std::vector<glm::uvec4> mipRects;  // level-0 texels that changed this frame
+      bool                    anyBake   = false;
+      std::uint32_t           t         = 0;
+
+      // Tiles marked for the current boundary: straight into the atlas.
+      if (std::find(tiles.dirty.begin(), tiles.dirty.end(), true) != tiles.dirty.end()) {
+        anyBake = true;
+        t       = beginTimed(cmd, timer, "bake");
+        std::vector<std::uint32_t> surfaceOf;
+        for (std::uint32_t s = 0; s < traySizes.size(); ++s)
+          for (const glm::uvec4& r : dirtyRects(atlasLayout, tiles, s)) {
+            quads[drawn++] = { r, glm::uvec4(r.x, r.y, atlasLayout.width, atlasLayout.height) };
+            surfaceOf.push_back(s);
+            mipRects.push_back(r);
+          }
+        beginPass(cmd, bakePass);
+        bindProgram(cmd, bakeProg, descs.sets[1]);
+        drawQuads(surfaceOf, 0, baked);
         endPass(cmd);
-        generateMips(cmd, atlas);
-        endTimed(cmd, timer, t);
         std::fill(tiles.dirty.begin(), tiles.dirty.end(), false);
+      }
+
+      // The batch's next tiles: into staging, baked at the batch's boundary.
+      if (batch.active && batch.next < batch.tiles.size()) {
+        if (!anyBake) t = beginTimed(cmd, timer, "bake");
+        anyBake = true;
+        std::size_t                upTo  = batch.tiles.size();
+        if (bakeBudget > 0) upTo = std::min(upTo, batch.next + bakeBudget);
+        std::uint32_t              first = drawn;
+        std::vector<std::uint32_t> surfaceOf;
+        for (std::size_t i = batch.next; i < upTo; ++i) {
+          glm::uvec4 r    = tileRect(tiles, batch.tiles[i]);
+          glm::uvec2 slot = stagingSlot(static_cast<std::uint32_t>(i));
+          quads[drawn++]  = { r, glm::uvec4(slot, STAGING_SIDE, STAGING_SIDE) };
+          surfaceOf.push_back(tileSurface(atlasLayout, tiles, batch.tiles[i]));
+        }
+        beginPass(cmd, stagingPass);
+        bindProgram(cmd, stageProg, descs.sets[1]);
+        drawQuads(surfaceOf, first, batch.target);
+        endPass(cmd);
+        batch.next = upTo;
+      }
+      if (anyBake) {
+        endTimed(cmd, timer, t);
         lastTiles = drawn;
         ++bakeRuns;
         bakedTiles += drawn;
       }
 
+      // The batch is complete: into the atlas in one go, and the boundary moves with it.
+      if (batch.active && batch.next == batch.tiles.size()) {
+        t = beginTimed(cmd, timer, "copy");
+        std::vector<TexelCopy> copies;
+        for (std::size_t i = 0; i < batch.tiles.size(); ++i) {
+          glm::uvec4 r = tileRect(tiles, batch.tiles[i]);
+          copies.push_back({ stagingSlot(static_cast<std::uint32_t>(i)), glm::uvec2(r.x, r.y), glm::uvec2(BAKE_ALIGN) });
+          mipRects.push_back(r);
+        }
+        copyTexels(cmd, staging, atlas, copies);
+        endTimed(cmd, timer, t);
+        baked      = batch.target;
+        batch      = BakeBatch{};
+        movedBaked = true;
+        ++bakeFlips;
+      }
+      if (movedBaked) writeHeader(shownCount);
+
+      if (!mipRects.empty()) {
+        t = beginTimed(cmd, timer, "mips");
+        if (fullMips) generateMips(cmd, atlas);
+        else generateMipsIn(cmd, atlas, mipRects);
+        endTimed(cmd, timer, t);
+      }
+
       beginPass(cmd, pass);
 
-      std::uint32_t t = beginTimed(cmd, timer, "room");
+      t = beginTimed(cmd, timer, "room");
       bindProgram(cmd, roomProg, descs.set);
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
@@ -480,23 +617,41 @@ int main(int argc, char** argv) {
                 << watch.ms() / 1000.0 << " s" << std::endl;
     }
 
-    // --opt bakecheck=1: move the bake boundary over the strokes not yet baked, re-baking only
-    // their tiles, then re-bake everything, and compare the two atlases byte for byte.
+    // --opt bakecheck=1: move the bake boundary over the strokes not yet baked the way painting
+    // does (through the budget, so over several frames, re-baking only the tiles those strokes
+    // reach, with mips rebuilt under them only), then re-bake everything with every mip level
+    // rebuilt, and compare the two atlases byte for byte at every level.
     if (args.options.count("bakecheck")) {
-      std::uint32_t from = baked;
-      setBaked(static_cast<std::uint32_t>(strokes.size()));
+      std::uint32_t from      = baked;
+      std::uint64_t tilesFrom = bakedTiles;
+      aimBake(static_cast<std::uint32_t>(strokes.size()));
       uploadStrokes();
-      renderOnce(dev, target, uniform, params, record);
-      std::uint32_t             partial = lastTiles;
-      std::vector<std::uint8_t> stepped = readTextureBytes(dev, atlas, 0);
+      std::uint32_t frames = 0;
+      do {
+        renderOnce(dev, target, uniform, params, record);
+        ++frames;
+      } while ((baked < bakeTarget || batch.active) && frames < 100000);
+      std::uint64_t partial = bakedTiles - tilesFrom;
+      std::vector<std::vector<std::uint8_t>> stepped;
+      for (std::uint32_t l = 0; l < atlas.levels; ++l) stepped.push_back(readTextureBytes(dev, atlas, l));
+
       for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
+      fullMips = true;
       renderOnce(dev, target, uniform, params, record);
-      std::vector<std::uint8_t> full = readTextureBytes(dev, atlas, 0);
-      std::size_t               differ = 0;
-      for (std::size_t i = 0; i < full.size(); ++i) differ += full[i] != stepped[i];
-      std::cout << label("bake check") << "baked " << from << " -> " << baked << " re-baked "
-                << partial << " of " << lastTiles << " tiles; " << differ
-                << " atlas bytes differ from a full bake " << (differ ? "FAIL" : "PASS") << std::endl;
+      fullMips = false;
+      std::size_t differ = 0, differLevels = 0;
+      for (std::uint32_t l = 0; l < atlas.levels; ++l) {
+        std::vector<std::uint8_t> full = readTextureBytes(dev, atlas, l);
+        std::size_t               here = 0;
+        for (std::size_t i = 0; i < full.size(); ++i) here += full[i] != stepped[l][i];
+        differ += here;
+        differLevels += here != 0;
+      }
+      std::cout << label("bake check") << "baked " << from << " -> " << baked << " in " << frames
+                << (frames == 1 ? " frame" : " frames") << " (budget " << bakeBudget << " tiles), re-baked "
+                << partial << " of " << lastTiles << " tiles; " << differ << " bytes in " << differLevels
+                << " of " << atlas.levels << " levels differ from a full bake " << (differ ? "FAIL" : "PASS")
+                << std::endl;
     }
     timePass(dev, WARMUP_FRAMES, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
     timer.history.clear();
@@ -513,6 +668,8 @@ int main(int argc, char** argv) {
     std::size_t         paintFrom  = strokes.size();
     std::uint32_t       runsFrom   = bakeRuns;
     std::uint64_t       tilesFrom  = bakedTiles;
+    std::uint32_t       flipsFrom  = bakeFlips;
+    std::size_t         maxDirect  = 0;  // most strokes past the bake boundary in a frame
     std::vector<double> updateMs;
     float               lissT      = 0.0f;
     auto lissajous = [&](float t) {
@@ -535,6 +692,7 @@ int main(int argc, char** argv) {
         Stopwatch watch;
         applyPaint(brush);
         updateMs.push_back(watch.ms());
+        maxDirect = std::max<std::size_t>(maxDirect, strokes.size() - baked);
       }
       timePass(dev, 0, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
       readPassTimer(dev, timer);
@@ -576,7 +734,9 @@ int main(int argc, char** argv) {
                 << indent() << "cpu stroke update  median " << at(0.5) << " ms, p99 " << at(0.99)
                 << " ms, max " << (sorted.empty() ? 0.0 : sorted.back()) << " ms\n"
                 << indent() << "bake ran in " << bakeRuns - runsFrom << " frames, "
-                << bakedTiles - tilesFrom << " tiles in all\n"
+                << bakedTiles - tilesFrom << " tiles in all, " << bakeFlips - flipsFrom
+                << " budgeted batches landed (budget " << bakeBudget << " tiles a frame)\n"
+                << indent() << "at most " << maxDirect << " strokes past the bake boundary\n"
                 << indent() << "grid check: in-place grid "
                 << (sameGridLists(liveGrid.words, buildStrokeGrid(strokes, traySizes, cellSize, binning))
                       ? "matches a full rebuild PASS" : "differs from a full rebuild FAIL")
@@ -606,8 +766,11 @@ int main(int argc, char** argv) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, crossProg);
         reloadProgram(dev, bakeProg);
-        // The marbling code may have changed: bake everything again.
+        reloadProgram(dev, stageProg);
+        // The marbling code may have changed: bake everything again, and drop a batch staged
+        // with the old code (the next frame stages it again).
         for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
+        batch = BakeBatch{};
       };
 
       hooks.onKey = [&](int key, Params&) {
@@ -706,6 +869,9 @@ int main(int argc, char** argv) {
 
     destroyBuffer(dev, rectBuffer);
     destroyProgram(dev, bakeProg);
+    destroyProgram(dev, stageProg);
+    destroyPass(dev, stagingPass);
+    destroyTexture(dev, staging);
     destroySamplers(dev, samplers);
     destroyPass(dev, bakePass);
     destroyTexture(dev, atlas);
