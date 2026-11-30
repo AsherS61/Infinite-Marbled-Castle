@@ -85,12 +85,12 @@ def shade(linear):
     return mw.to_png8(mw.encode_srgb(linear * (0.35 + 0.65 * diff)))
 
 
-def reference(mask, ss, strokes_path, jobs, cache_dir, step=0.10):
+def reference(mask, ss, strokes_path, jobs, cache_dir, step=0.10, ground=None):
     """Box-filtered reference over each masked pixel with ss x ss samples, cached on disk."""
     src = open(strokes_path).read()
     src += open(os.path.join(mw.SHADERS, "mixwell_paint.glsl")).read()
     key = hashlib.sha1((src + open(mw.__file__).read() + open(__file__).read()
-                       + repr((EYE.tolist(), TARGET.tolist()))).encode())
+                       + repr((EYE.tolist(), TARGET.tolist(), ground))).encode())
     path = os.path.join(cache_dir, f"ref_view_ss{ss}_step{step:g}_{key.hexdigest()[:10]}.npy")
     if os.path.exists(path):
         return np.load(path)
@@ -99,7 +99,8 @@ def reference(mask, ss, strokes_path, jobs, cache_dir, step=0.10):
     offs = mw.stratified_offsets(ss)
     sx = (xs[:, None] + 0.5 + offs[None, :, 0]).ravel()
     sy = (ys[:, None] + 0.5 + offs[None, :, 1]).ravel()
-    col = mw.evaluate_parallel(tray_at(sx, sy), mw.load_strokes(strokes_path, BACK_WALL), jobs, step=step)
+    col = mw.evaluate_parallel(tray_at(sx, sy), mw.load_strokes(strokes_path, BACK_WALL), jobs,
+                               ground=ground, step=step)
     col = col.reshape(len(xs), ss * ss, 3).mean(1)
     np.save(path, col)
     return col
@@ -132,8 +133,11 @@ def main():
     ap.add_argument("--uv", help="engine mode-1 PNG, to check the camera reproduction")
     ap.add_argument("--ss", type=int, default=16, help="ground truth ss x ss samples a pixel")
     ap.add_argument("--jobs", type=int, default=None)
+    ap.add_argument("--ground", choices=["drops", "stone"], default="drops",
+                    help="base paint the GPU used (--opt ground)")
     ap.add_argument("--out", default=os.path.join(mw.ROOT, "report"))
     a = ap.parse_args()
+    ground = BACK_WALL if a.ground == "stone" else None
 
     os.makedirs(a.out, exist_ok=True)
     mask = wall_mask()
@@ -141,7 +145,7 @@ def main():
     if a.uv:
         check_uv(a.uv, mask)
 
-    truth = shade(reference(mask, a.ss, a.strokes, a.jobs, a.out, a.step))
+    truth = shade(reference(mask, a.ss, a.strokes, a.jobs, a.out, a.step, ground))
     full = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
     full[ys, xs] = truth
     Image.fromarray(full).save(os.path.join(a.out, f"ref_view_ss{a.ss}.png"))
@@ -152,7 +156,7 @@ def main():
             sys.exit(f"{path}: name must end in _k<knob>.png")
         k = int(m.group(1)) or DEFAULT_GRID
         gpu = np.asarray(Image.open(path).convert("RGB"))[ys, xs]
-        matched = shade(reference(mask, k, a.strokes, a.jobs, a.out, a.step))
+        matched = shade(reference(mask, k, a.strokes, a.jobs, a.out, a.step, ground))
         d = np.abs(gpu.astype(int) - matched.astype(int)).max(1)
         print(f"{os.path.basename(path)} ({k * k} spp): "
               f"matched PSNR {psnr(gpu, matched):.2f} dB (px off by >2: {np.mean(d > 2) * 100:.3f}%), "

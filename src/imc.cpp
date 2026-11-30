@@ -5,6 +5,7 @@
 #include "core/Timer.h"
 #include "utils/BakeAtlas.h"
 #include "utils/Color.h"
+#include "utils/Design.h"
 #include "utils/Painter.h"
 #include "utils/Stroke.h"
 #include "utils/StrokeGrid.h"
@@ -152,6 +153,30 @@ static glm::vec4 aimAt(const Room& room, const FlyCamera& cam, glm::vec3* world 
   return glm::vec4(0.0f);
 }
 
+// The default room's design: a different classic recipe on each surface (src/utils/Design.h).
+static void addGallery(std::vector<Stroke>& out, const Room& room) {
+  for (std::uint32_t s = 0; s < room.surfaces.size(); ++s) {
+    std::string name = room.surfaces[s].name;
+    glm::vec2   tray = room.surfaces[s].traySize;
+    if (name == "sphere") {
+      // Rakes would break at the cube edges that aren't neighbours in the net, so each face
+      // gets a swirl of its own, kept inside the face.
+      float           side    = PI * SPHERE_R / 2.0f;
+      const glm::vec2 cells[] = { { 0, 1 }, { 1, 1 }, { 2, 1 }, { 3, 1 }, { 3, 0 }, { 3, 2 } };
+      for (std::uint32_t f = 0; f < 6; ++f)
+        addSpiral(out, s, (cells[f] + 0.5f) * side, 0.42f * side, 4.0f, 0.03f, f % 2 == 0);
+      continue;
+    }
+    const char* recipe = name == "floor"       ? "chevron"
+                       : name == "back wall"   ? "nonpareil"
+                       : name == "left wall"   ? "feather"
+                       : name == "curved wall" ? "swirl"
+                       : name == "pedestal"    ? "chevron"
+                                               : "nonpareil";
+    addRecipe(out, s, tray, recipe, s);
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     Args args = parseArgs(argc, argv);
@@ -224,6 +249,34 @@ int main(int argc, char** argv) {
     std::vector<Stroke> strokes;
     if (args.options.count("strokes")) strokes = loadStrokes(args.options.at("strokes"));
 
+    // With no stroke file the room starts marbled: a design on the stone ground. A stroke file
+    // starts from its strokes alone, on the drops ground the reference scenes were made on.
+    // --opt design=gallery|none|<recipe> and --opt ground=drops|stone override either.
+    bool        fromFile = args.options.count("strokes") > 0;
+    std::string design   = args.options.count("design") ? args.options.at("design")
+                                                        : (fromFile ? "none" : "gallery");
+    // The design goes under the file's strokes, as if the file were painted over it.
+    std::vector<Stroke> designed;
+    if (design == "gallery") {
+      addGallery(designed, roomData);
+    } else if (isRecipe(design)) {
+      for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
+        addRecipe(designed, s, roomData.surfaces[s].traySize, design, s);
+    } else if (design != "none") {
+      throw std::runtime_error("--opt design= wants gallery, none, chevron, nonpareil, feather or swirl");
+    }
+    strokes.insert(strokes.begin(), designed.begin(), designed.end());
+    // --opt savestrokes=FILE writes the strokes as loaded (design included), e.g. for the
+    // Python reference.
+    if (args.options.count("savestrokes")) saveStrokes(args.options.at("savestrokes"), strokes);
+
+    std::uint32_t ground = design == "none" ? GROUND_DROPS : GROUND_STONE;
+    if (args.options.count("ground")) {
+      const std::string& g = args.options.at("ground");
+      if (g == "drops") ground = GROUND_DROPS;
+      else if (g == "stone") ground = GROUND_STONE;
+      else throw std::runtime_error("--opt ground= wants drops or stone");
+    }
     if (strokes.size() > MAX_STROKES)
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
@@ -306,9 +359,12 @@ int main(int argc, char** argv) {
     Buffer rectBuffer = createBuffer(dev, (tiles.dirty.size() + stagingSlots) * sizeof(BakeQuad),
                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 
-    std::uint32_t method = METHOD_DIRECT;
+    // A design is static, so its room starts hybrid: the design is baked at start-up and only
+    // new paint is drawn directly.
+    std::uint32_t method = design == "none" ? METHOD_DIRECT : METHOD_HYBRID;
     if (args.options.count("method")) {
       std::string name = args.options.at("method");
+      method           = 0;
       while (method < METHOD_COUNT && name != METHOD_NAMES[method]) ++method;
       if (method == METHOD_COUNT)
         throw std::runtime_error("--opt method= takes direct, baked, hybrid or select, not " + name);
@@ -378,6 +434,7 @@ int main(int argc, char** argv) {
       header.count     = count;
       header.baked     = baked;
       header.method    = method;
+      header.ground    = ground;
       header.atlasSize = glm::vec2(atlasLayout.width, atlasLayout.height);
       for (std::size_t s = 0; s < atlasLayout.regions.size(); ++s) {
         const BakeRegion& r    = atlasLayout.regions[s];

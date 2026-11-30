@@ -39,7 +39,7 @@ layout(std430, set = 0, binding = 4) readonly buffer StrokeBuffer {
   uint    count;
   uint    baked;   // strokes [0, baked) are in the bake atlas
   uint    method;  // METHOD_*
-  uint    pad0;
+  uint    ground;  // GROUND_* (mixwell_paint.glsl)
   vec2    atlasSize;  // bake atlas, texels
   vec2    pad1;
   BakeMap bake[8];
@@ -55,6 +55,7 @@ uint   drawSurface()       { return drawSurfaceBlock.id; }
 uint   strokeCount()       { return strokeBuffer.count; }
 uint   bakedCount()        { return strokeBuffer.baked; }
 uint   renderMethod()      { return strokeBuffer.method; }
+uint   baseGround()        { return strokeBuffer.ground; }
 Stroke strokeAt(uint i)    { return strokeBuffer.strokes[i]; }
 
 // ---------------------------------------------------------------------------------------

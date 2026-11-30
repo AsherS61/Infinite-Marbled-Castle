@@ -29,6 +29,12 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **Accumulation reference:** `--opt accumulate`.
 - **Bake budget (2026-11-30):** forward boundary moves bake into a staging texture under a time budget (`--opt bakems`, default 4 ms). Tiles are weighted by stroke-grid density, and the cost of a unit of weight is learned from GPU timestamps. `--opt bakebudget=N` sets a fixed tile count instead. A finished batch is copied in and `baked` flips in one frame. It's exact; bakecheck is byte-identical at all mip levels. Mips are rebuilt under changed tiles only (1.1 → 0.3 ms). Hybrid painting on back-1000: frame p99 17.2 → 4.9 ms.
 - **Showcase objects (2026-11-30):** a cube-sphere on a cylinder pedestal and a pillar are surfaces 4–6. `--opt props=0` gives the old 4-surface room, so use it to reproduce the numbers below.
+- **Marbled default room (2026-11-30):**
+  - Ground: a stone (battal) ground, `--opt ground=stone`, with a curved weighted Voronoi and a palette per surface.
+  - Design: a gallery of classic recipes made of strokes (`src/utils/Design.h`): chevron, nonpareil, feather and swirl.
+  - It starts in hybrid, with the design baked at start-up.
+  - Stroke-file scenes keep the drops ground and the direct default, so the numbers below still reproduce. For earlier empty-room numbers (e.g. `--opt paint=1` with no file), add `--opt design=none`.
+  - Checked: the Python reference has the stone ground (GPU vs Python, matched 4 spp: 47.0 dB for the ground alone, 35.4 dB with the back-wall design; the differences are isolated edge pixels). Bakecheck passes and sync validation is clean.
 - **Live painting (2026-11-30):** holding the button paints a curve of chained 3 cm segments plus a live tail stroke. The stroke grid updates in place (CPU 0.007 ms/frame at 1,000+ strokes, previously a ~1–6 ms rebuild). `--opt paint=1` benchmarks it headless.
 
 **Key results** (6650 XT, 720p, 4 spp):

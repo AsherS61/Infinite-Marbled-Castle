@@ -11,6 +11,7 @@ Copyright (c) 2026 Doug L. James and Ethan James (github.com/dougjam/mixwell-202
 
 Run as a script to render one surface's tray region to a PNG at high supersampling:
     python3 reference/mixwell_ref.py --out report/ref_tray.png
+(--ground stone for the engine's default room, whose design --opt savestrokes= writes out).
 """
 
 import argparse
@@ -37,6 +38,23 @@ MW_INKS = np.array([
     [0.72, 0.46, 0.10],
     [0.04, 0.32, 0.33],
     [0.86, 0.83, 0.76],
+])
+
+# Stone ground (GROUND_STONE): one palette per surface, four inks then the vein colour.
+MW_STONE_CELL = 0.16
+MW_STONE_HEAD = 0.35
+MW_STONE_VEIN = 0.005
+MW_STONE_INNER = 0.3
+MW_STONE_INKS = np.array([
+    [[0.0176, 0.0343, 0.1119], [0.2623, 0.0232, 0.0160], [0.5841, 0.3050, 0.0284], [0.0467, 0.1559, 0.1441]],
+    [[0.0123, 0.0356, 0.0953], [0.0232, 0.3372, 0.2747], [0.8148, 0.5520, 0.1441], [0.7991, 0.1590, 0.0823]],
+    [[0.1529, 0.0103, 0.0369], [0.6939, 0.1912, 0.2582], [0.8879, 0.6795, 0.5841], [0.0273, 0.0232, 0.0331]],
+    [[0.0212, 0.0369, 0.0091], [0.1170, 0.1500, 0.0395], [0.7231, 0.3564, 0.1119], [0.5029, 0.1500, 0.0185]],
+    [[0.0070, 0.0152, 0.0467], [0.9734, 0.3663, 0.0056], [0.0423, 0.0782, 0.1946], [0.1946, 0.0137, 0.0242]],
+])
+MW_STONE_VEINS = np.array([
+    [0.8632, 0.7913, 0.6308], [0.9047, 0.8632, 0.7682], [0.9301, 0.8632, 0.7913],
+    [0.9911, 0.9560, 0.7454], [0.7835, 0.7835, 0.7835],
 ])
 
 # --- strokes ----------------------------------------------------------------------------
@@ -235,7 +253,10 @@ def mw_unit(h):
     return (h >> np.uint32(8)).astype(np.float64) * (1.0 / 16777216.0)
 
 
-def base_paint(p):
+def base_paint(p, ground=None):
+    """ground: None for the drops ground, or the surface id for the stone ground (its palette)."""
+    if ground is not None:
+        return stone_ground(p, ground)
     home = np.floor(p / MW_DROP_CELL).astype(np.int64)
     n = len(p)
     hit = np.zeros(n, bool)
@@ -262,6 +283,45 @@ def base_paint(p):
     return np.where(hit[:, None], MW_INKS[ink], MW_PAPER)
 
 
+def stone_ground(p, surface):
+    home = np.floor(p / MW_STONE_CELL).astype(np.int64)
+    n = len(p)
+    d1 = np.full(n, 1e30)
+    d2 = np.full(n, 1e30)
+    near1 = np.zeros(n)
+    head1 = np.zeros(n)
+    h1 = np.zeros(n, np.uint32)
+    u32 = np.uint32
+    for j in (-1, 0, 1):
+        for i in (-1, 0, 1):
+            cx, cy = home[:, 0] + i, home[:, 1] + j
+            h = mw_hash2(cx, cy)
+            centre = (np.stack([cx, cy], 1) + 0.15
+                      + 0.7 * np.stack([mw_unit(mw_hash(h)), mw_unit(mw_hash(h + u32(1)))], 1))
+            centre *= MW_STONE_CELL
+            head = MW_STONE_HEAD * MW_STONE_CELL * mw_unit(mw_hash(h + u32(2)))
+            r = np.linalg.norm(p - centre, axis=1)
+            d = r - head
+            first = d < d1
+            second = ~first & (d < d2)
+            d2 = np.where(first, d1, np.where(second, d, d2))
+            d1 = np.where(first, d, d1)
+            near1 = np.where(first, r, near1)
+            head1 = np.where(first, head, head1)
+            h1 = np.where(first, h, h1)
+
+    base = surface % len(MW_STONE_VEINS)
+    u = mw_unit(mw_hash(h1 + u32(3)))
+    ink = np.where(u < 0.4, 0, np.where(u < 0.65, 1, np.where(u < 0.85, 2, 3)))
+    inner = 0.45 * (head1 + 0.5 * MW_STONE_CELL)
+    in_inner = (mw_unit(mw_hash(h1 + u32(4))) < MW_STONE_INNER) & (near1 < inner)
+    inner_vein = in_inner & (near1 > inner - 2.0 * MW_STONE_VEIN)
+    shift = (mw_hash(h1 + u32(5)) % u32(3)).astype(np.int64)
+    ink = np.where(in_inner, (ink + 1 + shift) % 4, ink)
+    vein = (0.5 * (d2 - d1) < MW_STONE_VEIN) | inner_vein
+    return np.where(vein[:, None], MW_STONE_VEINS[base], MW_STONE_INKS[base][ink])
+
+
 # --- evaluation -------------------------------------------------------------------------
 
 def undo(p, strokes, **brush):
@@ -272,19 +332,19 @@ def undo(p, strokes, **brush):
     return p
 
 
-def evaluate(p, strokes, **brush):
-    """Marbling at exact tray points p (N x 2), linear RGB (N x 3)."""
-    return base_paint(undo(p, strokes, **brush))
+def evaluate(p, strokes, ground=None, **brush):
+    """Marbling at exact tray points p (N x 2), linear RGB (N x 3). ground: see base_paint."""
+    return base_paint(undo(p, strokes, **brush), ground)
 
 
 def _evaluate_chunk(args):
-    p, strokes, brush = args
-    return evaluate(p, strokes, **brush)
+    p, strokes, ground, brush = args
+    return evaluate(p, strokes, ground, **brush)
 
 
-def evaluate_parallel(p, strokes, jobs=None, chunk=1 << 17, **brush):
+def evaluate_parallel(p, strokes, jobs=None, chunk=1 << 17, ground=None, **brush):
     """evaluate() over chunks of p on a process pool."""
-    pieces = [(p[i:i + chunk], strokes, brush) for i in range(0, len(p), chunk)]
+    pieces = [(p[i:i + chunk], strokes, ground, brush) for i in range(0, len(p), chunk)]
     if jobs == 1 or len(pieces) == 1:
         return np.concatenate([_evaluate_chunk(x) for x in pieces])
     with ProcessPoolExecutor(max_workers=jobs) as pool:
@@ -307,7 +367,7 @@ def to_png8(srgb):
     return np.clip(np.round(srgb * 255.0), 0, 255).astype(np.uint8)
 
 
-def render_tray(u0, v0, u1, v1, px_per_m, ss, strokes, jobs=None, **brush):
+def render_tray(u0, v0, u1, v1, px_per_m, ss, strokes, jobs=None, ground=None, **brush):
     """Box-filtered linear RGB image of the tray rectangle; rows follow v downwards."""
     w = int(round((u1 - u0) * px_per_m))
     h = int(round((v1 - v0) * px_per_m))
@@ -318,7 +378,7 @@ def render_tray(u0, v0, u1, v1, px_per_m, ss, strokes, jobs=None, **brush):
     centres = np.stack([uu.ravel(), vv.ravel()], 1)
     offs = stratified_offsets(ss) * px
     pts = (centres[:, None, :] + offs[None, :, :]).reshape(-1, 2)
-    col = evaluate_parallel(pts, strokes, jobs, **brush).reshape(h * w, ss * ss, 3).mean(1)
+    col = evaluate_parallel(pts, strokes, jobs, ground=ground, **brush).reshape(h * w, ss * ss, 3).mean(1)
     return col.reshape(h, w, 3)
 
 
@@ -333,11 +393,14 @@ def main():
     ap.add_argument("--ppm", type=float, default=100.0, help="pixels per metre")
     ap.add_argument("--ss", type=int, default=8, help="ss x ss samples per pixel")
     ap.add_argument("--jobs", type=int, default=None, help="worker processes")
+    ap.add_argument("--ground", choices=["drops", "stone"], default="drops",
+                    help="base paint (the engine's --opt ground)")
     ap.add_argument("--out", default=os.path.join(ROOT, "report", "ref_tray.png"))
     a = ap.parse_args()
 
     strokes = load_strokes(a.strokes, a.surface)
-    col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs, step=a.step)
+    ground = a.surface if a.ground == "stone" else None
+    col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs, ground=ground, step=a.step)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     Image.fromarray(to_png8(encode_srgb(col))).save(a.out)
     print(f"{len(strokes)} strokes, {col.shape[1]}x{col.shape[0]} px, {a.ss * a.ss} spp -> {a.out}")

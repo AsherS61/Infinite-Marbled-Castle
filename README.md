@@ -33,7 +33,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--time T` | freeze shader time at T |
 | `--knob n` | Mixwell samples a pixel: an n x n grid (0 = default 2 x 2, max 16). Reserved for `marble()` |
 | `--knobf x` | Mixwell brush integration step when > 0 (default 0.10; 0.2 is about 2x faster in dense scenes). Reserved for `marble()` |
-| `--opt method=m` | `direct` (default), `baked`, `hybrid` or `select`; see Bake and hybrid |
+| `--opt method=m` | `direct`, `baked`, `hybrid` or `select`; see Bake and hybrid. Default: `hybrid` for a design, otherwise `direct` |
 | `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
 | `--opt bakeres=t` | bake texels per metre (default 256) |
 | `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
@@ -43,7 +43,10 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt frames=N` | headless: frames timed per pass (default 240) |
 | `--opt accumulate=N` | headless reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
 | `--opt eye=x,y,z` / `look=x,y,z` | camera position and the point it looks at, metres (default 0,1.6,3.5 looking at 0,1.4,-4) |
-| `--opt strokes=f.txt` | load strokes from a file (the format F5 writes) |
+| `--opt strokes=f.txt` | load strokes from a file (the format F5 writes). With a file the room starts with no design, on the drops ground |
+| `--opt design=d` | the strokes the room starts with: `gallery` (default with no stroke file), `none`, or one recipe on every surface: `chevron`, `nonpareil`, `feather`, `swirl`. See Design and ground |
+| `--opt ground=g` | base paint: `stone` (default with a design) or `drops` (default with `design=none`) |
+| `--opt savestrokes=f.txt` | write the strokes as loaded, design included (e.g. for `reference/mixwell_ref.py`) |
 | `--opt overlay=1` | start with the F3 overlay on |
 | `--opt seglen=m` | live painting: metres of drag per committed segment (default 0.03) |
 | `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
@@ -91,7 +94,7 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 | :- | :- |
 | `src/imc.cpp` | the app: builds the room, sets up the pass, runs the frame loop |
 | `src/core/` | thin Vulkan wrapper (device, buffers, passes, pipelines, timer, window) |
-| `src/utils/` | meshes, cameras, args, image I/O; `Params.h` mirrors `shaders/params.glsl` |
+| `src/utils/` | meshes, cameras, args, image I/O, strokes, painting, designs (`Design.h`); `Params.h` mirrors `shaders/params.glsl` |
 | `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line |
 | `shaders/crosshair.frag` | screen-centre crosshair overlay |
 | `shaders/marble.glsl` | **`vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)`**: the marbling hook |
@@ -130,6 +133,31 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
 - **Ending a curve.** The curve ends on release (keeping a last piece of at least 1 cm), when the brush leaves its surface, or when it jumps a tray seam. A seam jump is a uv jump more than twice the world-space move plus 2 cm. While the button stays down, a new curve starts where the brush is.
 - **Upload cost.** Strokes and the stroke grid are re-uploaded only on frames where something changed. Hybrid and select re-bake once more than `recent` segments are waiting, and only the tiles those segments reach.
 - **Undo.** Backspace removes the whole last curve. Strokes count as one curve when each starts exactly where the previous one ended, on the same surface. Stroke files keep full float precision, so curves survive F5 and `--opt strokes=`.
+
+#### Design and ground
+
+With no stroke file, the room starts already marbled, the way a marbler works a sheet (`src/utils/Design.h`). The *ground* is the ink before any stroke, and the *design* is ordinary strokes laid over it at start-up. Painting, undo, the bake and every method treat those strokes like painted ones.
+
+- **Stone ground** (`--opt ground=stone`, battal): drops on a jittered 16 cm grid, each laid with a different head start and spreading at the same speed until it meets its neighbours. That is a weighted Voronoi, so the cell borders curve. A thin vein shows where two drops meet, and 30% of drops hold a smaller drop of another ink. Each surface has its own palette of four inks, with the first laid most (`mixwell_paint.glsl`).
+- **Drops ground** (`--opt ground=drops`): the original scattered bullseyes, kept for the stroke-file scenes and every measurement made on them.
+- **Recipes:** each one first rakes along u (alternating line strokes 0.5 m apart, r = 20 cm), which streaks the cells into bands.
+  - `chevron` rakes back along v, half a pitch over.
+  - `nonpareil` adds a fine comb (tines 4 cm apart).
+  - `feather` adds a light rake back across the comb.
+  - `swirl` skips the second rake and winds the bands into spirals of segment strokes (r = 10 cm, about one per 2.5 m²).
+- **Gallery** (the default): floor chevron, back wall nonpareil, left wall feather, curved wall swirl, pedestal chevron, pillar nonpareil. The sphere gets one spiral per cube face instead, because rakes would break at the net's seams.
+
+**Cost.** Rakes and combs are closed form per point. The swirls are about 1,600 segment strokes, which cost more per pixel, so the gallery starts in `hybrid`: the design is baked at start-up (well under a second), and only new paint is evaluated directly.
+
+Measured on the default view (6650 XT, 720p, 4 spp):
+
+| Method | Room pass |
+| :- | :- |
+| direct | 7.2 ms |
+| hybrid / select | 0.44 ms |
+| baked | 0.08 ms |
+
+**Reference.** The Python reference has the stone ground too (`mixwell_ref.py --ground stone`, `compare_view.py --ground stone`). Write the design out with `--opt savestrokes=f.txt`, then render it from the file with `--opt strokes=f.txt --opt ground=stone`. On the back wall (`--opt props=0`, matched 4 spp), GPU vs Python is 47.0 dB for the ground alone and 35.4 dB with the nonpareil design. On the same strokes, the drops ground gives 41.3 dB. The differences are isolated pixels on ink edges, where float32 and float64 round to opposite sides, and the combed stone has many more edges.
 
 #### Binned walk
 
