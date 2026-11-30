@@ -5,6 +5,7 @@
 #include "core/Timer.h"
 #include "utils/BakeAtlas.h"
 #include "utils/Color.h"
+#include "utils/Painter.h"
 #include "utils/Stroke.h"
 #include "utils/StrokeGrid.h"
 #include "utils/image.h"
@@ -27,9 +28,12 @@ static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 
 static constexpr float PI = 3.14159265358979f;
 
-static constexpr std::uint32_t MAX_STROKES  = 4096;
+static constexpr std::uint32_t MAX_STROKES  = 16384;
 static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes from the mouse
 static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags are clicks, not strokes
+static constexpr float         SEGMENT_LEN  = 0.03f;  // metres of drag per committed segment (--opt seglen=)
+static constexpr float         PAINT_SPEED  = 0.015f; // headless --opt paint=1: metres of drag a frame
+static const glm::vec2         PAINT_SIZE(0.6f, 0.4f);  // headless --opt paint=1: Lissajous half-extent, metres
 static constexpr float         CELL_SIZE    = 0.25f;  // metres: stroke grid cell edge (--opt cell=)
 
 static constexpr float         BAKE_RES      = 256.0f;  // bake texels per metre (--opt bakeres=)
@@ -59,9 +63,19 @@ struct Room {
   std::vector<Surface> surfaces;
 };
 
-// A test room: floor, a flat back wall, a flat left wall and a curved right wall.
-// Every surface's uv is its unrolled tray position in metres.
-static Room buildRoom() {
+// Showcase objects (--opt props=0 leaves them out, for the original 4-surface room).
+static constexpr float     PEDESTAL_R = 0.3f;  // metres
+static constexpr float     PEDESTAL_H = 1.0f;
+static constexpr float     SPHERE_R   = 0.5f;
+static constexpr float     PILLAR_R   = 0.35f;
+static const glm::vec3     PEDESTAL_AT(-1.6f, 0.0f, -1.2f);  // floor point under the sphere
+static const glm::vec3     PILLAR_AT(2.4f, 0.0f, -2.2f);
+
+// A test room: floor, a flat back wall, a flat left wall and a curved right wall, then
+// (with props) a cube-sphere on a cylinder pedestal and a floor-to-top cylinder pillar.
+// Every surface's uv is its unrolled tray position in metres. New surfaces go after the
+// walls, so stroke files keep their surface ids.
+static Room buildRoom(bool props) {
   // A quarter cylinder whose ends meet the back corners at (ROOM/2, +-ROOM/2) bulges out
   // to x = radius, so the floor is sized to reach under it.
   float radius = ROOM / 2.0f * std::sqrt(2.0f);
@@ -86,6 +100,17 @@ static Room buildRoom() {
 
   glm::mat4 right = glm::rotate(glm::mat4(1.0f), -PI / 2.0f, glm::vec3(0.0f, 1.0f, 0.0f));
   add("curved wall", transformed(arcWall(radius, PI / 2.0f, HEIGHT_M, 48), right));
+  if (!props) return room;
+
+  // The sphere sinks onto the pedestal until its cross-section at the pedestal's top is a
+  // little wider than the pedestal, so the open top is hidden inside it. Turned half a turn,
+  // the net's outer seam faces the back wall rather than the default camera.
+  float     sink   = std::sqrt(SPHERE_R * SPHERE_R - (PEDESTAL_R + 0.02f) * (PEDESTAL_R + 0.02f));
+  glm::mat4 ball   = glm::translate(glm::mat4(1.0f), PEDESTAL_AT + glm::vec3(0.0f, PEDESTAL_H + sink, 0.0f)) *
+                     glm::rotate(glm::mat4(1.0f), PI, glm::vec3(0.0f, 1.0f, 0.0f));
+  add("sphere", transformed(cubeSphere(SPHERE_R, 16), ball));
+  add("pedestal", transformed(cylinder(PEDESTAL_R, PEDESTAL_H, 32), glm::translate(glm::mat4(1.0f), PEDESTAL_AT)));
+  add("pillar", transformed(cylinder(PILLAR_R, HEIGHT_M, 48), glm::translate(glm::mat4(1.0f), PILLAR_AT)));
 
   return room;
 }
@@ -109,9 +134,11 @@ static std::string passTitle(const PassTimer& timer) {
   return title.str();
 }
 
-static glm::vec4 aimAt(const Room& room, const FlyCamera& cam) {
+// `world`, when given, gets the hit point in world space.
+static glm::vec4 aimAt(const Room& room, const FlyCamera& cam, glm::vec3* world = nullptr) {
   RayHit hit{};
   if (!raycast(room.mesh, cam.eye(), cam.forward(), hit)) return glm::vec4(0.0f);
+  if (world != nullptr) *world = cam.eye() + hit.t * cam.forward();
   std::uint32_t first = hit.triangle * 3;
   for (std::size_t s = 0; s < room.surfaces.size(); ++s)
     if (first >= room.surfaces[s].firstIndex &&
@@ -150,7 +177,8 @@ int main(int argc, char** argv) {
     Program crossProg  = createProgram(dev, pass, layout, "fullscreen.vert", "crosshair.frag",
                                        VertexLayout{}, overlay);
 
-    Room    roomData = buildRoom();
+    bool    props    = !(args.options.count("props") && args.options.at("props") == "0");
+    Room    roomData = buildRoom(props);
     GpuMesh room     = uploadMesh(dev, roomData.mesh);
 
     // --opt eye=x,y,z / look=x,y,z place the camera (metres), e.g. for close-up comparisons.
@@ -240,6 +268,8 @@ int main(int argc, char** argv) {
     bool          rebakeAll  = args.options.count("rebake") && args.options.at("rebake") == "all";
     std::uint32_t baked      = 0;  // strokes in the atlas once the pending tiles are baked
     std::uint32_t lastTiles  = 0;  // tiles drawn by the last bake
+    std::uint32_t bakeRuns   = 0;  // frames that ran the bake pass, and the tiles they drew
+    std::uint64_t bakedTiles = 0;
     for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);  // base paint
 
     auto reach = [](const Stroke& s) { return MIXWELL_MASK_R_FACTOR * s.r + GRID_PAD; };
@@ -269,9 +299,11 @@ int main(int argc, char** argv) {
       setBaked(static_cast<std::uint32_t>(strokes.size()) - std::min<std::uint32_t>(recent, strokes.size()));
 
     // Frames are submitted and waited for one at a time, so neither buffer is in use here.
-    auto uploadStrokes = [&] {
+    // Both are host-mapped: the writes below land straight in them.
+    LiveGrid liveGrid{};
+    auto writeHeader = [&](std::uint32_t count) {
       StrokeHeader header{};
-      header.count     = static_cast<std::uint32_t>(strokes.size());
+      header.count     = count;
       header.baked     = baked;
       header.method    = method;
       header.atlasSize = glm::vec2(atlasLayout.width, atlasLayout.height);
@@ -282,22 +314,83 @@ int main(int argc, char** argv) {
         header.bake[s].map     = glm::vec4(glm::vec2(tpm) / size, (glm::vec2(r.origin) - r.trayMin * tpm) / size);
         header.bake[s].covers  = glm::vec4(r.trayMin, r.trayMax);
       }
-      auto* bytes  = static_cast<std::uint8_t*>(strokeBuffer.mapped);
-      std::memcpy(bytes, &header, sizeof(header));
-      if (!strokes.empty())
-        std::memcpy(bytes + sizeof(header), strokes.data(), strokes.size() * sizeof(Stroke));
-
-      std::vector<std::uint32_t> grid = buildStrokeGrid(strokes, traySizes, cellSize, binning, &gridStats);
-      VkDeviceSize               need = grid.size() * sizeof(std::uint32_t);
+      std::memcpy(strokeBuffer.mapped, &header, sizeof(header));
+    };
+    // strokes[from..] and then `tail`, if any, in the slot after the last stroke.
+    auto writeStrokes = [&](std::size_t from, const Stroke* tail) {
+      auto* slots = reinterpret_cast<Stroke*>(static_cast<std::uint8_t*>(strokeBuffer.mapped) + sizeof(StrokeHeader));
+      if (from < strokes.size()) std::memcpy(slots + from, strokes.data() + from, (strokes.size() - from) * sizeof(Stroke));
+      if (tail != nullptr) slots[strokes.size()] = *tail;
+    };
+    // Copies the grid words changed since the last flush (all of them after a reset, or when
+    // the grid outgrows its buffer).
+    auto flushGrid = [&] {
+      VkDeviceSize need = liveGrid.words.size() * sizeof(std::uint32_t);
       if (need > gridBuffer.size) {
         vkDeviceWaitIdle(dev.device);
         destroyBuffer(dev, gridBuffer);
         gridBuffer = createBuffer(dev, std::max(need, 2 * gridBuffer.size), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         for (VkDescriptorSet set : descs.sets) bindStorage(dev, set, 1, gridBuffer);
+        liveGrid.full = true;
       }
-      std::memcpy(gridBuffer.mapped, grid.data(), need);
+      auto* dst = static_cast<std::uint32_t*>(gridBuffer.mapped);
+      if (liveGrid.full) std::memcpy(dst, liveGrid.words.data(), need);
+      else
+        for (std::uint32_t w : liveGrid.dirty) dst[w] = liveGrid.words[w];
+      liveGrid.dirty.clear();
+      liveGrid.full = false;
+    };
+    // Everything again: every stroke, and the grid rebuilt (and compacted) from them.
+    auto uploadStrokes = [&] {
+      writeHeader(static_cast<std::uint32_t>(strokes.size()));
+      writeStrokes(0, nullptr);
+      resetLiveGrid(liveGrid, strokes, traySizes, cellSize, binning, &gridStats);
+      flushGrid();
     };
     uploadStrokes();
+
+    // Live painting (src/utils/Painter.h), shared by the window and the headless --opt paint=1
+    // benchmark. Only what changed is written: the header, the new strokes, the live tail
+    // (the newest stroke, never in `strokes`, so never baked and always recent), and the
+    // grid cells they reach.
+    PaintSettings paintSettings{};
+    paintSettings.radius    = TINE_RADIUS;
+    paintSettings.minStroke = MIN_STROKE;
+    paintSettings.segment   = args.options.count("seglen") ? std::stof(args.options.at("seglen")) : SEGMENT_LEN;
+    if (!(paintSettings.segment > 0.0f)) throw std::runtime_error("--opt seglen= must be > 0");
+    Painter painter{};
+    bool    hadTail = false;  // the grid and the buffer hold lastTail at index strokes.size()
+    Stroke  lastTail{};
+    bool    warnedFull = false;
+    auto applyPaint = [&](const BrushSample& brush) {
+      PaintStep   step    = paint(painter, brush, paintSettings);
+      std::size_t before  = strokes.size();
+      for (const Stroke& s : step.committed) {
+        if (strokes.size() >= MAX_STROKES) {
+          if (!warnedFull) std::cout << label("paint") << "stroke buffer full (" << MAX_STROKES << "), dropping" << std::endl;
+          warnedFull = true;
+          break;
+        }
+        strokes.push_back(s);
+      }
+      bool changed = strokes.size() > before;
+      if (changed) bakePolicy();
+      step.hasTail   = step.hasTail && strokes.size() < MAX_STROKES;  // the tail needs a free slot too
+      bool tailMoved = step.hasTail != hadTail ||
+                       (step.hasTail && (step.tail.a != lastTail.a || step.tail.b != lastTail.b));
+      if (changed || tailMoved) {
+        if (hadTail) popLiveGrid(liveGrid, lastTail, static_cast<std::uint32_t>(before));
+        for (std::size_t i = before; i < strokes.size(); ++i)
+          pushLiveGrid(liveGrid, strokes[i], static_cast<std::uint32_t>(i));
+        if (step.hasTail) pushLiveGrid(liveGrid, step.tail, static_cast<std::uint32_t>(strokes.size()));
+        writeHeader(static_cast<std::uint32_t>(strokes.size() + (step.hasTail ? 1 : 0)));
+        writeStrokes(before, step.hasTail ? &step.tail : nullptr);
+        flushGrid();
+      }
+      hadTail  = step.hasTail;
+      lastTail = step.tail;
+      return step;
+    };
 
     // Every pass gets a GPU timestamp pair; "frame" spans all of them.
     PassTimer timer  = createPassTimer(dev, TIMED_PASSES);
@@ -329,6 +422,8 @@ int main(int argc, char** argv) {
         endTimed(cmd, timer, t);
         std::fill(tiles.dirty.begin(), tiles.dirty.end(), false);
         lastTiles = drawn;
+        ++bakeRuns;
+        bakedTiles += drawn;
       }
 
       beginPass(cmd, pass);
@@ -408,10 +503,43 @@ int main(int argc, char** argv) {
     timer.historyNames.clear();
     timer.pending = false;
     std::uint32_t timedFrames = args.options.count("frames") ? std::stoul(args.options.at("frames")) : TIMED_FRAMES;
+    // --opt paint=1: the timed frames paint a live curve, a Lissajous figure in the tray of
+    // the surface under the crosshair, starting there and moving PAINT_SPEED (--opt
+    // paintspeed=) metres a frame, released on the last frame. It times live painting: the
+    // CPU stroke update (commit, bake policy, upload, grid rebuild) and every GPU pass.
+    bool paintBench = args.options.count("paint") && args.options.at("paint") != "0";
+    if (paintBench && startAim.w < AIM_HIT) throw std::runtime_error("--opt paint=1: the crosshair is not on a surface");
+    float               paintSpeed = args.options.count("paintspeed") ? std::stof(args.options.at("paintspeed")) : PAINT_SPEED;
+    std::size_t         paintFrom  = strokes.size();
+    std::uint32_t       runsFrom   = bakeRuns;
+    std::uint64_t       tilesFrom  = bakedTiles;
+    std::vector<double> updateMs;
+    float               lissT      = 0.0f;
+    auto lissajous = [&](float t) {
+      return glm::vec2(startAim) + PAINT_SIZE * glm::vec2(std::sin(3.0f * t), std::sin(4.0f * t));
+    };
     for (std::uint32_t i = 0; i < timedFrames; ++i) {
+      if (paintBench) {
+        // Advance by arc length in small steps, so the brush moves at a steady speed.
+        for (float left = i ? paintSpeed : 0.0f; left > 0.0f;) {
+          glm::vec2 d     = PAINT_SIZE * glm::vec2(3.0f * std::cos(3.0f * lissT), 4.0f * std::cos(4.0f * lissT));
+          float     piece = std::min(left, 0.002f);
+          lissT += piece / std::max(glm::length(d), 1e-3f);
+          left  -= piece;
+        }
+        BrushSample brush{};
+        brush.down    = i + 1 < timedFrames;
+        brush.hit     = true;
+        brush.surface = static_cast<std::uint32_t>(startAim.z);
+        brush.uv      = lissajous(lissT);
+        Stopwatch watch;
+        applyPaint(brush);
+        updateMs.push_back(watch.ms());
+      }
       timePass(dev, 0, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
       readPassTimer(dev, timer);
     }
+    if (paintBench) rgba = renderOnce(dev, target, uniform, params, record);  // the painted result
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
@@ -438,6 +566,22 @@ int main(int argc, char** argv) {
               << "\n" << std::setprecision(3);
     std::cout << label("resolution") << width << "x" << height << ", vsync off (offscreen)\n";
     printPassTable(timer);
+    if (paintBench) {
+      std::vector<double> sorted = updateMs;
+      std::sort(sorted.begin(), sorted.end());
+      auto at = [&](double q) { return sorted.empty() ? 0.0 : sorted[std::min(sorted.size() - 1, std::size_t(q * sorted.size()))]; };
+      std::cout << label("paint") << strokes.size() - paintFrom << " segments over " << timedFrames
+                << " frames (" << paintSpeed * 100.0f << " cm a frame, " << paintSettings.segment * 100.0f
+                << " cm segments), " << strokes.size() << " strokes in all\n"
+                << indent() << "cpu stroke update  median " << at(0.5) << " ms, p99 " << at(0.99)
+                << " ms, max " << (sorted.empty() ? 0.0 : sorted.back()) << " ms\n"
+                << indent() << "bake ran in " << bakeRuns - runsFrom << " frames, "
+                << bakedTiles - tilesFrom << " tiles in all\n"
+                << indent() << "grid check: in-place grid "
+                << (sameGridLists(liveGrid.words, buildStrokeGrid(strokes, traySizes, cellSize, binning))
+                      ? "matches a full rebuild PASS" : "differs from a full rebuild FAIL")
+                << std::endl;
+    }
 
     if (!args.save.empty()) {
       writePng(args.save, rgba, target.width, target.height);
@@ -453,7 +597,8 @@ int main(int argc, char** argv) {
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
-                        "left-drag on a surface adds a stroke; Backspace undoes, Delete clears,\n"
+                        "hold the left button and move: paints a curve live, segment by segment;\n"
+                        "Backspace undoes the last curve, Delete clears,\n"
                         "F5 saves them to report/strokes.txt\n"
                         "F3 shows the aim ring, the drag and the strokes\n"
                         "M cycles direct / baked / hybrid / select, B bakes every stroke now";
@@ -480,14 +625,21 @@ int main(int argc, char** argv) {
           uploadStrokes();
           std::cout << label("bake") << baked << " strokes" << std::endl;
         } else if (key == GLFW_KEY_BACKSPACE && !strokes.empty()) {
-          removing(static_cast<std::uint32_t>(strokes.size() - 1));
-          strokes.pop_back();
+          // A curve is many chained segments: undo all of it. Mid-drag, the curve ends here
+          // and a new one starts on the next frame.
+          std::size_t from = lastCurveStart(strokes);
+          removing(static_cast<std::uint32_t>(from));
+          std::size_t gone = strokes.size() - from;
+          strokes.resize(from);
+          painter.active = false;
           bakePolicy();
           uploadStrokes();
-          std::cout << label("undo") << strokes.size() << " strokes left" << std::endl;
+          std::cout << label("undo") << gone << (gone == 1 ? " stroke, " : " segments, ") << strokes.size()
+                    << " strokes left" << std::endl;
         } else if (key == GLFW_KEY_DELETE) {
           removing(0);
           strokes.clear();
+          painter.active = false;
           uploadStrokes();
           std::cout << label("cleared") << "all strokes" << std::endl;
         } else if (key == GLFW_KEY_F5) {
@@ -495,13 +647,18 @@ int main(int argc, char** argv) {
           saveStrokes(path, strokes);
           std::cout << label("saved") << strokes.size() << " strokes to " << path << std::endl;
         }
+        hadTail = false;  // any upload above dropped the live tail: send it again next frame
       };
 
-      // Left button: press starts a drag at the aimed point; release on the same surface
-      // turns it into a segment stroke (a tine dragged from a to b).
-      bool      wasDown  = false;
-      bool      dragging = false;
-      Stopwatch sinceTitle;
+      // Left button held: the painter turns the crosshair's path into a live curve.
+      // A jump in tray uv much larger than the move in the world is a seam (the sphere net's
+      // outer edges, a cylinder's u seam): the curve ends there and a new one starts.
+      bool        wasActive  = false;
+      std::size_t curveFrom  = 0;
+      bool        prevHit    = false;
+      glm::vec4   prevAim(0.0f);
+      glm::vec3   prevWorld(0.0f);
+      Stopwatch   sinceTitle;
       hooks.onFrame = [&](Params& live) {
         // runWindow waits for each frame's submit, so last frame's timestamps are ready.
         readPassTimer(dev, timer);
@@ -510,43 +667,34 @@ int main(int argc, char** argv) {
           glfwSetWindowTitle(handle, passTitle(timer).c_str());
         }
 
-        bool      down = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-        glm::vec4 aim  = aimAt(roomData, cam);
-        bool      hit  = aim.w == AIM_HIT;
+        glm::vec3 world(0.0f);
+        glm::vec4 aim = aimAt(roomData, cam, &world);
+        BrushSample brush{};
+        brush.down    = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        brush.hit     = aim.w == AIM_HIT;
+        brush.surface = static_cast<std::uint32_t>(aim.z);
+        brush.uv      = glm::vec2(aim);
+        brush.jumped  = brush.hit && prevHit && aim.z == prevAim.z &&
+                        glm::length(brush.uv - glm::vec2(prevAim)) > 2.0f * glm::length(world - prevWorld) + 0.02f;
+        prevHit   = brush.hit;
+        prevAim   = aim;
+        prevWorld = world;
 
-        if (down && !wasDown && hit) {
-          dragging      = true;
-          live.dragFrom = glm::vec4(aim.x, aim.y, aim.z, 0.0f);
+        PaintStep step = applyPaint(brush);
+        if (step.ended && wasActive) {
+          std::size_t made = strokes.size() >= curveFrom ? strokes.size() - curveFrom : 0;
+          if (made > 0)
+            std::cout << label("curve") << roomData.surfaces[strokes.back().surface].name << ": " << made
+                      << (made == 1 ? " segment, " : " segments, ") << strokes.size() << " strokes in all"
+                      << std::endl;
         }
-        if (!down && dragging) {
-          dragging = false;
-          Stroke stroke{};
-          stroke.a       = glm::vec2(live.dragFrom);
-          stroke.b       = glm::vec2(aim);
-          stroke.r       = TINE_RADIUS;
-          stroke.surface = static_cast<std::uint32_t>(live.dragFrom.z);
-          stroke.brush   = BRUSH_SEGMENT;
-          float length   = glm::length(stroke.b - stroke.a);
-          std::cout << label("stroke") << roomData.surfaces[stroke.surface].name << " from ("
-                    << stroke.a.x << ", " << stroke.a.y << ")";
-          if (!hit || aim.z != live.dragFrom.z) {
-            std::cout << ": released off that surface, dropped";
-          } else if (length < MIN_STROKE) {
-            std::cout << ": too short, dropped";
-          } else if (strokes.size() >= MAX_STROKES) {
-            std::cout << ": buffer full (" << MAX_STROKES << "), dropped";
-          } else {
-            strokes.push_back(stroke);
-            bakePolicy();
-            uploadStrokes();
-            std::cout << " to (" << stroke.b.x << ", " << stroke.b.y << "), " << length << " m, #"
-                      << strokes.size();
-          }
-          std::cout << std::endl;
-        }
-        wasDown = down;
+        if (step.started) curveFrom = strokes.size();
+        wasActive = painter.active;
 
-        if (dragging) aim.w += AIM_HELD;
+        if (painter.active) {
+          live.dragFrom = glm::vec4(painter.last, static_cast<float>(painter.surface), 0.0f);
+          aim.w += AIM_HELD;
+        }
         if (showAim) aim.w += AIM_SHOW;
         live.aim = aim;
       };

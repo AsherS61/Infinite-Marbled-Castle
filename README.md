@@ -5,7 +5,7 @@ Real-time Mixwell marbling painted onto 3D surfaces (flat, curved and spherical 
 Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (James & James, SIGGRAPH 2026, TOG 45(4)).
 
 **Status:** W1 skeleton.
-- A first-person test room (floor, flat walls, a curved wall) renders a placeholder pattern through `marble()`.
+- A first-person test room (floor, flat walls, a curved wall) plus showcase objects (a sphere on a pedestal, a pillar) renders through `marble()`.
 - A centre crosshair picks a surface and a tray point (CPU raycast), and left-drag records a drag on it (F3 shows it).
 - Mixwell itself is not in yet.
 
@@ -43,6 +43,10 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt eye=x,y,z` / `look=x,y,z` | camera position and the point it looks at, metres (default 0,1.6,3.5 looking at 0,1.4,-4) |
 | `--opt strokes=f.txt` | load strokes from a file (the format F5 writes) |
 | `--opt overlay=1` | start with the F3 overlay on |
+| `--opt seglen=m` | live painting: metres of drag per committed segment (default 0.03) |
+| `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
+| `--opt paintspeed=m` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) |
+| `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room, for earlier measurements) |
 | `--size WxH` | render size, e.g. `1920x1080` (default 1280x720) |
 | `--opt binning=0` | walk every stroke instead of the stroke grid (a reference: renders are bit-identical) |
 | `--opt cell=h` | stroke grid cell edge in metres (default 0.25) |
@@ -56,8 +60,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Space / C | up / down |
 | Shift | run (3x) |
 | Scroll | walking speed |
-| Left-drag | drag across the surface under the crosshair; on release it becomes a stroke |
-| Backspace / Delete | undo the last stroke / clear all strokes |
+| Left button held | paint live: move the crosshair and a curve follows it, one segment at a time (see Live painting) |
+| Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: aim ring, drag in progress (orange), recorded strokes (blue) |
 | M / B | cycle direct / baked / hybrid / select / bake every stroke now |
@@ -96,12 +100,16 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 Every surface carries a *tray UV*: its position on the unrolled surface, in metres.
 - Flat walls use their plane coordinates.
 - Curved walls are unrolled by arc length (`arcWall()` in `src/utils/Mesh.cpp`).
+- Cylinders (the pedestal and the pillar) are unrolled the same way around their full circumference (`cylinder()`). The u seam faces -z.
+- The sphere is a cube-sphere (`cubeSphere()`): each face uses an equal-angle mapping, so the pattern doesn't pinch at the poles. The faces are laid out as a cross-shaped net of squares with side π·r/2. The four side faces form one row, and the caps sit above and below the last one. Wherever two faces touch in the net, they also touch on the sphere, so strokes flow across those edges. The net's outer edges are seams.
+
+Surface ids: 0 floor, 1 back wall, 2 left wall, 3 curved wall, 4 sphere, 5 pedestal, 6 pillar. Ids 4–6 exist unless `--opt props=0`. The engine allows at most 8 surfaces (`STROKE_MAX_SURFACES`).
 
 `room.frag` calls `marble(trayUV, dFdx(uv), dFdy(uv))` and expects linear RGB back. The two derivatives are the pixel footprint, which lets the pattern filter itself at a distance. The current body is a filtered checker with stripes as a placeholder. Replace it with the Mixwell evaluation and keep the signature.
 
 ### Strokes
 
-Each left-drag released on the surface it started on becomes one stroke: a tine of radius 3 cm dragged from `a` to `b` in that surface's tray. Strokes go into a storage buffer (binding 4) that `shaders/strokes.glsl` exposes to `marble()`:
+A stroke is a tine of radius 3 cm dragged from `a` to `b` in one surface's tray. Painting makes curves out of chained strokes (see Live painting below). Strokes go into a storage buffer (binding 4) that `shaders/strokes.glsl` exposes to `marble()`:
 
 ```glsl
 uint   drawSurface();   // the surface being shaded
@@ -111,6 +119,15 @@ Stroke strokeAt(uint i);
 ```
 
 `marble()` should apply only the strokes whose `surface` equals `drawSurface()`. For Mixwell's reverse drift, walk them newest to oldest.
+
+#### Live painting
+
+Holding the left button paints a curve that follows the crosshair (`src/utils/Painter.h`):
+- **Curves are chained segments.** Each segment starts exactly where the previous one ended. A segment brush already integrates its flow along a→b in small steps, so the chain is the same flow as one brush dragged along the polyline. Chaining adds no approximation.
+- **Committing.** Each time the brush is `--opt seglen` (3 cm) from the curve's last point, a segment is committed. The piece from that point to the brush is the live *tail*. It's uploaded as the newest stroke every frame the brush moves, so the paint follows the cursor with no lag. The tail is never in the stroke list, so it is never baked; hybrid and select treat it as recent.
+- **Ending a curve.** The curve ends on release (keeping a last piece of at least 1 cm), when the brush leaves its surface, or when it jumps a tray seam. A seam jump is a uv jump more than twice the world-space move plus 2 cm. While the button stays down, a new curve starts where the brush is.
+- **Upload cost.** Strokes and the stroke grid are re-uploaded only on frames where something changed. Hybrid and select re-bake once more than `recent` segments are waiting, and only the tiles those segments reach.
+- **Undo.** Backspace removes the whole last curve. Strokes count as one curve when each starts exactly where the previous one ended, on the same surface. Stroke files keep full float precision, so curves survive F5 and `--opt strokes=`.
 
 #### Binned walk
 

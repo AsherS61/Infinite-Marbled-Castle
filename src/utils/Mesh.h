@@ -41,6 +41,21 @@ Mesh quad(float width = 1.0f, float height = 1.0f);
 // uv is unrolled by arc length, in the same units as radius and height.
 Mesh arcWall(float radius, float angle, float height, std::uint32_t segments);
 
+// The outside of a closed cylinder around the y axis, y from 0 to height, no caps.
+// uv is unrolled by arc length (v down from the top, as in arcWall), so the tray is
+// 2*pi*radius x height metres. The u seam faces -z.
+Mesh cylinder(float radius, float height, std::uint32_t segments);
+
+// A sphere built from a cube: each face is a segments x segments grid, pushed onto the sphere
+// with an equal-angle (tan) mapping, so the pattern does not pinch at the poles.
+// uv is a cross-shaped net in metres. Each face is a square of side s = radius * pi / 2:
+//   row 0:                   +Y
+//   row 1:   +X   -Z   -X   +Z
+//   row 2:                   -Y
+// so the tray is 4s x 3s. Wherever two faces touch in the net they also touch on the sphere
+// and their uv agrees along the edge; the only seams are the net's outer edges.
+Mesh cubeSphere(float radius, std::uint32_t segments);
+
 Mesh transformed(const Mesh& mesh, const glm::mat4& m);
 
 struct RayHit {

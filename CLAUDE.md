@@ -27,6 +27,8 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **Bake atlas:** with exact incremental per-tile re-bake.
 - **Methods:** direct / baked / hybrid / select. Select's engine side is done; the Mixwell session is writing its `marble()` branch.
 - **Accumulation reference:** `--opt accumulate`.
+- **Showcase objects (2026-11-30):** a cube-sphere on a cylinder pedestal and a pillar are surfaces 4–6. `--opt props=0` gives the old 4-surface room, so use it to reproduce the numbers below.
+- **Live painting (2026-11-30):** holding the button paints a curve of chained 3 cm segments plus a live tail stroke. The stroke grid updates in place (CPU 0.007 ms/frame at 1,000+ strokes, previously a ~1–6 ms rebuild). `--opt paint=1` benchmarks it headless.
 
 **Key results** (6650 XT, 720p, 4 spp):
 - **back-1000, default view:**
@@ -45,7 +47,7 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - Select quality/cost table, using accumulate truth.
 - A per-frame bake tile budget (big re-bakes currently stall one frame).
 - Tighter atlas packing (about 45% wasted).
-- The sphere surface.
+- Hybrid re-bakes while painting stall one frame (~15 ms median in back-1000, every ~9 segments). This is the tile-budget item above.
 
 **Caution:** a 64-spp single-frame close-up render of 1,000 strokes caused amdgpu ring timeouts. Keep each frame at ≤16 spp; use `--opt accumulate` for references.
 

@@ -43,4 +43,28 @@ std::vector<std::uint32_t> buildStrokeGrid(const std::vector<Stroke>& strokes,
                                            bool enabled,
                                            GridStats* stats = nullptr);
 
+// The grid kept on the CPU and changed in place as the newest stroke comes and goes, so live
+// painting doesn't rebuild it every frame. A stroke is always added with an index above every
+// index already listed, so it goes at the end of each list it reaches and the lists stay
+// ascending. A list with no room left moves to the end of the buffer with room to grow.
+// `words` is the whole buffer image in buildStrokeGrid's layout; `dirty` lists the words
+// written since the caller last copied them out (all of them when `full`).
+struct LiveGrid {
+  std::vector<std::uint32_t> words;
+  std::vector<std::uint32_t> capacity;  // per cell: entries its range can hold
+  std::vector<std::uint32_t> dirty;
+  bool                       full     = true;
+  float                      cellSize = 1.0f;
+};
+
+void resetLiveGrid(LiveGrid& grid, const std::vector<Stroke>& strokes,
+                   const std::vector<glm::vec2>& traySizes, float cellSize, bool enabled,
+                   GridStats* stats = nullptr);
+// Adds strokes[index]; index must be above every index already in the grid.
+void pushLiveGrid(LiveGrid& grid, const Stroke& stroke, std::uint32_t index);
+// Removes strokes[index], which must be the newest stroke in the grid.
+void popLiveGrid(LiveGrid& grid, const Stroke& stroke, std::uint32_t index);
+// Same header and the same list in every cell (where the lists sit may differ).
+bool sameGridLists(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b);
+
 #endif

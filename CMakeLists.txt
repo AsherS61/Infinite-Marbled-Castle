@@ -79,6 +79,7 @@ add_library(imccore STATIC
   src/utils/Stroke.cpp
   src/utils/StrokeGrid.cpp
   src/utils/BakeAtlas.cpp
+  src/utils/Painter.cpp
 )
 
 target_include_directories(imccore PUBLIC
