@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -153,6 +155,39 @@ static glm::vec4 aimAt(const Room& room, const FlyCamera& cam, glm::vec3* world 
   return glm::vec4(0.0f);
 }
 
+// The scripted walk (--opt walk=1, --opt walkat=t): a closed loop through the room, the same
+// every run, past every kind of surface at overview and close-up distances. Keyframes are
+// (eye, point looked at) in metres, joined by a closed Catmull-Rom spline at even time steps.
+struct WalkKey {
+  glm::vec3 eye;
+  glm::vec3 look;
+};
+static const WalkKey WALK[] = {
+  { { 0.0f, 1.6f, 3.0f }, { 0.0f, 1.4f, -4.0f } },   // overview of the back wall (the default view)
+  { { 0.0f, 1.7f, -2.6f }, { 0.0f, 1.7f, -4.0f } },  // back wall, 1.4 m
+  { { -0.4f, 1.6f, 0.2f }, { -1.6f, 1.4f, -1.2f } }, // the sphere on its pedestal
+  { { -2.6f, 1.6f, 0.5f }, { -4.0f, 1.5f, 0.5f } },  // left wall, 1.4 m
+  { { -1.0f, 1.4f, 2.5f }, { 1.5f, 0.0f, -0.5f } },  // the floor, looking down across it
+  { { 2.2f, 1.6f, 0.5f }, { 5.0f, 1.6f, -0.5f } },   // curved wall, about 2.5 m
+  { { 1.0f, 1.6f, -0.4f }, { 2.4f, 1.4f, -2.2f } },  // the pillar
+};
+static constexpr std::size_t WALK_KEYS = sizeof(WALK) / sizeof(WALK[0]);
+
+// The pose at walk time t (wraps; 0 and 1 are the first keyframe).
+static WalkKey walkPose(float t) {
+  t         = t - std::floor(t);
+  float     f = t * WALK_KEYS;
+  auto      k = static_cast<std::size_t>(f);
+  float     u = f - static_cast<float>(k);
+  auto at = [&](std::size_t i) { return WALK[(k + i + WALK_KEYS - 1) % WALK_KEYS]; };
+  auto spline = [&](glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3) {
+    return 0.5f * (2.0f * p1 + (p2 - p0) * u + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * u * u +
+                   (3.0f * p1 - p0 - 3.0f * p2 + p3) * u * u * u);
+  };
+  return { spline(at(0).eye, at(1).eye, at(2).eye, at(3).eye),
+           spline(at(0).look, at(1).look, at(2).look, at(3).look) };
+}
+
 // The default room's design: a different classic recipe on each surface (src/utils/Design.h).
 static void addGallery(std::vector<Stroke>& out, const Room& room) {
   for (std::uint32_t s = 0; s < room.surfaces.size(); ++s) {
@@ -223,6 +258,13 @@ int main(int argc, char** argv) {
     };
     glm::vec3 eye  = vec3Option("eye", glm::vec3(0.0f, 1.6f, 3.5f));
     glm::vec3 look = vec3Option("look", glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
+    // --opt walkat=t: the scripted walk's pose at time t in [0, 1), e.g. for a reference image
+    // of one of the walk's views.
+    if (args.options.count("walkat")) {
+      WalkKey pose = walkPose(std::stof(args.options.at("walkat")));
+      eye          = pose.eye;
+      look         = pose.look;
+    }
     if (glm::length(look - eye) < 1e-6f) throw std::runtime_error("--opt look= must differ from eye");
     FlyCamera cam = FlyCamera::looking(eye, look);
 
@@ -788,8 +830,15 @@ int main(int argc, char** argv) {
     // the surface under the crosshair, starting there and moving PAINT_SPEED (--opt
     // paintspeed=) metres a frame, released on the last frame. It times live painting: the
     // CPU stroke update (commit, bake policy, upload, grid rebuild) and every GPU pass.
+    // --opt walk=1: the timed frames follow the scripted walk once (walkPose, t from 0 to 1).
+    // With paint=1 as well, the brush is held down and paints wherever the crosshair falls,
+    // the way a player paints while moving, instead of the Lissajous figure.
+    // --opt csv=FILE writes one row a timed frame: each pass's ms, the CPU stroke update and
+    // the bake state. Strokes painted in the timed frames record how many frames each took to
+    // reach the bake (the latency line).
     bool paintBench = args.options.count("paint") && args.options.at("paint") != "0";
-    if (paintBench && startAim.w < AIM_HIT) throw std::runtime_error("--opt paint=1: the crosshair is not on a surface");
+    bool walk       = args.options.count("walk") && args.options.at("walk") != "0";
+    if (paintBench && !walk && startAim.w < AIM_HIT) throw std::runtime_error("--opt paint=1: the crosshair is not on a surface");
     float               paintSpeed = args.options.count("paintspeed") ? std::stof(args.options.at("paintspeed")) : PAINT_SPEED;
     std::size_t         paintFrom  = strokes.size();
     std::uint32_t       runsFrom   = bakeRuns;
@@ -801,8 +850,50 @@ int main(int argc, char** argv) {
     auto lissajous = [&](float t) {
       return glm::vec2(startAim) + PAINT_SIZE * glm::vec2(std::sin(3.0f * t), std::sin(4.0f * t));
     };
+    std::ofstream csv;
+    const char*   CSV_PASSES[] = { "frame", "bake", "copy", "mips", "room", "overlay" };
+    if (args.options.count("csv")) {
+      std::filesystem::path path(args.options.at("csv"));
+      if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+      csv.open(path);
+      if (!csv) throw std::runtime_error("could not write " + path.string());
+      csv << "i";
+      for (const char* name : CSV_PASSES) csv << ',' << name << "_ms";
+      csv << ",cpu_update_ms,strokes,baked,direct\n";
+    }
+    std::vector<int>    commitFrame(strokes.size(), -1);  // timed frame each painted stroke was committed in
+    std::size_t         latNext = paintFrom;              // next stroke whose bake latency is pending
+    std::vector<double> latency;                          // frames from commit to baked
+    bool                walkHit = false;
+    glm::vec4           walkAim(0.0f);
+    glm::vec3           walkWorld(0.0f);
     for (std::uint32_t i = 0; i < timedFrames; ++i) {
-      if (paintBench) {
+      double update = 0.0;
+      if (walk) {
+        WalkKey pose = walkPose(static_cast<float>(i) / static_cast<float>(timedFrames));
+        cam          = FlyCamera::looking(pose.eye, pose.look);
+        params.eye   = glm::vec4(cam.eye(), 1.0f);
+        params.view  = cam.view();
+        // timePass doesn't upload params (renderOnce does); the last frame has finished.
+        uploadBuffer(uniform, &params, sizeof(Params));
+      }
+      if (paintBench && walk) {
+        glm::vec3   world(0.0f);
+        glm::vec4   aim = aimAt(roomData, cam, &world);
+        BrushSample brush{};
+        brush.down    = i + 1 < timedFrames;
+        brush.hit     = aim.w == AIM_HIT;
+        brush.surface = static_cast<std::uint32_t>(aim.z);
+        brush.uv      = glm::vec2(aim);
+        brush.jumped  = brush.hit && walkHit && aim.z == walkAim.z &&
+                        glm::length(brush.uv - glm::vec2(walkAim)) > 2.0f * glm::length(world - walkWorld) + 0.02f;
+        walkHit   = brush.hit;
+        walkAim   = aim;
+        walkWorld = world;
+        Stopwatch watch;
+        applyPaint(brush);
+        update = watch.ms();
+      } else if (paintBench) {
         // Advance by arc length in small steps, so the brush moves at a steady speed.
         for (float left = i ? paintSpeed : 0.0f; left > 0.0f;) {
           glm::vec2 d     = PAINT_SIZE * glm::vec2(3.0f * std::cos(3.0f * lissT), 4.0f * std::cos(4.0f * lissT));
@@ -817,11 +908,22 @@ int main(int argc, char** argv) {
         brush.uv      = lissajous(lissT);
         Stopwatch watch;
         applyPaint(brush);
-        updateMs.push_back(watch.ms());
+        update = watch.ms();
+      }
+      if (paintBench) {
+        updateMs.push_back(update);
         maxDirect = std::max<std::size_t>(maxDirect, strokes.size() - baked);
+        commitFrame.resize(strokes.size(), static_cast<int>(i));
       }
       timePass(dev, 0, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
       readPassTimer(dev, timer);
+      for (; latNext < std::min<std::size_t>(baked, commitFrame.size()); ++latNext)
+        latency.push_back(static_cast<double>(i) - commitFrame[latNext]);
+      if (csv.is_open()) {
+        csv << i;
+        for (const char* name : CSV_PASSES) csv << ',' << std::max(0.0, lastPassMs(timer, name));
+        csv << ',' << update << ',' << strokes.size() << ',' << baked << ',' << strokes.size() - baked << '\n';
+      }
     }
     if (paintBench) rgba = renderOnce(dev, target, uniform, params, record);  // the painted result
 
@@ -850,12 +952,28 @@ int main(int argc, char** argv) {
               << "\n" << std::setprecision(3);
     std::cout << label("resolution") << width << "x" << height << ", vsync off (offscreen)\n";
     printPassTable(timer);
+    if (walk) std::cout << label("walk") << "the scripted walk once over " << timedFrames << " frames\n";
+    // Frames from commit to baked over the painted strokes that reached the bake.
+    auto latencyText = [&] {
+      std::vector<double> l = latency;
+      std::sort(l.begin(), l.end());
+      std::ostringstream out;
+      std::size_t        pending = commitFrame.size() > paintFrom ? commitFrame.size() - paintFrom - l.size() : 0;
+      if (l.empty()) out << "no painted stroke reached the bake";
+      else
+        out << l.size() << " strokes baked after median " << int(l[l.size() / 2]) << " frames, p95 "
+            << int(l[std::min(l.size() - 1, l.size() * 95 / 100)]) << ", max " << int(l.back());
+      out << "; " << pending << " still direct at the end";
+      return out.str();
+    };
     if (paintBench) {
       std::vector<double> sorted = updateMs;
       std::sort(sorted.begin(), sorted.end());
       auto at = [&](double q) { return sorted.empty() ? 0.0 : sorted[std::min(sorted.size() - 1, std::size_t(q * sorted.size()))]; };
       std::cout << label("paint") << strokes.size() - paintFrom << " segments over " << timedFrames
-                << " frames (" << paintSpeed * 100.0f << " cm a frame, " << paintSettings.segment * 100.0f
+                << " frames (" << (walk ? std::string("brush at the crosshair along the walk")
+                                         : std::to_string(paintSpeed * 100.0f) + " cm a frame")
+                << ", " << paintSettings.segment * 100.0f
                 << " cm segments), " << strokes.size() << " strokes in all\n"
                 << indent() << "cpu stroke update  median " << at(0.5) << " ms, p99 " << at(0.99)
                 << " ms, max " << (sorted.empty() ? 0.0 : sorted.back()) << " ms\n"
@@ -863,6 +981,7 @@ int main(int argc, char** argv) {
                 << bakedTiles - tilesFrom << " tiles in all, " << bakeFlips - flipsFrom
                 << " budgeted batches landed (" << budgetText() << ")\n"
                 << indent() << "at most " << maxDirect << " strokes past the bake boundary\n"
+                << indent() << "latency: " << latencyText() << "\n"
                 << indent() << "grid check: in-place grid "
                 << (sameGridLists(liveGrid.words, buildStrokeGrid(strokes, traySizes, cellSize, binning))
                       ? "matches a full rebuild PASS" : "differs from a full rebuild FAIL")

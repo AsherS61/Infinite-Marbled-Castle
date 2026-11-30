@@ -37,6 +37,15 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
   - Checked: the Python reference has the stone ground (GPU vs Python, matched 4 spp: 47.0 dB for the ground alone, 35.4 dB with the back-wall design; the differences are isolated edge pixels). Bakecheck passes and sync validation is clean.
 - **Live painting (2026-11-30):** holding the button paints a curve of chained 3 cm segments plus a live tail stroke. The stroke grid updates in place (CPU 0.007 ms/frame at 1,000+ strokes, previously a ~1–6 ms rebuild). `--opt paint=1` benchmarks it headless.
 
+- **Evaluation (2026-11-30):**
+  - `reference/evaluate.py` runs the walk, scaling, quality, ablate and plots suites, using `--opt walk=1`, `--opt walkat=t` and `--opt csv`.
+  - At 1080p, hybrid holds walk p99 at 1.5 ms, and 3.3–5.6 ms while painting.
+  - Hybrid's cost with 1,000 vs 10 strokes is 1.01x.
+  - Failure cases: close-ups, where select costs as much as direct (308 ms p99) and the bake is magnified (min 22–27 dB); and the gallery's fine detail aliasing (< 30 dB).
+  - Full tables are in `docs/LOG.md`.
+
+**Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
+
 **Key results** (6650 XT, 720p, 4 spp):
 - **back-1000, default view:**
 
@@ -51,7 +60,8 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
 
 **Next:**
-- Select quality/cost table, using accumulate truth.
+- Surface-space temporal accumulation: the fix for both close-up failure cases.
+- Baselines still missing: 1 spp + TAA, flicker, the 1440p median, and repeated runs for variance.
 - Tighter atlas packing (about 45% wasted).
 - Bake budget: very large batches (for example from loaded scenes) at small budgets leave many strokes direct for a long time. Consider catching up when the direct window grows.
 

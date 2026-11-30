@@ -47,6 +47,9 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt design=d` | the strokes the room starts with: `gallery` (default with no stroke file), `none`, or one recipe on every surface: `chevron`, `nonpareil`, `feather`, `swirl`. See Design and ground |
 | `--opt ground=g` | base paint: `stone` (default with a design) or `drops` (default with `design=none`) |
 | `--opt savestrokes=f.txt` | write the strokes as loaded, design included (e.g. for `reference/mixwell_ref.py`) |
+| `--opt walk=1` | headless: the timed frames follow the scripted walk once (seven views: overview, wall close-ups, sphere, floor, curved wall, pillar). With `paint=1`, paint at the crosshair while walking |
+| `--opt walkat=t` | place the camera at walk time t in [0, 1), e.g. for a reference image of one of the walk's views |
+| `--opt csv=f.csv` | headless: one row a timed frame (each pass's ms, CPU stroke update, strokes / baked / direct) |
 | `--opt overlay=1` | start with the F3 overlay on |
 | `--opt seglen=m` | live painting: metres of drag per committed segment (default 0.03) |
 | `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
@@ -219,6 +222,24 @@ float bakeTexelMetres();                                  // one bake texel on d
 The bake pass (`bake.vert` / `bake.frag`) calls `marbleRange(trayUV, dUVdx, dUVdy, 0, bakeTo)`, where `bakeTo` is a push constant: `baked` for the atlas, the batch's boundary for staging. It does this with a one-texel footprint when `marble.glsl` defines `MARBLE_HAS_RANGE`; otherwise it falls back to `marble()`.
 
 Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r extra`. Use them for repeatable scenes, for example the 10 / 100 / 1,000-stroke evaluation runs.
+
+## Evaluation
+
+`reference/evaluate.py` runs the measurements for the success criteria and the report:
+- **walk:** the scripted walk per method, still and while painting.
+- **scaling:** 10 / 100 / 1,000 strokes.
+- **quality:** PSNR and FLIP against a 256-spp reference at the walk's keyframes, plus a samples-per-pixel ablation.
+- **ablate:** the hybrid recent window, the bake budget, and binning.
+- **plots:** draws the figures.
+
+It writes CSVs to `reference/results/eval/` and figures to `docs/figures/`. Use the venv for FLIP:
+
+```sh
+python3 -m venv --system-site-packages .venv && .venv/bin/pip install flip-evaluator
+.venv/bin/python reference/evaluate.py walk scaling quality ablate plots   # about 15 min
+```
+
+Results and their interpretation are in [docs/LOG.md](docs/LOG.md), the project log. Each piece of work gets a dated entry there with its results.
 
 ## Hardware tested
 
