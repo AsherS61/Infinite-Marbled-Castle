@@ -44,6 +44,13 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
   - Failure cases: close-ups, where select costs as much as direct (308 ms p99) and the bake is magnified (min 22–27 dB); and the gallery's fine detail aliasing (< 30 dB).
   - Full tables are in `docs/LOG.md`.
 
+- **Accum + TAA (2026-11-30):**
+  - `--opt method=accum` adds a surface cache (`shaders/accum.glsl`) of the baked marbling at finer than the bake, filled under a 4 ms room-pass budget.
+  - `--opt taa=1` is the 1 spp + TAA baseline.
+  - At close-ups held still, accum reaches 30.1 dB with FLIP 0.041 (TAA: 24.3 dB, 0.136) and doesn't flicker.
+  - While walking it gains little over hybrid.
+  - Details are in `docs/LOG.md`.
+
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 
 **Key results** (6650 XT, 720p, 4 spp):
@@ -60,8 +67,8 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
 
 **Next:**
-- Surface-space temporal accumulation: the fix for both close-up failure cases.
-- Baselines still missing: 1 spp + TAA, flicker, the 1440p median, and repeated runs for variance.
+- Accum: the cell-size bias experiment (`--opt accumbias=-1`), and faster convergence while walking.
+- Still missing: the 1440p median and repeated runs for variance.
 - Tighter atlas packing (about 45% wasted).
 - Bake budget: very large batches (for example from loaded scenes) at small budgets leave many strokes direct for a long time. Consider catching up when the direct window grows.
 

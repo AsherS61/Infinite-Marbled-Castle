@@ -127,6 +127,7 @@ static void pickGPU(Device& dev) {
   dev.hasAnisotropy       = features.samplerAnisotropy != 0;
   dev.maxAnisotropy       = dev.hasAnisotropy ? dev.props.limits.maxSamplerAnisotropy : 1.0f;
   dev.hasIndependentBlend = features.independentBlend != 0;
+  dev.hasFragmentStores   = features.fragmentStoresAndAtomics != 0;
 }
 
 static void createLogicalDevice(Device& dev) {
@@ -150,6 +151,7 @@ static void createLogicalDevice(Device& dev) {
   VkPhysicalDeviceFeatures enabled{};
   enabled.samplerAnisotropy = dev.hasAnisotropy ? VK_TRUE : VK_FALSE;
   enabled.independentBlend  = dev.hasIndependentBlend ? VK_TRUE : VK_FALSE;
+  enabled.fragmentStoresAndAtomics = dev.hasFragmentStores ? VK_TRUE : VK_FALSE;
 
   float priority = 1.0f;
 

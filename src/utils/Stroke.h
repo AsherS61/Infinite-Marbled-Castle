@@ -31,7 +31,8 @@ inline constexpr std::uint32_t METHOD_DIRECT = 0;  // marble() evaluates every s
 inline constexpr std::uint32_t METHOD_BAKED  = 1;  // sample the bake only
 inline constexpr std::uint32_t METHOD_HYBRID = 2;  // marble() may use the bake for strokes [0, baked)
 inline constexpr std::uint32_t METHOD_SELECT = 3;  // per pixel: direct where the bake would be magnified, else hybrid
-inline constexpr std::uint32_t METHOD_COUNT  = 4;
+inline constexpr std::uint32_t METHOD_ACCUM  = 4;  // hybrid, with a surface cache accumulated over frames where the bake would be magnified
+inline constexpr std::uint32_t METHOD_COUNT  = 5;
 
 inline constexpr std::uint32_t STROKE_MAX_SURFACES = 8;
 

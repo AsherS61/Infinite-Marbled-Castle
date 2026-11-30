@@ -27,6 +27,7 @@ const uint METHOD_DIRECT = 0u;  // marble() evaluates every stroke
 const uint METHOD_BAKED  = 1u;  // sample the bake only
 const uint METHOD_HYBRID = 2u;  // marble() may use the bake for strokes [0, bakedCount())
 const uint METHOD_SELECT = 3u;  // per pixel: direct where the bake would be magnified, else hybrid
+const uint METHOD_ACCUM  = 4u;  // hybrid with a surface cache where the bake would be magnified (accum.glsl)
 
 // Where a surface is in the bake atlas (bake.glsl): atlasUV = trayUV * map.xy + map.zw,
 // valid for trayUV in [covers.xy, covers.zw].

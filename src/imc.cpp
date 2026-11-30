@@ -49,12 +49,25 @@ static constexpr double        TILE_BASE     = 4.0;     // a bake tile's weight 
 static constexpr double        UNIT_MS_GUESS = 0.015;   // ms per unit of tile weight until one is measured
 static constexpr std::uint32_t STAGING_SIDE  = 2048;    // texels: the budgeted bake's staging texture (1024 tiles)
 
-static const char* METHOD_NAMES[METHOD_COUNT] = { "direct", "baked", "hybrid", "select" };
+static const char* METHOD_NAMES[METHOD_COUNT] = { "direct", "baked", "hybrid", "select", "accum" };
 
 static constexpr std::uint32_t MARBLE_DEFAULT_GRID    = 2;  // marble()'s n x n grid when knob = 0
 static constexpr std::uint32_t MARBLE_HYBRID_MAX_GRID = 4;  // MW_HYBRID_MAX_GRID: hybrid/select cap
 
 static constexpr std::uint32_t TIMED_PASSES  = 8;
+// The accum method's surface cache (shaders/accum.glsl); --opt accumslots / accumcap /
+// accumms / accumrate / accumcell / accumprior / accumbias override these.
+static constexpr std::uint32_t ACCUM_SLOTS_LOG2 = 22;       // 4M slots x 32 bytes = 128 MB
+static constexpr std::uint32_t ACCUM_CAP        = 32;       // samples a cell takes
+static constexpr float         ACCUM_MS         = 4.0f;     // room pass the fill rate is steered to (--opt accumms=)
+static constexpr float         ACCUM_RATE_MAX   = 0.5f;     // share of 8 x 8 pixel blocks adding a sample a frame
+static constexpr float         ACCUM_RATE_MIN   = 1.0f / 256.0f;
+static constexpr float         ACCUM_RATE_START = 1.0f / 16.0f;
+static constexpr float         ACCUM_CELL       = 0.00025f; // metres: cell edge at level 0
+static constexpr std::uint32_t ACCUM_LEVELS     = 8;
+static constexpr float         ACCUM_PRIOR      = 2.0f;     // the bake's weight in a cell, in samples
+static constexpr std::uint32_t ACCUM_HEADER     = 12;       // words before the tile epochs
+static constexpr float         TAA_ALPHA     = 0.1f;  // TAA: the new frame's weight (--opt taaalpha=)
 static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass (--opt frames=)
 static constexpr double        TITLE_EVERY_MS = 500.0;
 
@@ -223,19 +236,43 @@ int main(int argc, char** argv) {
       args.headless ? nullptr : createHiddenWindow("Infinite Marbled Castle", width, height);
 
     Device dev    = createDevice(handle);
+    if (!dev.hasFragmentStores)
+      throw std::runtime_error("this GPU lacks fragmentStoresAndAtomics, which the room shader's accum cache needs");
     Target target = createTarget(dev, width, height, true);
     Pass   pass   = createTargetPass(dev, target, Load::Clear, SKY);
 
     Buffer uniform = createBuffer(dev, sizeof(Params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     // Set 0 draws the room (tex0 = the bake atlas); set 1 draws the bake itself, which must not
     // see the atlas it renders into, so its tex0 stays the dummy.
-    Descriptors      descs  = createDescriptors(dev, uniform, 2);
+    // Sets 2-5 are TAA's: the resolve reading history 1 / 0 (2, 3) and the present reading
+    // history 0 / 1 (4, 5).
+    Descriptors      descs  = createDescriptors(dev, uniform, 6);
     VkPipelineLayout layout = createPipelineLayout(dev, descs, 2 * sizeof(std::uint32_t));  // surface, bakeTo
 
     PipelineState state{};
     state.depthCompare = VK_COMPARE_OP_GREATER;
     state.depthWrite   = true;
     Program roomProg   = createProgram(dev, pass, layout, "room.vert", "room.frag", meshLayout(), state);
+
+    // --opt taa=1: the "1 sample + TAA" baseline's screen-space TAA (shaders/taa.frag), for any
+    // method. The room renders into scene textures (colour and world position) with a
+    // sub-pixel jitter, the resolve blends them into a ping-pong history, and the history is
+    // copied to the target under the crosshair. --opt taaalpha= is the new frame's weight.
+    bool    taa      = args.options.count("taa") && args.options.at("taa") != "0";
+    float   taaAlpha = args.options.count("taaalpha") ? std::stof(args.options.at("taaalpha")) : TAA_ALPHA;
+    bool    taaClamp = !(args.options.count("taaclamp") && args.options.at("taaclamp") == "0");
+    Texture sceneColor = createRenderTexture(dev, width, height, TARGET_FORMAT);
+    Texture sceneWorld = createRenderTexture(dev, width, height, VK_FORMAT_R32G32B32A32_SFLOAT);
+    Texture history[2] = { createRenderTexture(dev, width, height, VK_FORMAT_R16G16B16A16_SFLOAT),
+                           createRenderTexture(dev, width, height, VK_FORMAT_R16G16B16A16_SFLOAT) };
+    Pass    scenePass  = createPass(dev, { { &sceneColor, Load::Clear, SKY }, { &sceneWorld, Load::Clear, glm::vec4(0.0f) } },
+                                    DepthAttachment{ &target, Load::Clear, 0.0f });
+    Pass    taaPass[2] = { createPass(dev, { { &history[0], Load::Clear } }), createPass(dev, { { &history[1], Load::Clear } }) };
+    Program roomTaaProg = createProgram(dev, scenePass, layout, "room.vert", "room_taa.frag", meshLayout(), state);
+    Program taaProg     = createProgram(dev, taaPass[0], layout, "fullscreen.vert", "taa.frag");
+    Program presentProg = createProgram(dev, pass, layout, "fullscreen.vert", "present.frag");
+    std::uint32_t taaFrame = 0;  // frames resolved; the first has no history
+    glm::mat4     prevViewProj(1.0f);
 
     PipelineState overlay{};
     overlay.blend[0]   = BlendMode::Over;
@@ -349,6 +386,13 @@ int main(int argc, char** argv) {
     Pass     bakePass = createPass(dev, { { &atlas, Load::Keep } });
     Samplers samplers = createSamplers(dev);
     bindTexture(dev, descs.sets[0], 0, atlas.view, samplers.get(Filter::Aniso16, Wrap::Clamp));
+    for (std::uint32_t i = 0; i < 2; ++i) {
+      VkSampler nearest = samplers.get(Filter::Nearest, Wrap::Clamp);
+      bindTexture(dev, descs.sets[2 + i], 0, sceneColor.view, nearest);
+      bindTexture(dev, descs.sets[2 + i], 1, sceneWorld.view, nearest);
+      bindTexture(dev, descs.sets[2 + i], 2, history[1 - i].view, samplers.get(Filter::Bilinear, Wrap::Clamp));
+      bindTexture(dev, descs.sets[4 + i], 0, history[i].view, nearest);
+    }
 
     // Bake tiles are instanced quads: the tile's atlas rect and where it is drawn (bake.vert).
     struct BakeQuad {
@@ -361,6 +405,51 @@ int main(int argc, char** argv) {
               .attr(1, 0, VK_FORMAT_R32G32B32A32_UINT, sizeof(glm::uvec4));
     Program   bakeProg   = createProgram(dev, bakePass, layout, "bake.vert", "bake.frag", rectLayout);
     BakeTiles tiles      = bakeTiles(atlasLayout);
+
+    // The accum method's surface cache (shaders/accum.glsl): a small host-visible state buffer
+    // (settings, frame counter, an epoch per bake tile) and a device-local hash table. Each
+    // tile's epoch is bumped, with its neighbours', whenever the atlas changes there, which
+    // retires the cached cells in it.
+    auto optU = [&](const char* name, std::uint32_t fallback) {
+      return args.options.count(name) ? static_cast<std::uint32_t>(std::stoul(args.options.at(name))) : fallback;
+    };
+    auto optF = [&](const char* name, float fallback) {
+      return args.options.count(name) ? std::stof(args.options.at(name)) : fallback;
+    };
+    std::uint32_t accumSlotsLog2 = optU("accumslots", ACCUM_SLOTS_LOG2);
+    if (accumSlotsLog2 < 10 || accumSlotsLog2 > 26) throw std::runtime_error("--opt accumslots= wants 10..26 (log2 of the slots)");
+    std::uint32_t tileCount    = static_cast<std::uint32_t>(tiles.dirty.size());
+    Buffer        accumState   = createBuffer(dev, (ACCUM_HEADER + tileCount) * sizeof(std::uint32_t),
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer        accumSlots   = createDeviceBuffer(dev, VkDeviceSize(32) << accumSlotsLog2,
+                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto*         accumWords   = static_cast<std::uint32_t*>(accumState.mapped);
+    bool          accumCleared = false;  // the table is zeroed by the first frame
+    {
+      auto asWord = [](float f) { return std::bit_cast<std::uint32_t>(f); };
+      std::uint32_t header[ACCUM_HEADER] = {
+        0, (1u << accumSlotsLog2) - 1u, tiles.columns, tileCount, asWord(optF("accumcell", ACCUM_CELL)),
+        ACCUM_LEVELS, optU("accumcap", ACCUM_CAP), asWord(ACCUM_RATE_MAX),
+        asWord(optF("accumprior", ACCUM_PRIOR)), asWord(optF("accumbias", 0.0f)), 0, 0 };
+      std::memcpy(accumWords, header, sizeof(header));
+      std::fill(accumWords + ACCUM_HEADER, accumWords + ACCUM_HEADER + tileCount, 0u);
+    }
+    for (VkDescriptorSet set : descs.sets) {
+      bindStorage(dev, set, 2, accumState);
+      bindStorage(dev, set, 3, accumSlots);
+    }
+    // The fill rate: fixed with --opt accumrate=r, otherwise steered each frame so the room pass
+    // stays near --opt accumms (filling is what the rate buys; reading converged cells is cheap).
+    bool  accumFixed = args.options.count("accumrate") > 0;
+    float accumRate  = accumFixed ? optF("accumrate", ACCUM_RATE_MAX) : ACCUM_RATE_START;
+    float accumMs    = optF("accumms", ACCUM_MS);
+    auto bumpEpoch = [&](std::uint32_t tile) {
+      std::int64_t x = tile % tiles.columns, y = tile / tiles.columns;
+      for (std::int64_t dy = -1; dy <= 1; ++dy)
+        for (std::int64_t dx = -1; dx <= 1; ++dx)
+          if (x + dx >= 0 && x + dx < tiles.columns && y + dy >= 0 && y + dy < tiles.rows)
+            ++accumWords[ACCUM_HEADER + (y + dy) * tiles.columns + (x + dx)];
+    };
 
     // Budgeted bake (--opt bakebudget=N tiles a frame; 0 bakes every tile at once). Moving the
     // boundary forward from `baked` to `bakeTarget` re-bakes the union of the tiles the crossed
@@ -455,7 +544,7 @@ int main(int argc, char** argv) {
     };
     // After the strokes change: baked shows everything; hybrid and select re-bake once more
     // than `recent` strokes are waiting; direct leaves the bake alone.
-    auto usesRecent = [&] { return method == METHOD_HYBRID || method == METHOD_SELECT; };
+    auto usesRecent = [&] { return method == METHOD_HYBRID || method == METHOD_SELECT || method == METHOD_ACCUM; };
     auto bakePolicy = [&] {
       auto count = static_cast<std::uint32_t>(strokes.size());
       if (method == METHOD_BAKED) aimBake(count);
@@ -589,7 +678,7 @@ int main(int argc, char** argv) {
 
     // Every pass gets a GPU timestamp pair; "frame" spans all of them.
     PassTimer timer  = createPassTimer(dev, TIMED_PASSES);
-    auto      record = [&](VkCommandBuffer cmd, const Params&) {
+    auto      record = [&](VkCommandBuffer cmd, const Params& live) {
       // Learn the cost of a unit of weight from the last frame, if it only staged tiles and
       // has been read. Rising faster than falling errs towards staying inside the budget.
       if (lastWeight > 0.0) {
@@ -600,6 +689,14 @@ int main(int argc, char** argv) {
         }
       }
       lastWeight = 0.0;
+      // The accum fill rate, steered by the last frame's room pass (read before the reset).
+      if (!accumFixed && method == METHOD_ACCUM) {
+        double ms = lastPassMs(timer, "room");
+        // Over the target: cut in proportion (at most to 0.3x); under it: grow 10% a frame.
+        if (ms > 0.0)
+          accumRate = std::clamp(accumRate * static_cast<float>(std::clamp(accumMs / ms, 0.3, 1.1)), ACCUM_RATE_MIN,
+                                 ACCUM_RATE_MAX);
+      }
       resetPassTimer(cmd, timer);
       std::uint32_t frame = beginTimed(cmd, timer, "frame");
 
@@ -665,6 +762,8 @@ int main(int argc, char** argv) {
         bindProgram(cmd, bakeProg, descs.sets[1]);
         drawQuads(surfaceOf, 0, baked);
         endPass(cmd);
+        for (std::uint32_t tile = 0; tile < tiles.dirty.size(); ++tile)
+          if (tiles.dirty[tile]) bumpEpoch(tile);
         std::fill(tiles.dirty.begin(), tiles.dirty.end(), false);
       }
 
@@ -717,6 +816,7 @@ int main(int argc, char** argv) {
         }
         copyTexels(cmd, staging, atlas, copies);
         endTimed(cmd, timer, t);
+        for (std::uint32_t tile : batch.tiles) bumpEpoch(tile);
         baked      = batch.target;
         batch      = BakeBatch{};
         movedBaked = true;
@@ -731,16 +831,60 @@ int main(int argc, char** argv) {
         endTimed(cmd, timer, t);
       }
 
-      beginPass(cmd, pass);
+      // The surface cache: zeroed once, and this frame's room pass sees the last one's writes.
+      ++accumWords[0];
+      accumWords[7] = std::bit_cast<std::uint32_t>(accumRate);
+      if (!accumCleared) {
+        vkCmdFillBuffer(cmd, accumSlots.handle, 0, VK_WHOLE_SIZE, 0u);
+        accumCleared = true;
+      }
+      {
+        VkMemoryBarrier barrier{};
+        barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+      }
 
+      // TAA: this frame's camera with a sub-pixel jitter (R2 sequence), the last frame's
+      // unjittered camera for reprojection, and the blend weight (0 on the first frame).
+      std::uint32_t cur = taaFrame % 2;
+      if (taa) {
+        Params    p = live;
+        glm::vec2 r = glm::fract(glm::vec2(0.5f) + float(taaFrame % 1024) * glm::vec2(0.7548777f, 0.5698403f));
+        glm::vec2 o = r - 0.5f;  // pixels
+        p.proj[2][0] -= 2.0f * o.x / width;
+        p.proj[2][1] -= 2.0f * o.y / height;
+        p.prevViewProj = prevViewProj;
+        p.taa          = glm::vec4(taaFrame == 0 ? 0.0f : taaAlpha, taaClamp ? 1.0f : 0.0f, o);
+        uploadBuffer(uniform, &p, sizeof(Params));
+        prevViewProj = live.proj * live.view;
+        ++taaFrame;
+      }
+
+      beginPass(cmd, taa ? scenePass : pass);
       t = beginTimed(cmd, timer, "room");
-      bindProgram(cmd, roomProg, descs.set);
+      bindProgram(cmd, taa ? roomTaaProg : roomProg, descs.set);
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(s), &s);
         drawMeshRange(cmd, room, roomData.surfaces[s].firstIndex, roomData.surfaces[s].indexCount);
       }
       endTimed(cmd, timer, t);
+
+      if (taa) {
+        endPass(cmd);
+        t = beginTimed(cmd, timer, "taa");
+        beginPass(cmd, taaPass[cur]);
+        bindProgram(cmd, taaProg, descs.sets[2 + cur]);
+        drawFullscreen(cmd);
+        endPass(cmd);
+        beginPass(cmd, pass);
+        bindProgram(cmd, presentProg, descs.sets[4 + cur]);
+        drawFullscreen(cmd);
+        endTimed(cmd, timer, t);
+      }
 
       t = beginTimed(cmd, timer, "overlay");
       bindProgram(cmd, crossProg, descs.set);
@@ -838,6 +982,9 @@ int main(int argc, char** argv) {
     // reach the bake (the latency line).
     bool paintBench = args.options.count("paint") && args.options.at("paint") != "0";
     bool walk       = args.options.count("walk") && args.options.at("walk") != "0";
+    // --opt walkend=t: the timed frames walk only [0, t) of the path, and --save gets the frame
+    // at t after them, as a player arriving there would see it (accumulated history included).
+    float walkEnd   = args.options.count("walkend") ? std::stof(args.options.at("walkend")) : 1.0f;
     if (paintBench && !walk && startAim.w < AIM_HIT) throw std::runtime_error("--opt paint=1: the crosshair is not on a surface");
     float               paintSpeed = args.options.count("paintspeed") ? std::stof(args.options.at("paintspeed")) : PAINT_SPEED;
     std::size_t         paintFrom  = strokes.size();
@@ -870,7 +1017,7 @@ int main(int argc, char** argv) {
     for (std::uint32_t i = 0; i < timedFrames; ++i) {
       double update = 0.0;
       if (walk) {
-        WalkKey pose = walkPose(static_cast<float>(i) / static_cast<float>(timedFrames));
+        WalkKey pose = walkPose(walkEnd * static_cast<float>(i) / static_cast<float>(timedFrames));
         cam          = FlyCamera::looking(pose.eye, pose.look);
         params.eye   = glm::vec4(cam.eye(), 1.0f);
         params.view  = cam.view();
@@ -925,7 +1072,15 @@ int main(int argc, char** argv) {
         csv << ',' << update << ',' << strokes.size() << ',' << baked << ',' << strokes.size() - baked << '\n';
       }
     }
-    if (paintBench) rgba = renderOnce(dev, target, uniform, params, record);  // the painted result
+    // After the timed frames: the painted result, what the accum cache or TAA has converged
+    // to, or the walk's end pose.
+    if (walk) {
+      WalkKey pose = walkPose(walkEnd);
+      cam          = FlyCamera::looking(pose.eye, pose.look);
+      params.eye   = glm::vec4(cam.eye(), 1.0f);
+      params.view  = cam.view();
+    }
+    if (walk || paintBench || method == METHOD_ACCUM || taa) rgba = renderOnce(dev, target, uniform, params, record);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
@@ -998,7 +1153,8 @@ int main(int argc, char** argv) {
 
       FrameHooks hooks{};
       hooks.record    = record;
-      hooks.shaders   = { "room.vert", "room.frag", "crosshair.frag", "bake.vert", "bake.frag" };
+      hooks.shaders   = { "room.vert", "room.frag", "room_taa.frag", "crosshair.frag", "bake.vert", "bake.frag",
+                          "taa.frag", "present.frag" };
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
@@ -1006,9 +1162,12 @@ int main(int argc, char** argv) {
                         "Backspace undoes the last curve, Delete clears,\n"
                         "F5 saves them to report/strokes.txt\n"
                         "F3 shows the aim ring, the drag and the strokes\n"
-                        "M cycles direct / baked / hybrid / select, B bakes every stroke now";
+                        "M cycles direct / baked / hybrid / select / accum, B bakes every stroke now";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
+        reloadProgram(dev, roomTaaProg);
+        reloadProgram(dev, taaProg);
+        reloadProgram(dev, presentProg);
         reloadProgram(dev, crossProg);
         reloadProgram(dev, bakeProg);
         reloadProgram(dev, stageProg);
@@ -1113,6 +1272,16 @@ int main(int argc, char** argv) {
     }
 
     destroyBuffer(dev, rectBuffer);
+    destroyProgram(dev, roomTaaProg);
+    destroyProgram(dev, taaProg);
+    destroyProgram(dev, presentProg);
+    destroyPass(dev, scenePass);
+    for (Pass& p : taaPass) destroyPass(dev, p);
+    destroyTexture(dev, sceneColor);
+    destroyTexture(dev, sceneWorld);
+    for (Texture& h : history) destroyTexture(dev, h);
+    destroyBuffer(dev, accumState);
+    destroyBuffer(dev, accumSlots);
     destroyProgram(dev, bakeProg);
     destroyProgram(dev, stageProg);
     destroyPass(dev, stagingPass);

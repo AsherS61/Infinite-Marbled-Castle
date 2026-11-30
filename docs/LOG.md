@@ -13,6 +13,98 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-11-30: surface cache (accum) and the 1 spp + TAA baseline
+
+**Why.** The evaluation's two failure cases were both at close range:
+- the bake is magnified (hybrid min 22–27 dB);
+- select fixes that only by paying for direct (p99 308 ms).
+
+The proposal's design step 5 (accumulation in surface space, not screen space) and its
+"FLIP vs 1 spp + TAA" criterion needed both a method and a baseline.
+
+**What.**
+- **`accum` method** (`shaders/accum.glsl`, `mwAccum` in `marble.glsl`). It is the hybrid, plus a cache of the *baked* strokes' marbling at finer than the bake, used only where a pixel is smaller than a bake texel.
+  - **Cells:** hashed by (surface, level, cell), in 4 x 4 blocks of adjacent slots. A cell's edge is the pixel footprint rounded to a power of two from 0.25 mm. A cell holds the sum and count of exact samples at random points inside it.
+  - **Display:** a count-weighted bilinear read, with the bake as a 2-sample prior. Recent strokes stay exact.
+  - **Invalidation:** per-tile epochs, bumped on the CPU where the atlas changes (and at neighbouring tiles).
+  - **Fill rate:** steered each frame from the room pass's GPU time towards `--opt accumms` (4 ms).
+  - **Engine:** a 128 MB device-local table, `fragmentStoresAndAtomics`, `early_fragment_tests` in the room shader, and a barrier between frames.
+- **TAA baseline** (`--opt taa=1`, `shaders/taa.frag`): jittered scene textures (colour and world position), history fetched along the unjittered motion, 3 x 3 min/max clamp (`--opt taaclamp=0` turns it off), blend 0.1, then a present pass.
+- **Runner:** `motion` suite (quality at each keyframe after walking there) and `converge` suite (quality over frames held still, plus flicker); `--opt walkend=t`; accum and taa in every suite.
+- **Bugs found along the way, before the numbers were kept:**
+  - TAA first resampled history at the reprojected *jittered* position, which drifts and blurs (no clamp: 20.7 dB, worse than raw 1 spp). The fix is motion vectors between unjittered cameras.
+  - Accum's fill pixels were chosen one by one. A GPU wave runs as long as its slowest lane, so it cost as much as filling them all: 24 ms on the back-1000 close-up. Choosing per 8 x 8 block brought it to 9.9 ms, and time steering to about 4 ms.
+  - The fill-rate controller first read the room timing after `resetPassTimer` had cleared it, so it never adapted.
+
+**Results** (`.venv/bin/python reference/evaluate.py walk motion converge plots`. Walk at 1080p, quality at 720p against 256 spp. "Frames held still" come after about 7 start-up frames).
+
+*Walk, frame time at 1080p* (`walk.csv`; median / p99 / max):
+
+| Scene | Run | Still | Painting |
+| :- | :- | :- | :- |
+| gallery | hybrid | 0.89 / 1.6 / 1.7 ms | 0.86 / 3.1 / 3.8 ms |
+| gallery | accum | 1.4 / 4.1 / 4.4 | 1.4 / 4.2 / 4.6 |
+| gallery | taa (1 spp) | 4.4 / 11.5 / 11.6 | 4.9 / 12.2 / 12.2 |
+| back1000 | hybrid | 0.84 / 1.6 / 1.7 | 0.69 / 5.5 / 16.1 |
+| back1000 | accum | 1.2 / 6.1 / 16.9 | 2.3 / 8.9 / 21.5 |
+| back1000 | taa (1 spp) | 16.5 / 69 / 70 | 17.0 / 69 / 71 |
+
+Accum's frames over 16.6 ms: 1 still and 2 painting, out of 600.
+
+*Held still at a close-up* (`converge.csv`, `docs/figures/converge_*.png`; PSNR dB / FLIP):
+
+| Scene, view | Run | 1 frame | 16 | 64 | 256 | Room pass at 256 | Flicker |
+| :- | :- | :- | :- | :- | :- | :- | :- |
+| gallery, back wall 1.4 m | accum | 22.9 / 0.092 | 24.5 / 0.076 | 28.9 / 0.047 | **30.1 / 0.041** | 1.1 ms | 0.000 |
+| | taa | 23.2 / 0.121 | 24.3 / 0.134 | 24.3 / 0.135 | 24.3 / 0.136 | 0.85 ms | 1.47 |
+| | taa, no clamp | 24.0 / 0.102 | 26.7 / 0.117 | 26.5 / 0.119 | 26.8 / 0.121 | 0.85 ms | 1.33 |
+| gallery, left wall 1.4 m | accum | 23.2 / 0.094 | 24.2 / 0.083 | 26.1 / 0.063 | 26.4 / **0.059** | 0.83 ms | 0.000 |
+| | taa | 23.5 / 0.130 | 24.7 / 0.144 | 24.7 / 0.145 | 24.8 / 0.146 | 1.1 ms | 1.46 |
+| | taa, no clamp | | | | 26.8 / 0.134 | | |
+| back1000, back wall 1.4 m | accum | 26.9 / 0.068 | 27.1 / 0.066 | 27.6 / 0.062 | 29.1 / 0.053 | 4.0 ms | 0.20 |
+| | taa | 27.1 / 0.084 | 29.2 / 0.093 | 29.0 / 0.095 | 29.2 / 0.095 | 31 ms | 1.10 |
+
+Flicker is the mean absolute change of an 8-bit pixel from frame 256 to frame 257. Hybrid on
+the gallery back wall is 22.4 dB, and direct at 4 spp is 25.5 dB.
+
+*While walking* (`motion_summary.csv`, `docs/figures/motion.png`; mean over the 6 keyframes
+reached by walking, PSNR mean (min) / FLIP / 720p frame median):
+
+| Run | gallery | back1000 |
+| :- | :- | :- |
+| hybrid | 25.7 (22.4) / 0.068 / 0.40 ms | 33.5 (26.5) / 0.040 / 0.47 ms |
+| accum | 26.1 (23.5) / 0.063 / 0.56 ms | 33.8 (27.0) / 0.039 / 0.53 ms |
+| select | 27.3 (26.8) / 0.054 / 1.5 ms | 35.5 (31.9) / 0.033 / 0.65 ms (direct up close) |
+| taa | 20.6 (19.5) / 0.236 / 1.8 ms | 28.2 (25.9) / 0.098 / 10.5 ms |
+
+**Reading.**
+- **Held still, accum is the best cheap method at close range.** On the gallery back wall it gains 7.7 dB over hybrid and beats 4-spp direct by 4.6 dB, at about 1 ms. Converged it doesn't flicker (0.000), while TAA changes by 1.1–1.5 levels a pixel every frame.
+- **Against the proposal's "FLIP vs 1 spp + TAA, 20% lower (stretch 40%)":**
+
+  | Comparison | FLIP | Lower by |
+  | :- | :- | :- |
+  | gallery back wall, 256 frames | 0.041 vs 0.136 | 70% |
+  | gallery left wall | 0.059 vs 0.146 | 60% |
+  | back1000 back wall | 0.053 vs 0.095 | 44% |
+  | while walking, gallery | 0.063 vs 0.236 | 73% |
+  | while walking, back1000 | 0.039 vs 0.098 | 60% |
+
+  Every case meets the stretch target.
+- **TAA's clamp is the classic trade-off on detail this fine.** It stops accumulation at about 24 dB. Without the clamp it reaches about 26.8 dB when still, but it would ghost in motion.
+- **Limits, honestly:**
+  - *While walking at the walk's speed, accum gains little over hybrid* (+0.4 / +0.3 dB). A close-up is in view for fewer frames than it takes to converge, and the 4 ms budget slows convergence where the strokes are dense: back1000 reaches 29.1 dB at 256 frames, against 34.6 dB unbudgeted in the earlier run, which cost 24 ms a frame.
+  - *On the gallery left wall accum plateaus at 26.4 dB,* just under unclamped TAA's 26.8. Cells of about one pixel, read bilinearly, blur slightly. `--opt accumbias=-1` (half-pixel cells) is the next experiment.
+  - *Select still wins on PSNR while walking,* but pays direct's cost up close (p99 307 ms on back1000).
+- **Validation:** sync validation is clean for accum and TAA (still, walking and painting). The bakecheck passes with both on. The hybrid render is byte-identical to before (room shader split, early depth test).
+
+**Open.**
+- The cell-size bias experiment.
+- Prefetching cells for the walk direction, or a larger budget while the camera is slow.
+- Cylinder seam and atlas packing, as before.
+- The 1440p median.
+
+---
+
 ## 2026-11-30: evaluation runner, scripted walk, this log
 
 **Why.** The proposal's success criteria (1080p p99 while walking and painting, 1,000 vs 10

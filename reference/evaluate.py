@@ -10,6 +10,10 @@ Suites (each writes CSVs to reference/results/eval/; renders go to report/eval/w
   quality   PSNR (and FLIP, if flip_evaluator is installed) against a 256-spp accumulated
             direct render at the walk's keyframes, per method, plus a samples-per-pixel
             ablation for direct and hybrid
+  motion    PSNR / FLIP at each keyframe after walking there from the start, per run: the
+            accumulating methods (accum, the 1 spp + TAA baseline) as a moving player sees them
+  converge  PSNR / FLIP after N frames held still at the two wall close-ups, for accum and
+            TAA, and flicker: the mean change from frame N to N + 1 once converged
   ablate    hybrid painting: the recent window K, the bake budget, and stroke binning on/off
   plots     figures from whatever CSVs exist, into docs/figures/
     python3 reference/evaluate.py walk
@@ -38,6 +42,16 @@ RESULTS = os.path.join(ROOT, "reference", "results", "eval")
 FIGURES = os.path.join(ROOT, "docs", "figures")
 WORK = os.path.join(ROOT, "report", "eval", "work")  # renders and stroke files, not committed
 METHODS = ["direct", "baked", "hybrid", "select"]
+# Every way of drawing a frame that the walk and motion suites compare: (knob, engine options).
+# taa is the proposal's "1 sample + TAA" baseline: direct at 1 spp through screen-space TAA.
+RUNS = {
+    "direct": (0, ["method=direct"]),
+    "baked": (0, ["method=baked"]),
+    "hybrid": (0, ["method=hybrid"]),
+    "select": (0, ["method=select"]),
+    "accum": (0, ["method=accum"]),
+    "taa": (1, ["method=direct", "taa=1"]),
+}
 KEYFRAMES = [k / 7 for k in range(7)]  # the walk's keyframes (WALK in src/imc.cpp)
 CROSSHAIR_BOX = 20
 
@@ -147,12 +161,12 @@ def suite_walk(a):
     rows = []
     for scene in a.scenes:
         for paint in (False, True):
-            for method in METHODS:
+            for method, (knob, base) in RUNS.items():
                 tag = f"{scene}_{method}_{'paint' if paint else 'still'}"
-                opts = ["walk=1", f"method={method}", f"csv={os.path.join(RESULTS, 'frames', tag + '.csv')}"]
+                opts = base + ["walk=1", f"csv={os.path.join(RESULTS, 'frames', tag + '.csv')}"]
                 if paint:
                     opts.append("paint=1")
-                row, _ = run(a, scene, opts)
+                row, _ = run(a, scene, opts, knob=knob)
                 rows.append({"scene": scene, "painting": int(paint), "method": method, **row})
                 print(f"  {tag}: frame p99 {row.get('frame_p99_ms', float('nan')):.2f} ms")
     write_csv("walk.csv", rows)
@@ -200,6 +214,86 @@ def flip_mean(test, ref, mask):
     err, _, _ = flip.evaluate(ref.astype(np.float32) / 255.0, test.astype(np.float32) / 255.0, "LDR",
                               inputsRGB=True, applyMagma=False)
     return float(np.mean(np.squeeze(err)[mask]))
+
+
+_SKY = []
+
+
+def truth_at(a, scene, t):
+    """The 256-spp reference at walk time t (direct, 4 x 4 samples x 16 jittered frames), the
+    surface mask, and the file; rendered once and kept in report/eval/work/."""
+    os.makedirs(WORK, exist_ok=True)
+    path = os.path.join(WORK, f"q_{scene}_t{t:.3f}_truth.png")
+    if not os.path.exists(path):
+        run(a, scene, [f"walkat={t:.6f}", "method=direct", "accumulate=16"], knob=4, save=path,
+            size=a.quality_size, frames=2)
+    truth = np.asarray(Image.open(path).convert("RGB"))
+    if not _SKY:  # the overview (t = 0) has sky above the back wall
+        first = truth_at(a, scene, 0.0)[0] if t != 0.0 else truth
+        _SKY.append(first[2, first.shape[1] // 2].copy())
+    return truth, surface_mask(truth, _SKY[0])
+
+
+def score(img_path, truth, mask):
+    img = np.asarray(Image.open(img_path).convert("RGB"))
+    return psnr(img[mask], truth[mask]), flip_mean(img, truth, mask), img
+
+
+def suite_motion(a):
+    rows = []
+    for scene in a.scenes:
+        for t in KEYFRAMES[1:]:
+            truth, mask = truth_at(a, scene, t)
+            frames = max(1, round(a.frames * t))  # walking at the walk suite's speed
+            for label, (knob, opts) in RUNS.items():
+                path = os.path.join(WORK, f"m_{scene}_t{t:.3f}_{label}.png")
+                row, _ = run(a, scene, opts + ["walk=1", f"walkend={t:.6f}"], knob=knob, save=path,
+                             size=a.quality_size, frames=frames)
+                p, f, _ = score(path, truth, mask)
+                rows.append({"scene": scene, "t": round(t, 3), "run": label, "psnr_db": p, "flip": f,
+                             "frame_median_ms": row.get("frame_median_ms")})
+            print(f"  {scene} t={t:.3f}: " + ", ".join(
+                f"{r['run']} {r['psnr_db']:.1f}" for r in rows if r["scene"] == scene and r["t"] == round(t, 3)))
+    write_csv("motion.csv", rows)
+    summary = []
+    for scene in a.scenes:
+        for label in RUNS:
+            sel = [r for r in rows if r["scene"] == scene and r["run"] == label]
+            flips = [r["flip"] for r in sel if r["flip"] is not None]
+            summary.append({"scene": scene, "run": label,
+                            "psnr_mean_db": float(np.mean([r["psnr_db"] for r in sel])),
+                            "psnr_min_db": float(np.min([r["psnr_db"] for r in sel])),
+                            "flip_mean": float(np.mean(flips)) if flips else None,
+                            "frame_median_ms": float(np.median([r["frame_median_ms"] for r in sel]))})
+    write_csv("motion_summary.csv", summary)
+    show(summary, ["scene", "run", "psnr_mean_db", "psnr_min_db", "flip_mean", "frame_median_ms"])
+
+
+def suite_converge(a):
+    runs = {"accum": RUNS["accum"], "taa": RUNS["taa"],
+            "taa, no clamp": (1, ["method=direct", "taa=1", "taaclamp=0"])}
+    rows = []
+    for scene in a.scenes:
+        for t in (KEYFRAMES[1], KEYFRAMES[3]):  # back wall and left wall at 1.4 m
+            truth, mask = truth_at(a, scene, t)
+            for label, (knob, opts) in runs.items():
+                tag = label.replace(", ", "_").replace(" ", "_")
+                last = None
+                for n in (1, 4, 16, 64, 256, 257):
+                    path = os.path.join(WORK, f"c_{scene}_t{t:.3f}_{tag}_{n}.png")
+                    row, _ = run(a, scene, opts + [f"walkat={t:.6f}"], knob=knob, save=path,
+                                 size=a.quality_size, frames=n)
+                    p, f, img = score(path, truth, mask)
+                    if n == 257:  # flicker: how much the converged image changes in one frame
+                        rows[-1]["flicker"] = float(np.mean(np.abs(img[mask].astype(float) - last[mask].astype(float))))
+                        continue
+                    rows.append({"scene": scene, "t": round(t, 3), "run": label, "frames": n, "psnr_db": p,
+                                 "flip": f, "room_median_ms": row.get("room_median_ms")})
+                    last = img
+            print(f"  {scene} t={t:.3f}: " + ", ".join(
+                f"{r['run']}@{r['frames']} {r['psnr_db']:.1f}" for r in rows if r["scene"] == scene and r["t"] == round(t, 3)))
+    write_csv("converge.csv", rows)
+    show(rows, ["scene", "t", "run", "frames", "psnr_db", "flip", "room_median_ms", "flicker"])
 
 
 def suite_quality(a):
@@ -287,14 +381,15 @@ def suite_plots(a):
     import matplotlib.pyplot as plt
 
     os.makedirs(FIGURES, exist_ok=True)
-    colors = {"direct": "#d1495b", "baked": "#00798c", "hybrid": "#edae49", "select": "#30638e"}
+    colors = {"direct": "#d1495b", "baked": "#00798c", "hybrid": "#edae49", "select": "#30638e",
+              "accum": "#3c9d4e", "taa": "#8e5ea2"}
 
     frames_dir = os.path.join(RESULTS, "frames")
     for scene in a.scenes:
         for mode in ("still", "paint"):
             fig, ax = plt.subplots(figsize=(8, 3.2))
             drawn = False
-            for m in METHODS:
+            for m in RUNS:
                 path = os.path.join(frames_dir, f"{scene}_{m}_{mode}.csv")
                 if not os.path.exists(path):
                     continue
@@ -311,7 +406,7 @@ def suite_plots(a):
             ax.set_xlabel("walk time")
             ax.set_ylabel("GPU frame (ms)")
             ax.set_title(f"{scene}, {'painting while walking' if mode == 'paint' else 'walk, no painting'}")
-            ax.legend(ncol=5, fontsize=8)
+            ax.legend(ncol=7, fontsize=7)
             fig.tight_layout()
             fig.savefig(os.path.join(FIGURES, f"walk_{scene}_{mode}.png"), dpi=150)
             plt.close(fig)
@@ -348,6 +443,41 @@ def suite_plots(a):
             fig.savefig(os.path.join(FIGURES, f"quality_{scene}.png"), dpi=150)
             plt.close(fig)
 
+    rows = read_csv("converge.csv")
+    if rows:
+        for scene in dict.fromkeys(r["scene"] for r in rows):
+            fig, axes = plt.subplots(1, 2, figsize=(9, 3.4), sharey=True)
+            for ax, t in zip(axes, dict.fromkeys(r["t"] for r in rows if r["scene"] == scene)):
+                for label, color, ls in (("accum", colors["accum"], "-"), ("taa", colors["taa"], "-"),
+                                         ("taa, no clamp", colors["taa"], "--")):
+                    sel = [r for r in rows if r["scene"] == scene and r["t"] == t and r["run"] == label]
+                    ax.plot([r["frames"] for r in sel], [r["psnr_db"] for r in sel], "o", ls=ls, color=color, label=label)
+                ax.set_xscale("log", base=2)
+                ax.set_xlabel("frames held still")
+                ax.set_title(f"{scene}, walk t = {t:.3f}")
+            axes[0].set_ylabel("PSNR vs 256 spp (dB)")
+            axes[0].legend(fontsize=8)
+            fig.tight_layout()
+            fig.savefig(os.path.join(FIGURES, f"converge_{scene}.png"), dpi=150)
+            plt.close(fig)
+
+    rows = read_csv("motion_summary.csv")
+    if rows:
+        scenes = list(dict.fromkeys(r["scene"] for r in rows))
+        fig, axes = plt.subplots(1, len(scenes), figsize=(4.5 * len(scenes), 3.4))
+        for ax, scene in zip(np.atleast_1d(axes), scenes):
+            for r in (r for r in rows if r["scene"] == scene):
+                ax.scatter(r["frame_median_ms"], r["psnr_mean_db"], color=colors.get(r["run"], "#666"))
+                ax.annotate(r["run"], (r["frame_median_ms"], r["psnr_mean_db"]), fontsize=8,
+                            xytext=(4, 2), textcoords="offset points")
+            ax.set_xscale("log")
+            ax.set_xlabel("frame, walk median at 720p (ms)")
+            ax.set_ylabel("PSNR while walking (dB)")
+            ax.set_title(scene)
+        fig.tight_layout()
+        fig.savefig(os.path.join(FIGURES, "motion.png"), dpi=150)
+        plt.close(fig)
+
     rows = read_csv("ablate.csv")
     if rows:
         sel = [r for r in rows if r["ablation"] == "recent"]
@@ -367,7 +497,7 @@ def suite_plots(a):
 
 
 SUITES = {"walk": suite_walk, "scaling": suite_scaling, "quality": suite_quality,
-          "ablate": suite_ablate, "plots": suite_plots}
+          "motion": suite_motion, "converge": suite_converge, "ablate": suite_ablate, "plots": suite_plots}
 
 
 def main():
