@@ -60,6 +60,11 @@ static void forEachReachedCell(const Stroke& st, std::uint32_t dimX, std::uint32
   }
   dvec2  a = st.a, b = st.b;
   double reach = static_cast<double>(MIXWELL_MASK_R_FACTOR) * st.r + GRID_PAD;
+  // A NaN would pass through the clamps below and make the cell range garbage.
+  if (!std::isfinite(a.x + a.y + b.x + b.y + reach))
+    throw std::runtime_error("stroke grid: non-finite stroke (" + std::to_string(a.x) + ", " +
+                             std::to_string(a.y) + ") -> (" + std::to_string(b.x) + ", " +
+                             std::to_string(b.y) + "), r " + std::to_string(st.r));
   auto   cellRange = [&](double lo, double hi, std::uint32_t dim, std::uint32_t& first,
                          std::uint32_t& last) {
     double maxCell = static_cast<double>(dim - 1);
@@ -173,8 +178,12 @@ void resetLiveGrid(LiveGrid& grid, const std::vector<Stroke>& strokes,
 template <typename Fn>
 static void forEachLiveCell(const LiveGrid& grid, const Stroke& st, Fn&& fn) {
   if (grid.words.empty() || grid.words[0] == 0u || st.surface >= grid.words[1]) return;
-  const std::uint32_t* g = &grid.words[4 + 4 * st.surface];
-  forEachReachedCell(st, g[0], g[1], grid.cellSize, [&](std::uint32_t c) { fn(g[2] + c); });
+  // Copied, not pointed to: fn may grow grid.words (a list moving to the end), which would
+  // leave a pointer into it dangling.
+  std::uint32_t dimX = grid.words[4 + 4 * st.surface];
+  std::uint32_t dimY = grid.words[5 + 4 * st.surface];
+  std::uint32_t base = grid.words[6 + 4 * st.surface];
+  forEachReachedCell(st, dimX, dimY, grid.cellSize, [&](std::uint32_t c) { fn(base + c); });
 }
 
 void pushLiveGrid(LiveGrid& grid, const Stroke& stroke, std::uint32_t index) {
