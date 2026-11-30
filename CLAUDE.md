@@ -12,11 +12,7 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 
 ## Status (end of 2026-10-25)
 
-Two Claude sessions work in parallel:
-- **Engine:** branch `skeleton`, in this folder.
-- **Mixwell:** branch `mixwell`, a worktree at `../mixwell`.
-
-The user commits and merges; the sessions never commit. `README.md` has every flag and the full API.
+**Branch:** `skeleton`, in this folder, is the only working branch. The `mixwell` branch and its `../mixwell` worktree were retired on 2026-11-30, after everything on them had been merged into `skeleton`. The Mixwell code (`marble.glsl`, `mixwell_*.glsl`, `reference/mixwell_ref.py`) is now worked on here too. Commit only when the user asks, and always ask before `git push`. `README.md` has every flag and the full API.
 
 **Built:**
 - **Room:** a first-person test room (floor, flat walls, a curved wall) with a crosshair.
@@ -25,7 +21,7 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **GPU timing:** per-pass timestamps.
 - **Stroke binning:** per-surface grid. It's exact, but measured at most 1.16x faster, because dense scenes are dominated by the work of in-reach strokes.
 - **Bake atlas:** with exact incremental per-tile re-bake.
-- **Methods:** direct / baked / hybrid / select. Select's engine side is done; the Mixwell session is writing its `marble()` branch.
+- **Methods:** direct / baked / hybrid / select / accum, all in `marble()`.
 - **Accumulation reference:** `--opt accumulate`.
 - **Bake budget (2026-11-30):** forward boundary moves bake into a staging texture under a time budget (`--opt bakems`, default 4 ms). Tiles are weighted by stroke-grid density, and the cost of a unit of weight is learned from GPU timestamps. `--opt bakebudget=N` sets a fixed tile count instead. A finished batch is copied in and `baked` flips in one frame. It's exact; bakecheck is byte-identical at all mip levels. Mips are rebuilt under changed tiles only (1.1 → 0.3 ms). Hybrid painting on back-1000: frame p99 17.2 → 4.9 ms.
 - **Showcase objects (2026-11-30):** a cube-sphere on a cylinder pedestal and a pillar are surfaces 4–6. `--opt props=0` gives the old 4-surface room, so use it to reproduce the numbers below.

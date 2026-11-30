@@ -13,6 +13,21 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-11-30: one working branch
+
+**Why.** Engine and Mixwell work had run on two branches (`skeleton`, and `mixwell` in a
+`../mixwell` worktree). Recent work changed both sides at once (`marble.glsl`, `Params`,
+storage bindings), so keeping them apart only meant merges.
+
+**What.**
+- **Before retiring it, checked:** every commit on `mixwell` and `origin/mixwell` was already in `skeleton` (last `e1651e4`), and the worktree had no uncommitted changes or stashes.
+- **Removed:** the worktree and the local `mixwell` branch.
+- **Now:** `skeleton` is the only working branch.
+- **History:** the merged commits keep their authorship, so roles stay traceable from the history.
+- **Remote:** `origin/mixwell` still exists on GitHub. Deleting it needs a push, so it is the user's call.
+
+---
+
 ## 2026-11-30: surface cache (accum) and the 1 spp + TAA baseline
 
 **Why.** The evaluation's two failure cases were both at close range:
