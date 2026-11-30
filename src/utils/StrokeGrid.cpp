@@ -50,6 +50,43 @@ static double segmentBox(dvec2 a, dvec2 b, dvec2 lo, dvec2 hi) {
   return d;
 }
 
+// Calls fn(cell) for every cell of a dimX x dimY grid (cell edge h, cells numbered from 0)
+// whose list must hold the stroke: segments by their capsule, other brushes everywhere.
+template <typename Fn>
+static void forEachReachedCell(const Stroke& st, std::uint32_t dimX, std::uint32_t dimY, double h, Fn&& fn) {
+  if (st.brush != BRUSH_SEGMENT) {
+    for (std::uint32_t c = 0; c < dimX * dimY; ++c) fn(c);
+    return;
+  }
+  dvec2  a = st.a, b = st.b;
+  double reach = static_cast<double>(MIXWELL_MASK_R_FACTOR) * st.r + GRID_PAD;
+  // A NaN would pass through the clamps below and make the cell range garbage.
+  if (!std::isfinite(a.x + a.y + b.x + b.y + reach))
+    throw std::runtime_error("stroke grid: non-finite stroke (" + std::to_string(a.x) + ", " +
+                             std::to_string(a.y) + ") -> (" + std::to_string(b.x) + ", " +
+                             std::to_string(b.y) + "), r " + std::to_string(st.r));
+  auto   cellRange = [&](double lo, double hi, std::uint32_t dim, std::uint32_t& first,
+                         std::uint32_t& last) {
+    double maxCell = static_cast<double>(dim - 1);
+    first = static_cast<std::uint32_t>(std::clamp(std::floor(lo / h), 0.0, maxCell));
+    last  = static_cast<std::uint32_t>(std::clamp(std::floor(hi / h), 0.0, maxCell));
+  };
+  std::uint32_t x0, x1, y0, y1;
+  cellRange(std::min(a.x, b.x) - reach, std::max(a.x, b.x) + reach, dimX, x0, x1);
+  cellRange(std::min(a.y, b.y) - reach, std::max(a.y, b.y) + reach, dimY, y0, y1);
+
+  for (std::uint32_t y = y0; y <= y1; ++y)
+    for (std::uint32_t x = x0; x <= x1; ++x) {
+      dvec2 lo(x * h, y * h);
+      dvec2 hi((x + 1) * h, (y + 1) * h);
+      if (x == 0) lo.x = -FAR_AWAY;
+      if (y == 0) lo.y = -FAR_AWAY;
+      if (x == dimX - 1) hi.x = FAR_AWAY;
+      if (y == dimY - 1) hi.y = FAR_AWAY;
+      if (segmentBox(a, b, lo, hi) <= reach) fn(y * dimX + x);
+    }
+}
+
 std::vector<std::uint32_t> buildStrokeGrid(const std::vector<Stroke>& strokes,
                                            const std::vector<glm::vec2>& traySizes,
                                            float cellSize,
@@ -83,34 +120,7 @@ std::vector<std::uint32_t> buildStrokeGrid(const std::vector<Stroke>& strokes,
       const Stroke& st = strokes[i];
       if (st.surface >= layout.size()) continue;
       const Layout& g = layout[st.surface];
-
-      if (st.brush != BRUSH_SEGMENT) {
-        for (std::uint32_t c = 0; c < g.dimX * g.dimY; ++c) lists[g.base + c].push_back(i);
-        continue;
-      }
-
-      dvec2  a = st.a, b = st.b;
-      double reach = static_cast<double>(MIXWELL_MASK_R_FACTOR) * st.r + GRID_PAD;
-      auto   cellRange = [&](double lo, double hi, std::uint32_t dim, std::uint32_t& first,
-                           std::uint32_t& last) {
-        double maxCell = static_cast<double>(dim - 1);
-        first = static_cast<std::uint32_t>(std::clamp(std::floor(lo / h), 0.0, maxCell));
-        last  = static_cast<std::uint32_t>(std::clamp(std::floor(hi / h), 0.0, maxCell));
-      };
-      std::uint32_t x0, x1, y0, y1;
-      cellRange(std::min(a.x, b.x) - reach, std::max(a.x, b.x) + reach, g.dimX, x0, x1);
-      cellRange(std::min(a.y, b.y) - reach, std::max(a.y, b.y) + reach, g.dimY, y0, y1);
-
-      for (std::uint32_t y = y0; y <= y1; ++y)
-        for (std::uint32_t x = x0; x <= x1; ++x) {
-          dvec2 lo(x * h, y * h);
-          dvec2 hi((x + 1) * h, (y + 1) * h);
-          if (x == 0) lo.x = -FAR_AWAY;
-          if (y == 0) lo.y = -FAR_AWAY;
-          if (x == g.dimX - 1) hi.x = FAR_AWAY;
-          if (y == g.dimY - 1) hi.y = FAR_AWAY;
-          if (segmentBox(a, b, lo, hi) <= reach) lists[g.base + y * g.dimX + x].push_back(i);
-        }
+      forEachReachedCell(st, g.dimX, g.dimY, h, [&](std::uint32_t c) { lists[g.base + c].push_back(i); });
     }
   }
 
@@ -143,4 +153,91 @@ std::vector<std::uint32_t> buildStrokeGrid(const std::vector<Stroke>& strokes,
   st.meanPerCell = cellCount ? static_cast<double>(st.entries) / cellCount : 0.0;
   if (stats != nullptr) *stats = st;
   return words;
+}
+
+// ---------------------------------------------------------------------------------------
+
+void resetLiveGrid(LiveGrid& grid, const std::vector<Stroke>& strokes,
+                   const std::vector<glm::vec2>& traySizes, float cellSize, bool enabled,
+                   GridStats* stats)
+{
+  grid.words    = buildStrokeGrid(strokes, traySizes, cellSize, enabled, stats);
+  grid.cellSize = cellSize;
+  grid.dirty.clear();
+  grid.full = true;
+  grid.capacity.clear();
+  if (!enabled) return;
+  std::uint32_t surfaces = grid.words[1];
+  std::uint32_t cells    = 0;
+  for (std::uint32_t s = 0; s < surfaces; ++s) cells += grid.words[4 + 4 * s] * grid.words[5 + 4 * s];
+  grid.capacity.resize(cells);
+  for (std::uint32_t c = 0; c < cells; ++c) grid.capacity[c] = grid.words[GRID_DATA_WORD + 2 * c + 1];
+}
+
+// Visits the cells (global numbering) whose lists hold the stroke.
+template <typename Fn>
+static void forEachLiveCell(const LiveGrid& grid, const Stroke& st, Fn&& fn) {
+  if (grid.words.empty() || grid.words[0] == 0u || st.surface >= grid.words[1]) return;
+  // Copied, not pointed to: fn may grow grid.words (a list moving to the end), which would
+  // leave a pointer into it dangling.
+  std::uint32_t dimX = grid.words[4 + 4 * st.surface];
+  std::uint32_t dimY = grid.words[5 + 4 * st.surface];
+  std::uint32_t base = grid.words[6 + 4 * st.surface];
+  forEachReachedCell(st, dimX, dimY, grid.cellSize, [&](std::uint32_t c) { fn(base + c); });
+}
+
+void pushLiveGrid(LiveGrid& grid, const Stroke& stroke, std::uint32_t index) {
+  forEachLiveCell(grid, stroke, [&](std::uint32_t cell) {
+    std::uint32_t header = GRID_DATA_WORD + 2 * cell;
+    std::uint32_t offset = grid.words[header];
+    std::uint32_t count  = grid.words[header + 1];
+    if (count == grid.capacity[cell]) {
+      // Full: move the list to the end of the buffer with room to grow. The old range is
+      // left unused until the next reset.
+      std::uint32_t moved = static_cast<std::uint32_t>(grid.words.size() - GRID_DATA_WORD);
+      std::uint32_t room  = std::max<std::uint32_t>(8, 2 * count);
+      grid.words.resize(grid.words.size() + room, 0u);
+      std::copy_n(grid.words.begin() + GRID_DATA_WORD + offset, count, grid.words.begin() + GRID_DATA_WORD + moved);
+      for (std::uint32_t k = 0; k < count; ++k) grid.dirty.push_back(GRID_DATA_WORD + moved + k);
+      offset               = moved;
+      grid.capacity[cell]  = room;
+      grid.words[header]   = offset;
+      grid.dirty.push_back(header);
+    }
+    // Indices only grow, so appending keeps the list ascending.
+    if (count > 0 && grid.words[GRID_DATA_WORD + offset + count - 1] >= index)
+      throw std::runtime_error("pushLiveGrid: strokes must be added newest last");
+    grid.words[GRID_DATA_WORD + offset + count] = index;
+    grid.words[header + 1]                      = count + 1;
+    grid.dirty.push_back(GRID_DATA_WORD + offset + count);
+    grid.dirty.push_back(header + 1);
+  });
+}
+
+void popLiveGrid(LiveGrid& grid, const Stroke& stroke, std::uint32_t index) {
+  forEachLiveCell(grid, stroke, [&](std::uint32_t cell) {
+    std::uint32_t header = GRID_DATA_WORD + 2 * cell;
+    std::uint32_t offset = grid.words[header];
+    std::uint32_t count  = grid.words[header + 1];
+    if (count == 0 || grid.words[GRID_DATA_WORD + offset + count - 1] != index)
+      throw std::runtime_error("popLiveGrid: the stroke is not the newest in its cells");
+    grid.words[header + 1] = count - 1;
+    grid.dirty.push_back(header + 1);
+  });
+}
+
+bool sameGridLists(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b) {
+  if (a.size() < GRID_DATA_WORD || b.size() < GRID_DATA_WORD) return false;
+  if (!std::equal(a.begin(), a.begin() + GRID_DATA_WORD, b.begin())) return false;
+  if (a[0] == 0u) return true;
+  std::uint32_t cells = 0;
+  for (std::uint32_t s = 0; s < a[1]; ++s) cells += a[4 + 4 * s] * a[5 + 4 * s];
+  for (std::uint32_t c = 0; c < cells; ++c) {
+    std::uint32_t ha = GRID_DATA_WORD + 2 * c;
+    if (a[ha + 1] != b[ha + 1]) return false;
+    if (!std::equal(a.begin() + GRID_DATA_WORD + a[ha], a.begin() + GRID_DATA_WORD + a[ha] + a[ha + 1],
+                    b.begin() + GRID_DATA_WORD + b[ha]))
+      return false;
+  }
+  return true;
 }

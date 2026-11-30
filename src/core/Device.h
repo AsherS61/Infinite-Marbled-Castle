@@ -29,6 +29,7 @@ struct Device {
   bool          hasAnisotropy       = false;
   float         maxAnisotropy       = 1.0f;
   bool          hasIndependentBlend = false;
+  bool          hasFragmentStores   = false;  // fragmentStoresAndAtomics: the accum cache writes from the room pass
 };
 
 Device createDevice(GLFWwindow* window);

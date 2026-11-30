@@ -13,7 +13,7 @@ inline constexpr std::uint32_t TEXTURE_SLOTS = 3;
 // Storage buffers every set has, after the uniform and the textures: slot i is at
 // binding STORAGE_BINDING + i.
 inline constexpr std::uint32_t STORAGE_BINDING = 1 + TEXTURE_SLOTS;
-inline constexpr std::uint32_t STORAGE_SLOTS   = 2;
+inline constexpr std::uint32_t STORAGE_SLOTS   = 4;
 
 struct Descriptors {
   VkDescriptorSetLayout        layout = VK_NULL_HANDLE;

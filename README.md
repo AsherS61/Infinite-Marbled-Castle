@@ -5,7 +5,7 @@ Real-time Mixwell marbling painted onto 3D surfaces (flat, curved and spherical 
 Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (James & James, SIGGRAPH 2026, TOG 45(4)).
 
 **Status:** W1 skeleton.
-- A first-person test room (floor, flat walls, a curved wall) renders a placeholder pattern through `marble()`.
+- A first-person test room (floor, flat walls, a curved wall) plus showcase objects (a sphere on a pedestal, a pillar) renders through `marble()`.
 - A centre crosshair picks a surface and a tray point (CPU raycast), and left-drag records a drag on it (F3 shows it).
 - Mixwell itself is not in yet.
 
@@ -33,16 +33,33 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--time T` | freeze shader time at T |
 | `--knob n` | Mixwell samples a pixel: an n x n grid (0 = default 2 x 2, max 16). Reserved for `marble()` |
 | `--knobf x` | Mixwell brush integration step when > 0 (default 0.10; 0.2 is about 2x faster in dense scenes). Reserved for `marble()` |
-| `--opt method=m` | `direct` (default), `baked`, `hybrid` or `select`; see Bake and hybrid |
+| `--opt method=m` | `direct`, `baked`, `hybrid`, `select` or `accum`; see Bake and hybrid and Surface cache. Default: `hybrid` for a design, otherwise `direct` |
+| `--opt accumms=X` / `accumrate=r` / `accumcap=n` | accum: room-pass ms the fill rate is steered to (default 4) / a fixed share of 8 x 8 pixel blocks that add a sample a frame instead / samples a cell takes (default 32) |
+| `--opt accumslots=n` / `accumcell=m` / `accumbias=b` / `accumprior=w` | accum: 2^n hash slots of 32 bytes (default 22, 128 MB) / level-0 cell edge (default 0.25 mm) / level shift (default 0; -1 = cells half a pixel) / the bake's weight in a cell, in samples (default 2) |
+| `--opt taa=1` | screen-space TAA over any method (the "1 sample + TAA" baseline is `--knob 1 --opt method=direct --opt taa=1`) |
+| `--opt taaalpha=a` / `taaclamp=0` | TAA: the new frame's weight (default 0.1) / turn off the 3 x 3 neighbourhood clamp |
 | `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
 | `--opt bakeres=t` | bake texels per metre (default 256) |
 | `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
-| `--opt bakecheck=1` | self-test: an incremental re-bake must match a full bake byte for byte |
+| `--opt bakems=X` | bake budget: ms of bake pass a frame when the bake boundary moves forward (default 4; 0 bakes every tile in one frame) |
+| `--opt bakebudget=N` | a fixed budget of N tiles a frame instead of `bakems` (0 bakes every tile in one frame) |
+| `--opt bakecheck=1` | self-test: move the boundary over the unbaked strokes through the budget, then check the atlas matches a full bake byte for byte at every mip level |
 | `--opt frames=N` | headless: frames timed per pass (default 240) |
 | `--opt accumulate=N` | headless reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
 | `--opt eye=x,y,z` / `look=x,y,z` | camera position and the point it looks at, metres (default 0,1.6,3.5 looking at 0,1.4,-4) |
-| `--opt strokes=f.txt` | load strokes from a file (the format F5 writes) |
+| `--opt strokes=f.txt` | load strokes from a file (the format F5 writes). With a file the room starts with no design, on the drops ground |
+| `--opt design=d` | the strokes the room starts with: `gallery` (default with no stroke file), `none`, or one recipe on every surface: `chevron`, `nonpareil`, `feather`, `swirl`. See Design and ground |
+| `--opt ground=g` | base paint: `stone` (default with a design) or `drops` (default with `design=none`) |
+| `--opt savestrokes=f.txt` | write the strokes as loaded, design included (e.g. for `reference/mixwell_ref.py`) |
+| `--opt walk=1` | headless: the timed frames follow the scripted walk once (seven views: overview, wall close-ups, sphere, floor, curved wall, pillar). With `paint=1`, paint at the crosshair while walking |
+| `--opt walkat=t` | place the camera at walk time t in [0, 1), e.g. for a reference image of one of the walk's views |
+| `--opt walkend=t` | with `walk=1`: walk only [0, t) over the timed frames, then `--save` the frame at t (as a player arriving there sees it) |
+| `--opt csv=f.csv` | headless: one row a timed frame (each pass's ms, CPU stroke update, strokes / baked / direct) |
 | `--opt overlay=1` | start with the F3 overlay on |
+| `--opt seglen=m` | live painting: metres of drag per committed segment (default 0.03) |
+| `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
+| `--opt paintspeed=m` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) |
+| `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room, for earlier measurements) |
 | `--size WxH` | render size, e.g. `1920x1080` (default 1280x720) |
 | `--opt binning=0` | walk every stroke instead of the stroke grid (a reference: renders are bit-identical) |
 | `--opt cell=h` | stroke grid cell edge in metres (default 0.25) |
@@ -56,8 +73,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Space / C | up / down |
 | Shift | run (3x) |
 | Scroll | walking speed |
-| Left-drag | drag across the surface under the crosshair; on release it becomes a stroke |
-| Backspace / Delete | undo the last stroke / clear all strokes |
+| Left button held | paint live: move the crosshair and a curve follows it, one segment at a time (see Live painting) |
+| Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: aim ring, drag in progress (orange), recorded strokes (blue) |
 | M / B | cycle direct / baked / hybrid / select / bake every stroke now |
@@ -85,7 +102,7 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 | :- | :- |
 | `src/imc.cpp` | the app: builds the room, sets up the pass, runs the frame loop |
 | `src/core/` | thin Vulkan wrapper (device, buffers, passes, pipelines, timer, window) |
-| `src/utils/` | meshes, cameras, args, image I/O; `Params.h` mirrors `shaders/params.glsl` |
+| `src/utils/` | meshes, cameras, args, image I/O, strokes, painting, designs (`Design.h`); `Params.h` mirrors `shaders/params.glsl` |
 | `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line |
 | `shaders/crosshair.frag` | screen-centre crosshair overlay |
 | `shaders/marble.glsl` | **`vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)`**: the marbling hook |
@@ -96,12 +113,16 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 Every surface carries a *tray UV*: its position on the unrolled surface, in metres.
 - Flat walls use their plane coordinates.
 - Curved walls are unrolled by arc length (`arcWall()` in `src/utils/Mesh.cpp`).
+- Cylinders (the pedestal and the pillar) are unrolled the same way around their full circumference (`cylinder()`). The u seam faces -z.
+- The sphere is a cube-sphere (`cubeSphere()`): each face uses an equal-angle mapping, so the pattern doesn't pinch at the poles. The faces are laid out as a cross-shaped net of squares with side π·r/2. The four side faces form one row, and the caps sit above and below the last one. Wherever two faces touch in the net, they also touch on the sphere, so strokes flow across those edges. The net's outer edges are seams.
+
+Surface ids: 0 floor, 1 back wall, 2 left wall, 3 curved wall, 4 sphere, 5 pedestal, 6 pillar. Ids 4–6 exist unless `--opt props=0`. The engine allows at most 8 surfaces (`STROKE_MAX_SURFACES`).
 
 `room.frag` calls `marble(trayUV, dFdx(uv), dFdy(uv))` and expects linear RGB back. The two derivatives are the pixel footprint, which lets the pattern filter itself at a distance. The current body is a filtered checker with stripes as a placeholder. Replace it with the Mixwell evaluation and keep the signature.
 
 ### Strokes
 
-Each left-drag released on the surface it started on becomes one stroke: a tine of radius 3 cm dragged from `a` to `b` in that surface's tray. Strokes go into a storage buffer (binding 4) that `shaders/strokes.glsl` exposes to `marble()`:
+A stroke is a tine of radius 3 cm dragged from `a` to `b` in one surface's tray. Painting makes curves out of chained strokes (see Live painting below). Strokes go into a storage buffer (binding 4) that `shaders/strokes.glsl` exposes to `marble()`:
 
 ```glsl
 uint   drawSurface();   // the surface being shaded
@@ -111,6 +132,40 @@ Stroke strokeAt(uint i);
 ```
 
 `marble()` should apply only the strokes whose `surface` equals `drawSurface()`. For Mixwell's reverse drift, walk them newest to oldest.
+
+#### Live painting
+
+Holding the left button paints a curve that follows the crosshair (`src/utils/Painter.h`):
+- **Curves are chained segments.** Each segment starts exactly where the previous one ended. A segment brush already integrates its flow along a→b in small steps, so the chain is the same flow as one brush dragged along the polyline. Chaining adds no approximation.
+- **Committing.** Each time the brush is `--opt seglen` (3 cm) from the curve's last point, a segment is committed. The piece from that point to the brush is the live *tail*. It's uploaded as the newest stroke every frame the brush moves, so the paint follows the cursor with no lag. The tail is never in the stroke list, so it is never baked; hybrid and select treat it as recent.
+- **Ending a curve.** The curve ends on release (keeping a last piece of at least 1 cm), when the brush leaves its surface, or when it jumps a tray seam. A seam jump is a uv jump more than twice the world-space move plus 2 cm. While the button stays down, a new curve starts where the brush is.
+- **Upload cost.** Strokes and the stroke grid are re-uploaded only on frames where something changed. Hybrid and select re-bake once more than `recent` segments are waiting, and only the tiles those segments reach.
+- **Undo.** Backspace removes the whole last curve. Strokes count as one curve when each starts exactly where the previous one ended, on the same surface. Stroke files keep full float precision, so curves survive F5 and `--opt strokes=`.
+
+#### Design and ground
+
+With no stroke file, the room starts already marbled, the way a marbler works a sheet (`src/utils/Design.h`). The *ground* is the ink before any stroke, and the *design* is ordinary strokes laid over it at start-up. Painting, undo, the bake and every method treat those strokes like painted ones.
+
+- **Stone ground** (`--opt ground=stone`, battal): drops on a jittered 16 cm grid, each laid with a different head start and spreading at the same speed until it meets its neighbours. That is a weighted Voronoi, so the cell borders curve. A thin vein shows where two drops meet, and 30% of drops hold a smaller drop of another ink. Each surface has its own palette of four inks, with the first laid most (`mixwell_paint.glsl`).
+- **Drops ground** (`--opt ground=drops`): the original scattered bullseyes, kept for the stroke-file scenes and every measurement made on them.
+- **Recipes:** each one first rakes along u (alternating line strokes 0.5 m apart, r = 20 cm), which streaks the cells into bands.
+  - `chevron` rakes back along v, half a pitch over.
+  - `nonpareil` adds a fine comb (tines 4 cm apart).
+  - `feather` adds a light rake back across the comb.
+  - `swirl` skips the second rake and winds the bands into spirals of segment strokes (r = 10 cm, about one per 2.5 m²).
+- **Gallery** (the default): floor chevron, back wall nonpareil, left wall feather, curved wall swirl, pedestal chevron, pillar nonpareil. The sphere gets one spiral per cube face instead, because rakes would break at the net's seams.
+
+**Cost.** Rakes and combs are closed form per point. The swirls are about 1,600 segment strokes, which cost more per pixel, so the gallery starts in `hybrid`: the design is baked at start-up (well under a second), and only new paint is evaluated directly.
+
+Measured on the default view (6650 XT, 720p, 4 spp):
+
+| Method | Room pass |
+| :- | :- |
+| direct | 7.2 ms |
+| hybrid / select | 0.44 ms |
+| baked | 0.08 ms |
+
+**Reference.** The Python reference has the stone ground too (`mixwell_ref.py --ground stone`, `compare_view.py --ground stone`). Write the design out with `--opt savestrokes=f.txt`, then render it from the file with `--opt strokes=f.txt --opt ground=stone`. On the back wall (`--opt props=0`, matched 4 spp), GPU vs Python is 47.0 dB for the ground alone and 35.4 dB with the nonpareil design. On the same strokes, the drops ground gives 41.3 dB. The differences are isolated pixels on ink edges, where float32 and float64 round to opposite sides, and the combed stone has many more edges.
 
 #### Binned walk
 
@@ -135,7 +190,49 @@ Strokes `[0, baked)` can be rendered into one mipmapped sRGB atlas. Each surface
 - **hybrid:** `marble()` walks only the recent strokes `[baked, count)`, then reads the atlas at the point it ends on. Once more than `recent` strokes are waiting, the rest are baked.
 - **select:** decided per pixel. A pixel smaller than half a bake texel (`bakeTexelMetres()`) would see the bake magnified, so it is drawn direct. A pixel at least one texel wide is drawn hybrid. In between, `marble()` cross-fades the two, so switching never pops. Baking works as in hybrid.
 
-Moving `baked` changes the atlas only inside the reach of the strokes it crosses, so only those 64 x 64 tiles are re-baked (`src/utils/BakeAtlas.h`). `--opt bakecheck=1` confirms the result equals a full bake.
+Moving `baked` changes the atlas only inside the reach of the strokes it crosses, so only those 64 x 64 tiles are re-baked (`src/utils/BakeAtlas.h`). Their mips are rebuilt only under those tiles (`generateMipsIn()`): 64 x 64 cells per level while levels halve exactly, then whole levels from the first odd one.
+
+### Surface cache (accum) and TAA
+
+**accum** is the hybrid plus a surface cache (`shaders/accum.glsl`), which fixes the hybrid's weak spot at close range: there the bake is magnified.
+- **What's cached:** the marbling of the baked strokes, at finer than the bake, only where a pixel is smaller than a bake texel.
+- **Cells:** cells live in a hash table keyed by (surface, level, cell). A cell's edge is the pixel footprint rounded to a power of two (0.25 mm · 2^level).
+- **What a cell holds:** the sum and count of exact samples at random points inside it, so its mean is the box-filtered marbling over the cell.
+- **Filling:** each frame, a share of 8 x 8 pixel blocks undo the recent strokes from a random point in each pixel and add one sample to the cell it lands in, until the cell has `accumcap`.
+  - Blocks rather than single pixels, because a GPU wave runs as long as its slowest lane. Scattered single pixels made nearly every wave pay for a direct sample: 24 ms instead of 9.9 ms on a back-1000 close-up at a 25% rate.
+  - The share is steered each frame from the room pass's GPU time towards `--opt accumms` (default 4 ms). It is cut in proportion when over the target and grows 10% a frame under it, so a dense close-up converges more slowly instead of slowing the frame.
+- **Display:** recent strokes are undone exactly, then the cells are read with a count-weighted bilinear blend, with the bake counting as `accumprior` samples. A view starts at the bake and sharpens with no pops.
+- **Cost:** once converged, about 1 ms over the hybrid.
+- **Locality:** cells are hashed in 4 x 4 blocks to adjacent slots, so a bilinear read touches one or two cache lines.
+- **Invalidation:** the baked marbling changes only where the atlas is re-baked. The CPU bumps a per-tile epoch for those tiles and their neighbours, and a slot with an old epoch counts as empty, so painting never ghosts.
+- **Eviction:** slots unused for 600 frames can be reclaimed.
+
+**TAA** (`--opt taa=1`, `shaders/taa.frag`) is the comparison baseline, in its common form:
+- The room is rendered with a sub-pixel jitter into scene textures (colour and world position).
+- The history is fetched along the motion between the unjittered cameras, clamped to the 3 x 3 neighbourhood's colour range, and blended at `taaalpha`. A still camera reads its history texel for texel.
+- A present pass copies the history to the target under the crosshair.
+- The extra passes cost about 0.08 ms at 720p.
+
+**Bake budget.** Forward moves (painting, the hybrid's re-bakes) go through a per-frame budget: `--opt bakems` (4 ms of bake pass a frame by default), or a fixed `--opt bakebudget` tiles a frame:
+- **Staging.** The tiles a move reaches are baked at the new boundary into a separate 2048² staging texture (1,024 tiles), N a frame. The room keeps reading the old atlas, which still matches the old `baked`, so every frame is exact.
+- **Flip.** The frame the last tile is done copies them all into the atlas (one `vkCmdCopyImage`, about 0.05 ms), and `baked` moves in that same frame. Each tile is baked once.
+- **Waiting.** Strokes that arrive meanwhile stay direct. The next move starts when this one lands.
+- **Immediate moves.** Backward moves (undo, clear), B, start-up, and moves reaching more tiles than staging holds bake every tile at once, as before.
+- **Time budget.** A tile's cost depends on how many strokes its texels walk, and that varies about 15× across a scene. So each tile gets a weight: 4, plus the mean stroke-list length of the stroke-grid cells under it (one cell a tile at the defaults). Each frame stages tiles in order until their weight times the cost of a unit of weight would pass the budget, always staging at least one. The cost of a unit of weight comes from the GPU timestamps of frames that only staged tiles: the bake time over the weight staged. The estimate rises faster than it falls.
+- **Self-test.** `--opt bakecheck=1` runs the budgeted path and compares every mip level against a full bake with full mips.
+
+Painting 94 segments over back-1000 in hybrid (6650 XT, 720p, `--opt paint=1`):
+
+| Budget | Frame median | Frame p99 | Bake pass p99 | Most strokes drawn direct |
+| :- | :- | :- | :- | :- |
+| none (all at once) | 0.28 ms | 17.2 ms | 110 ms | 8 |
+| 8 tiles | 0.28 ms | 8.5 ms | 8.4 ms | 19 |
+| 16 tiles | 0.28 ms | 12.5 ms | 14.2 ms | 14 |
+| 4 ms (default) | 2.85 ms | 4.9 ms | 4.7 ms | 30 |
+| 8 ms | 0.28 ms | 9.1 ms | 8.9 ms | 15 |
+
+- **Where tiles are cheap.** Painting on an empty wall with the 4 ms budget, a move lands in 10 bake frames rather than 27 with 8 tiles, because the time budget stages more tiles a frame there.
+- **Batch size limits the time budget.** At 2 ms, the first move in this run is about 237 dense tiles: it also bakes 8 long strokes left over from loading. It takes most of the run, and up to 93 strokes wait as direct strokes behind it.
 
 For `marble()` (`shaders/bake.glsl`, `strokes.glsl`):
 
@@ -148,9 +245,29 @@ vec3 sampleBake(vec2 trayUV, vec2 dUVdx, vec2 dUVdy);     // linear RGB, filtere
 float bakeTexelMetres();                                  // one bake texel on drawSurface()'s tray
 ```
 
-The bake pass (`bake.vert` / `bake.frag`) calls `marbleRange(trayUV, dUVdx, dUVdy, 0, bakedCount())` with a one-texel footprint when `marble.glsl` defines `MARBLE_HAS_RANGE`; otherwise it falls back to `marble()`.
+The bake pass (`bake.vert` / `bake.frag`) calls `marbleRange(trayUV, dUVdx, dUVdy, 0, bakeTo)`, where `bakeTo` is a push constant: `baked` for the atlas, the batch's boundary for staging. It does this with a one-texel footprint when `marble.glsl` defines `MARBLE_HAS_RANGE`; otherwise it falls back to `marble()`.
 
 Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r extra`. Use them for repeatable scenes, for example the 10 / 100 / 1,000-stroke evaluation runs.
+
+## Evaluation
+
+`reference/evaluate.py` runs the measurements for the success criteria and the report:
+- **walk:** the scripted walk per method, still and while painting.
+- **scaling:** 10 / 100 / 1,000 strokes.
+- **motion:** quality at each keyframe after walking there, per run (accum and TAA included).
+- **converge:** quality over frames held still, and flicker, for accum and TAA.
+- **quality:** PSNR and FLIP against a 256-spp reference at the walk's keyframes, plus a samples-per-pixel ablation.
+- **ablate:** the hybrid recent window, the bake budget, and binning.
+- **plots:** draws the figures.
+
+It writes CSVs to `reference/results/eval/` and figures to `docs/figures/`. Use the venv for FLIP:
+
+```sh
+python3 -m venv --system-site-packages .venv && .venv/bin/pip install flip-evaluator
+.venv/bin/python reference/evaluate.py walk scaling quality ablate plots   # about 15 min
+```
+
+Results and their interpretation are in [docs/LOG.md](docs/LOG.md), the project log. Each piece of work gets a dated entry there with its results.
 
 ## Hardware tested
 

@@ -16,6 +16,7 @@
 #include <mixwell_brush.glsl>
 #include <mixwell_paint.glsl>
 #include <mixwell_segment.glsl>
+#include <accum.glsl>
 
 #define MARBLE_HAS_RANGE
 
@@ -80,7 +81,54 @@ vec3 marbleRange(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, uint lowest, uint below) {
 // footprint, estimated from where neighbouring samples land (or, at one sample a pixel, from
 // two extra points a pixel away). A sample that drifts off the baked region goes on through
 // the old strokes directly instead, which is exact.
-vec3 mwHybrid(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
+// The surface cache's estimate of the baked marbling at q (accum.glsl): a count-weighted
+// bilinear blend of the four cells around q at `level`, with the bake at q as a prior worth
+// accumState.prior samples, so a cell with few samples leans on the bake and a converged one
+// on its own mean.
+vec3 mwCached(vec2 q, vec2 warpX, vec2 warpY, uint level) {
+  float size = acCellSize(level);
+  vec2  g    = q / size - 0.5;
+  ivec2 c0   = ivec2(floor(g));
+  vec2  f    = g - vec2(c0);
+  float n    = max(accumState.prior, 1e-3);
+  vec3  sum  = n * sampleBake(q, warpX, warpY);
+  for (int j = 0; j <= 1; ++j) {
+    for (int i = 0; i <= 1; ++i) {
+      ivec2 at = c0 + ivec2(i, j);
+      float w  = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+      vec4  v  = acRead(acCell(at, level), acEpoch((vec2(at) + 0.5) * size));
+      sum += w * v.rgb;
+      n += w * v.a;
+    }
+  }
+  return sum / n;
+}
+
+// Adds one exact sample of the baked marbling to the cache, for a random point of this
+// pixel (a share accumState.fillRate of 8 x 8 pixel blocks a frame): the cell the point lands in after
+// the recent strokes are undone takes a sample at a random point inside it, unless it has
+// accumState.cap already.
+void mwAccumFill(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, uint level, uint baked, uint count) {
+  uvec2 pixel = uvec2(gl_FragCoord.xy);
+  // Decided per 8 x 8 block of pixels, so whole GPU waves fill or skip together: a wave runs
+  // as long as its slowest lane, so filling pixels scattered one by one would cost nearly as
+  // much as filling them all.
+  if (acRandom(pixel >> 3u, 0u).x >= accumState.fillRate) return;
+  vec2 j = acRandom(pixel, 1u) - 0.5;
+  vec2 q = mwUndo(trayUV + j.x * dUVdx + j.y * dUVdy, baked, count);
+  if (!bakeCovers(q)) return;
+  float  size = acCellSize(level);
+  ivec2  at   = ivec2(floor(q / size));
+  AcCell c    = acCell(at, level);
+  int    s    = acClaim(c);
+  if (acPrepare(s, acEpoch((vec2(at) + 0.5) * size)) >= accumState.cap) return;
+  vec2 point = (vec2(at) + acRandom(pixel, 2u)) * size;
+  acAdd(s, mwBasePaint(mwUndo(point, 0u, baked)));
+}
+
+// The hybrid's evaluation; with level >= 0 it reads the baked marbling from the surface cache
+// at that level instead of from the bake.
+vec3 mwHybridCore(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid, int level) {
   uint baked = bakedCount();
   uint count = strokeCount();
   int  n     = min(grid, MW_HYBRID_MAX_GRID);
@@ -113,9 +161,27 @@ vec3 mwHybrid(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
   vec3 sum = vec3(0.0);
   for (int k = 0; k < n * n; ++k) {
     vec2 p = moved[k];
-    sum += bakeCovers(p) ? sampleBake(p, warpX, warpY) : mwBasePaint(mwUndo(p, 0u, baked));
+    if (!bakeCovers(p)) sum += mwBasePaint(mwUndo(p, 0u, baked));
+    else if (level >= 0) sum += mwCached(p, warpX, warpY, uint(level));
+    else sum += sampleBake(p, warpX, warpY);
   }
   return sum / float(n * n);
+}
+
+vec3 mwHybrid(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
+  return mwHybridCore(trayUV, dUVdx, dUVdy, grid, -1);
+}
+
+// Accum: the hybrid, but where the bake would be magnified (a pixel smaller than a bake
+// texel) the baked marbling comes from the surface cache, which sharpens over frames while
+// the view holds, from the bake towards the exact box-filtered marbling of each cell.
+vec3 mwAccum(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
+  int level = acLevel(max(length(dUVdx), length(dUVdy)), bakeTexelMetres());
+  if (level < 0) return mwHybrid(trayUV, dUVdx, dUVdy, grid);
+  mwAccumFill(trayUV, dUVdx, dUVdy, uint(level), bakedCount(), strokeCount());
+  // One sample a pixel: the cells are already box-filtered at about a pixel, and each extra
+  // sample would cost four more cell reads.
+  return mwHybridCore(trayUV, dUVdx, dUVdy, 1, level);
 }
 
 // Select: direct where a pixel is under half a bake texel (the bake would be magnified),
@@ -135,6 +201,7 @@ vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy) {
   if (bakedCount() > 0u) {
     if (method == METHOD_HYBRID) return mwHybrid(trayUV, dUVdx, dUVdy, mwGrid());
     if (method == METHOD_SELECT) return mwSelect(trayUV, dUVdx, dUVdy, mwGrid());
+    if (method == METHOD_ACCUM) return mwAccum(trayUV, dUVdx, dUVdy, mwGrid());
   }
   return marbleRange(trayUV, dUVdx, dUVdy, 0u, strokeCount());
 }

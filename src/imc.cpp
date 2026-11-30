@@ -5,14 +5,19 @@
 #include "core/Timer.h"
 #include "utils/BakeAtlas.h"
 #include "utils/Color.h"
+#include "utils/Design.h"
+#include "utils/Painter.h"
 #include "utils/Stroke.h"
 #include "utils/StrokeGrid.h"
 #include "utils/image.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -27,22 +32,42 @@ static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 
 static constexpr float PI = 3.14159265358979f;
 
-static constexpr std::uint32_t MAX_STROKES  = 4096;
+static constexpr std::uint32_t MAX_STROKES  = 16384;
 static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes from the mouse
 static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags are clicks, not strokes
+static constexpr float         SEGMENT_LEN  = 0.03f;  // metres of drag per committed segment (--opt seglen=)
+static constexpr float         PAINT_SPEED  = 0.015f; // headless --opt paint=1: metres of drag a frame
+static const glm::vec2         PAINT_SIZE(0.6f, 0.4f);  // headless --opt paint=1: Lissajous half-extent, metres
 static constexpr float         CELL_SIZE    = 0.25f;  // metres: stroke grid cell edge (--opt cell=)
 
 static constexpr float         BAKE_RES      = 256.0f;  // bake texels per metre (--opt bakeres=)
 static constexpr float         BAKE_MARGIN   = 0.5f;    // metres baked around each tray
 static constexpr std::uint32_t BAKE_MAX_SIDE = 8192;    // atlas width limit, texels
 static constexpr std::uint32_t HYBRID_RECENT = 8;       // hybrid: strokes kept direct (--opt recent=)
+static constexpr float         BAKE_MS       = 4.0f;    // ms of bake pass a frame when the boundary moves (--opt bakems=)
+static constexpr double        TILE_BASE     = 4.0;     // a bake tile's weight with no strokes, in strokes walked
+static constexpr double        UNIT_MS_GUESS = 0.015;   // ms per unit of tile weight until one is measured
+static constexpr std::uint32_t STAGING_SIDE  = 2048;    // texels: the budgeted bake's staging texture (1024 tiles)
 
-static const char* METHOD_NAMES[METHOD_COUNT] = { "direct", "baked", "hybrid", "select" };
+static const char* METHOD_NAMES[METHOD_COUNT] = { "direct", "baked", "hybrid", "select", "accum" };
 
 static constexpr std::uint32_t MARBLE_DEFAULT_GRID    = 2;  // marble()'s n x n grid when knob = 0
 static constexpr std::uint32_t MARBLE_HYBRID_MAX_GRID = 4;  // MW_HYBRID_MAX_GRID: hybrid/select cap
 
 static constexpr std::uint32_t TIMED_PASSES  = 8;
+// The accum method's surface cache (shaders/accum.glsl); --opt accumslots / accumcap /
+// accumms / accumrate / accumcell / accumprior / accumbias override these.
+static constexpr std::uint32_t ACCUM_SLOTS_LOG2 = 22;       // 4M slots x 32 bytes = 128 MB
+static constexpr std::uint32_t ACCUM_CAP        = 32;       // samples a cell takes
+static constexpr float         ACCUM_MS         = 4.0f;     // room pass the fill rate is steered to (--opt accumms=)
+static constexpr float         ACCUM_RATE_MAX   = 0.5f;     // share of 8 x 8 pixel blocks adding a sample a frame
+static constexpr float         ACCUM_RATE_MIN   = 1.0f / 256.0f;
+static constexpr float         ACCUM_RATE_START = 1.0f / 16.0f;
+static constexpr float         ACCUM_CELL       = 0.00025f; // metres: cell edge at level 0
+static constexpr std::uint32_t ACCUM_LEVELS     = 8;
+static constexpr float         ACCUM_PRIOR      = 2.0f;     // the bake's weight in a cell, in samples
+static constexpr std::uint32_t ACCUM_HEADER     = 12;       // words before the tile epochs
+static constexpr float         TAA_ALPHA     = 0.1f;  // TAA: the new frame's weight (--opt taaalpha=)
 static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass (--opt frames=)
 static constexpr double        TITLE_EVERY_MS = 500.0;
 
@@ -59,9 +84,19 @@ struct Room {
   std::vector<Surface> surfaces;
 };
 
-// A test room: floor, a flat back wall, a flat left wall and a curved right wall.
-// Every surface's uv is its unrolled tray position in metres.
-static Room buildRoom() {
+// Showcase objects (--opt props=0 leaves them out, for the original 4-surface room).
+static constexpr float     PEDESTAL_R = 0.3f;  // metres
+static constexpr float     PEDESTAL_H = 1.0f;
+static constexpr float     SPHERE_R   = 0.5f;
+static constexpr float     PILLAR_R   = 0.35f;
+static const glm::vec3     PEDESTAL_AT(-1.6f, 0.0f, -1.2f);  // floor point under the sphere
+static const glm::vec3     PILLAR_AT(2.4f, 0.0f, -2.2f);
+
+// A test room: floor, a flat back wall, a flat left wall and a curved right wall, then
+// (with props) a cube-sphere on a cylinder pedestal and a floor-to-top cylinder pillar.
+// Every surface's uv is its unrolled tray position in metres. New surfaces go after the
+// walls, so stroke files keep their surface ids.
+static Room buildRoom(bool props) {
   // A quarter cylinder whose ends meet the back corners at (ROOM/2, +-ROOM/2) bulges out
   // to x = radius, so the floor is sized to reach under it.
   float radius = ROOM / 2.0f * std::sqrt(2.0f);
@@ -86,6 +121,17 @@ static Room buildRoom() {
 
   glm::mat4 right = glm::rotate(glm::mat4(1.0f), -PI / 2.0f, glm::vec3(0.0f, 1.0f, 0.0f));
   add("curved wall", transformed(arcWall(radius, PI / 2.0f, HEIGHT_M, 48), right));
+  if (!props) return room;
+
+  // The sphere sinks onto the pedestal until its cross-section at the pedestal's top is a
+  // little wider than the pedestal, so the open top is hidden inside it. Turned half a turn,
+  // the net's outer seam faces the back wall rather than the default camera.
+  float     sink   = std::sqrt(SPHERE_R * SPHERE_R - (PEDESTAL_R + 0.02f) * (PEDESTAL_R + 0.02f));
+  glm::mat4 ball   = glm::translate(glm::mat4(1.0f), PEDESTAL_AT + glm::vec3(0.0f, PEDESTAL_H + sink, 0.0f)) *
+                     glm::rotate(glm::mat4(1.0f), PI, glm::vec3(0.0f, 1.0f, 0.0f));
+  add("sphere", transformed(cubeSphere(SPHERE_R, 16), ball));
+  add("pedestal", transformed(cylinder(PEDESTAL_R, PEDESTAL_H, 32), glm::translate(glm::mat4(1.0f), PEDESTAL_AT)));
+  add("pillar", transformed(cylinder(PILLAR_R, HEIGHT_M, 48), glm::translate(glm::mat4(1.0f), PILLAR_AT)));
 
   return room;
 }
@@ -109,15 +155,74 @@ static std::string passTitle(const PassTimer& timer) {
   return title.str();
 }
 
-static glm::vec4 aimAt(const Room& room, const FlyCamera& cam) {
+// `world`, when given, gets the hit point in world space.
+static glm::vec4 aimAt(const Room& room, const FlyCamera& cam, glm::vec3* world = nullptr) {
   RayHit hit{};
   if (!raycast(room.mesh, cam.eye(), cam.forward(), hit)) return glm::vec4(0.0f);
+  if (world != nullptr) *world = cam.eye() + hit.t * cam.forward();
   std::uint32_t first = hit.triangle * 3;
   for (std::size_t s = 0; s < room.surfaces.size(); ++s)
     if (first >= room.surfaces[s].firstIndex &&
         first < room.surfaces[s].firstIndex + room.surfaces[s].indexCount)
       return glm::vec4(hit.uv, static_cast<float>(s), AIM_HIT);
   return glm::vec4(0.0f);
+}
+
+// The scripted walk (--opt walk=1, --opt walkat=t): a closed loop through the room, the same
+// every run, past every kind of surface at overview and close-up distances. Keyframes are
+// (eye, point looked at) in metres, joined by a closed Catmull-Rom spline at even time steps.
+struct WalkKey {
+  glm::vec3 eye;
+  glm::vec3 look;
+};
+static const WalkKey WALK[] = {
+  { { 0.0f, 1.6f, 3.0f }, { 0.0f, 1.4f, -4.0f } },   // overview of the back wall (the default view)
+  { { 0.0f, 1.7f, -2.6f }, { 0.0f, 1.7f, -4.0f } },  // back wall, 1.4 m
+  { { -0.4f, 1.6f, 0.2f }, { -1.6f, 1.4f, -1.2f } }, // the sphere on its pedestal
+  { { -2.6f, 1.6f, 0.5f }, { -4.0f, 1.5f, 0.5f } },  // left wall, 1.4 m
+  { { -1.0f, 1.4f, 2.5f }, { 1.5f, 0.0f, -0.5f } },  // the floor, looking down across it
+  { { 2.2f, 1.6f, 0.5f }, { 5.0f, 1.6f, -0.5f } },   // curved wall, about 2.5 m
+  { { 1.0f, 1.6f, -0.4f }, { 2.4f, 1.4f, -2.2f } },  // the pillar
+};
+static constexpr std::size_t WALK_KEYS = sizeof(WALK) / sizeof(WALK[0]);
+
+// The pose at walk time t (wraps; 0 and 1 are the first keyframe).
+static WalkKey walkPose(float t) {
+  t         = t - std::floor(t);
+  float     f = t * WALK_KEYS;
+  auto      k = static_cast<std::size_t>(f);
+  float     u = f - static_cast<float>(k);
+  auto at = [&](std::size_t i) { return WALK[(k + i + WALK_KEYS - 1) % WALK_KEYS]; };
+  auto spline = [&](glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3) {
+    return 0.5f * (2.0f * p1 + (p2 - p0) * u + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * u * u +
+                   (3.0f * p1 - p0 - 3.0f * p2 + p3) * u * u * u);
+  };
+  return { spline(at(0).eye, at(1).eye, at(2).eye, at(3).eye),
+           spline(at(0).look, at(1).look, at(2).look, at(3).look) };
+}
+
+// The default room's design: a different classic recipe on each surface (src/utils/Design.h).
+static void addGallery(std::vector<Stroke>& out, const Room& room) {
+  for (std::uint32_t s = 0; s < room.surfaces.size(); ++s) {
+    std::string name = room.surfaces[s].name;
+    glm::vec2   tray = room.surfaces[s].traySize;
+    if (name == "sphere") {
+      // Rakes would break at the cube edges that aren't neighbours in the net, so each face
+      // gets a swirl of its own, kept inside the face.
+      float           side    = PI * SPHERE_R / 2.0f;
+      const glm::vec2 cells[] = { { 0, 1 }, { 1, 1 }, { 2, 1 }, { 3, 1 }, { 3, 0 }, { 3, 2 } };
+      for (std::uint32_t f = 0; f < 6; ++f)
+        addSpiral(out, s, (cells[f] + 0.5f) * side, 0.42f * side, 4.0f, 0.03f, f % 2 == 0);
+      continue;
+    }
+    const char* recipe = name == "floor"       ? "chevron"
+                       : name == "back wall"   ? "nonpareil"
+                       : name == "left wall"   ? "feather"
+                       : name == "curved wall" ? "swirl"
+                       : name == "pedestal"    ? "chevron"
+                                               : "nonpareil";
+    addRecipe(out, s, tray, recipe, s);
+  }
 }
 
 int main(int argc, char** argv) {
@@ -131,26 +236,51 @@ int main(int argc, char** argv) {
       args.headless ? nullptr : createHiddenWindow("Infinite Marbled Castle", width, height);
 
     Device dev    = createDevice(handle);
+    if (!dev.hasFragmentStores)
+      throw std::runtime_error("this GPU lacks fragmentStoresAndAtomics, which the room shader's accum cache needs");
     Target target = createTarget(dev, width, height, true);
     Pass   pass   = createTargetPass(dev, target, Load::Clear, SKY);
 
     Buffer uniform = createBuffer(dev, sizeof(Params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     // Set 0 draws the room (tex0 = the bake atlas); set 1 draws the bake itself, which must not
     // see the atlas it renders into, so its tex0 stays the dummy.
-    Descriptors      descs  = createDescriptors(dev, uniform, 2);
-    VkPipelineLayout layout = createPipelineLayout(dev, descs, sizeof(std::uint32_t));
+    // Sets 2-5 are TAA's: the resolve reading history 1 / 0 (2, 3) and the present reading
+    // history 0 / 1 (4, 5).
+    Descriptors      descs  = createDescriptors(dev, uniform, 6);
+    VkPipelineLayout layout = createPipelineLayout(dev, descs, 2 * sizeof(std::uint32_t));  // surface, bakeTo
 
     PipelineState state{};
     state.depthCompare = VK_COMPARE_OP_GREATER;
     state.depthWrite   = true;
     Program roomProg   = createProgram(dev, pass, layout, "room.vert", "room.frag", meshLayout(), state);
 
+    // --opt taa=1: the "1 sample + TAA" baseline's screen-space TAA (shaders/taa.frag), for any
+    // method. The room renders into scene textures (colour and world position) with a
+    // sub-pixel jitter, the resolve blends them into a ping-pong history, and the history is
+    // copied to the target under the crosshair. --opt taaalpha= is the new frame's weight.
+    bool    taa      = args.options.count("taa") && args.options.at("taa") != "0";
+    float   taaAlpha = args.options.count("taaalpha") ? std::stof(args.options.at("taaalpha")) : TAA_ALPHA;
+    bool    taaClamp = !(args.options.count("taaclamp") && args.options.at("taaclamp") == "0");
+    Texture sceneColor = createRenderTexture(dev, width, height, TARGET_FORMAT);
+    Texture sceneWorld = createRenderTexture(dev, width, height, VK_FORMAT_R32G32B32A32_SFLOAT);
+    Texture history[2] = { createRenderTexture(dev, width, height, VK_FORMAT_R16G16B16A16_SFLOAT),
+                           createRenderTexture(dev, width, height, VK_FORMAT_R16G16B16A16_SFLOAT) };
+    Pass    scenePass  = createPass(dev, { { &sceneColor, Load::Clear, SKY }, { &sceneWorld, Load::Clear, glm::vec4(0.0f) } },
+                                    DepthAttachment{ &target, Load::Clear, 0.0f });
+    Pass    taaPass[2] = { createPass(dev, { { &history[0], Load::Clear } }), createPass(dev, { { &history[1], Load::Clear } }) };
+    Program roomTaaProg = createProgram(dev, scenePass, layout, "room.vert", "room_taa.frag", meshLayout(), state);
+    Program taaProg     = createProgram(dev, taaPass[0], layout, "fullscreen.vert", "taa.frag");
+    Program presentProg = createProgram(dev, pass, layout, "fullscreen.vert", "present.frag");
+    std::uint32_t taaFrame = 0;  // frames resolved; the first has no history
+    glm::mat4     prevViewProj(1.0f);
+
     PipelineState overlay{};
     overlay.blend[0]   = BlendMode::Over;
     Program crossProg  = createProgram(dev, pass, layout, "fullscreen.vert", "crosshair.frag",
                                        VertexLayout{}, overlay);
 
-    Room    roomData = buildRoom();
+    bool    props    = !(args.options.count("props") && args.options.at("props") == "0");
+    Room    roomData = buildRoom(props);
     GpuMesh room     = uploadMesh(dev, roomData.mesh);
 
     // --opt eye=x,y,z / look=x,y,z place the camera (metres), e.g. for close-up comparisons.
@@ -165,6 +295,13 @@ int main(int argc, char** argv) {
     };
     glm::vec3 eye  = vec3Option("eye", glm::vec3(0.0f, 1.6f, 3.5f));
     glm::vec3 look = vec3Option("look", glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
+    // --opt walkat=t: the scripted walk's pose at time t in [0, 1), e.g. for a reference image
+    // of one of the walk's views.
+    if (args.options.count("walkat")) {
+      WalkKey pose = walkPose(std::stof(args.options.at("walkat")));
+      eye          = pose.eye;
+      look         = pose.look;
+    }
     if (glm::length(look - eye) < 1e-6f) throw std::runtime_error("--opt look= must differ from eye");
     FlyCamera cam = FlyCamera::looking(eye, look);
 
@@ -190,6 +327,35 @@ int main(int argc, char** argv) {
     // Strokes, oldest first, mirrored into a storage buffer that strokes.glsl reads.
     std::vector<Stroke> strokes;
     if (args.options.count("strokes")) strokes = loadStrokes(args.options.at("strokes"));
+
+    // With no stroke file the room starts marbled: a design on the stone ground. A stroke file
+    // starts from its strokes alone, on the drops ground the reference scenes were made on.
+    // --opt design=gallery|none|<recipe> and --opt ground=drops|stone override either.
+    bool        fromFile = args.options.count("strokes") > 0;
+    std::string design   = args.options.count("design") ? args.options.at("design")
+                                                        : (fromFile ? "none" : "gallery");
+    // The design goes under the file's strokes, as if the file were painted over it.
+    std::vector<Stroke> designed;
+    if (design == "gallery") {
+      addGallery(designed, roomData);
+    } else if (isRecipe(design)) {
+      for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
+        addRecipe(designed, s, roomData.surfaces[s].traySize, design, s);
+    } else if (design != "none") {
+      throw std::runtime_error("--opt design= wants gallery, none, chevron, nonpareil, feather or swirl");
+    }
+    strokes.insert(strokes.begin(), designed.begin(), designed.end());
+    // --opt savestrokes=FILE writes the strokes as loaded (design included), e.g. for the
+    // Python reference.
+    if (args.options.count("savestrokes")) saveStrokes(args.options.at("savestrokes"), strokes);
+
+    std::uint32_t ground = design == "none" ? GROUND_DROPS : GROUND_STONE;
+    if (args.options.count("ground")) {
+      const std::string& g = args.options.at("ground");
+      if (g == "drops") ground = GROUND_DROPS;
+      else if (g == "stone") ground = GROUND_STONE;
+      else throw std::runtime_error("--opt ground= wants drops or stone");
+    }
     if (strokes.size() > MAX_STROKES)
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
@@ -220,60 +386,186 @@ int main(int argc, char** argv) {
     Pass     bakePass = createPass(dev, { { &atlas, Load::Keep } });
     Samplers samplers = createSamplers(dev);
     bindTexture(dev, descs.sets[0], 0, atlas.view, samplers.get(Filter::Aniso16, Wrap::Clamp));
+    for (std::uint32_t i = 0; i < 2; ++i) {
+      VkSampler nearest = samplers.get(Filter::Nearest, Wrap::Clamp);
+      bindTexture(dev, descs.sets[2 + i], 0, sceneColor.view, nearest);
+      bindTexture(dev, descs.sets[2 + i], 1, sceneWorld.view, nearest);
+      bindTexture(dev, descs.sets[2 + i], 2, history[1 - i].view, samplers.get(Filter::Bilinear, Wrap::Clamp));
+      bindTexture(dev, descs.sets[4 + i], 0, history[i].view, nearest);
+    }
 
+    // Bake tiles are instanced quads: the tile's atlas rect and where it is drawn (bake.vert).
+    struct BakeQuad {
+      glm::uvec4 rect;  // atlas texels x0, y0, x1, y1
+      glm::uvec4 slot;  // target texels x, y, and the target's width, height
+    };
     VertexLayout rectLayout{};
-    rectLayout.binding(0, sizeof(glm::uvec4), VK_VERTEX_INPUT_RATE_INSTANCE)
-              .attr(0, 0, VK_FORMAT_R32G32B32A32_UINT, 0);
+    rectLayout.binding(0, sizeof(BakeQuad), VK_VERTEX_INPUT_RATE_INSTANCE)
+              .attr(0, 0, VK_FORMAT_R32G32B32A32_UINT, 0)
+              .attr(1, 0, VK_FORMAT_R32G32B32A32_UINT, sizeof(glm::uvec4));
     Program   bakeProg   = createProgram(dev, bakePass, layout, "bake.vert", "bake.frag", rectLayout);
     BakeTiles tiles      = bakeTiles(atlasLayout);
-    Buffer    rectBuffer = createBuffer(dev, std::max<std::size_t>(tiles.dirty.size(), 1) * sizeof(glm::uvec4),
-                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 
-    std::uint32_t method = METHOD_DIRECT;
+    // The accum method's surface cache (shaders/accum.glsl): a small host-visible state buffer
+    // (settings, frame counter, an epoch per bake tile) and a device-local hash table. Each
+    // tile's epoch is bumped, with its neighbours', whenever the atlas changes there, which
+    // retires the cached cells in it.
+    auto optU = [&](const char* name, std::uint32_t fallback) {
+      return args.options.count(name) ? static_cast<std::uint32_t>(std::stoul(args.options.at(name))) : fallback;
+    };
+    auto optF = [&](const char* name, float fallback) {
+      return args.options.count(name) ? std::stof(args.options.at(name)) : fallback;
+    };
+    std::uint32_t accumSlotsLog2 = optU("accumslots", ACCUM_SLOTS_LOG2);
+    if (accumSlotsLog2 < 10 || accumSlotsLog2 > 26) throw std::runtime_error("--opt accumslots= wants 10..26 (log2 of the slots)");
+    std::uint32_t tileCount    = static_cast<std::uint32_t>(tiles.dirty.size());
+    Buffer        accumState   = createBuffer(dev, (ACCUM_HEADER + tileCount) * sizeof(std::uint32_t),
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer        accumSlots   = createDeviceBuffer(dev, VkDeviceSize(32) << accumSlotsLog2,
+                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto*         accumWords   = static_cast<std::uint32_t*>(accumState.mapped);
+    bool          accumCleared = false;  // the table is zeroed by the first frame
+    {
+      auto asWord = [](float f) { return std::bit_cast<std::uint32_t>(f); };
+      std::uint32_t header[ACCUM_HEADER] = {
+        0, (1u << accumSlotsLog2) - 1u, tiles.columns, tileCount, asWord(optF("accumcell", ACCUM_CELL)),
+        ACCUM_LEVELS, optU("accumcap", ACCUM_CAP), asWord(ACCUM_RATE_MAX),
+        asWord(optF("accumprior", ACCUM_PRIOR)), asWord(optF("accumbias", 0.0f)), 0, 0 };
+      std::memcpy(accumWords, header, sizeof(header));
+      std::fill(accumWords + ACCUM_HEADER, accumWords + ACCUM_HEADER + tileCount, 0u);
+    }
+    for (VkDescriptorSet set : descs.sets) {
+      bindStorage(dev, set, 2, accumState);
+      bindStorage(dev, set, 3, accumSlots);
+    }
+    // The fill rate: fixed with --opt accumrate=r, otherwise steered each frame so the room pass
+    // stays near --opt accumms (filling is what the rate buys; reading converged cells is cheap).
+    bool  accumFixed = args.options.count("accumrate") > 0;
+    float accumRate  = accumFixed ? optF("accumrate", ACCUM_RATE_MAX) : ACCUM_RATE_START;
+    float accumMs    = optF("accumms", ACCUM_MS);
+    auto bumpEpoch = [&](std::uint32_t tile) {
+      std::int64_t x = tile % tiles.columns, y = tile / tiles.columns;
+      for (std::int64_t dy = -1; dy <= 1; ++dy)
+        for (std::int64_t dx = -1; dx <= 1; ++dx)
+          if (x + dx >= 0 && x + dx < tiles.columns && y + dy >= 0 && y + dy < tiles.rows)
+            ++accumWords[ACCUM_HEADER + (y + dy) * tiles.columns + (x + dx)];
+    };
+
+    // Budgeted bake (--opt bakebudget=N tiles a frame; 0 bakes every tile at once). Moving the
+    // boundary forward from `baked` to `bakeTarget` re-bakes the union of the tiles the crossed
+    // strokes reach. Those tiles are baked at the new boundary into `staging`, N a frame,
+    // while the room keeps reading the old atlas, which stays consistent with `baked`. The
+    // frame the last one is done copies them all into the atlas and moves `baked`, so every
+    // frame is exact and each tile is baked once.
+    Texture       staging      = createRenderTexture(dev, STAGING_SIDE, STAGING_SIDE, VK_FORMAT_R8G8B8A8_SRGB, 1);
+    Pass          stagingPass  = createPass(dev, { { &staging, Load::Keep } });
+    Program       stageProg    = createProgram(dev, stagingPass, layout, "bake.vert", "bake.frag", rectLayout);
+    std::uint32_t stagingSlots = (STAGING_SIDE / BAKE_ALIGN) * (STAGING_SIDE / BAKE_ALIGN);
+    // The budget is time (--opt bakems=X, the default): each frame stages as many tiles as fit
+    // in X ms of bake pass, by the measured cost of a tile. --opt bakebudget=N stages a fixed N
+    // tiles a frame instead. Either at 0 turns the budget off: every tile in one frame.
+    bool          fixedTiles = args.options.count("bakebudget") > 0;
+    std::uint32_t tileBudget = fixedTiles ? std::stoul(args.options.at("bakebudget")) : 0;
+    float         bakeMs     = args.options.count("bakems") ? std::stof(args.options.at("bakems")) : BAKE_MS;
+    bool          budgeted   = fixedTiles ? tileBudget > 0 : bakeMs > 0.0f;
+    // A tile's cost is predicted by its weight: TILE_BASE plus the strokes a texel there walks
+    // (the mean list length of the stroke-grid cells under it). The bake time of frames that
+    // only staged tiles, over the weight they staged, gives the ms per unit of weight.
+    double unitMs      = UNIT_MS_GUESS;
+    double lastWeight  = 0.0;  // weight the last frame staged (0: none, or it baked into the atlas too)
+    auto budgetText = [&] {
+      std::ostringstream out;
+      if (!budgeted) out << "no budget";
+      else if (fixedTiles) out << tileBudget << " tiles a frame";
+      else out << std::setprecision(3) << bakeMs << " ms a frame, " << unitMs * 1000.0 << " us a unit of tile weight now";
+      return out.str();
+    };
+    struct BakeBatch {
+      bool                       active = false;
+      std::uint32_t              target = 0;  // the boundary the staged tiles are baked at
+      std::vector<std::uint32_t> tiles;       // atlas tile indices; tile i goes to staging slot i
+      std::size_t                next   = 0;  // tiles [0, next) are in staging
+      std::vector<double>        weight;      // per tile: its predicted cost (time budget)
+    } batch;
+    Buffer rectBuffer = createBuffer(dev, (tiles.dirty.size() + stagingSlots) * sizeof(BakeQuad),
+                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+
+    // A design is static, so its room starts hybrid: the design is baked at start-up and only
+    // new paint is drawn directly.
+    std::uint32_t method = design == "none" ? METHOD_DIRECT : METHOD_HYBRID;
     if (args.options.count("method")) {
       std::string name = args.options.at("method");
+      method           = 0;
       while (method < METHOD_COUNT && name != METHOD_NAMES[method]) ++method;
       if (method == METHOD_COUNT)
         throw std::runtime_error("--opt method= takes direct, baked, hybrid or select, not " + name);
     }
     std::uint32_t recent = args.options.count("recent") ? std::stoul(args.options.at("recent")) : HYBRID_RECENT;
     bool          rebakeAll  = args.options.count("rebake") && args.options.at("rebake") == "all";
-    std::uint32_t baked      = 0;  // strokes in the atlas once the pending tiles are baked
+    std::uint32_t baked      = 0;  // strokes in the atlas once the dirty tiles are baked
+    std::uint32_t bakeTarget = 0;  // where the budgeted bake is taking `baked`
     std::uint32_t lastTiles  = 0;  // tiles drawn by the last bake
+    std::uint32_t bakeRuns   = 0;  // frames that ran the bake pass, and the tiles they drew
+    std::uint64_t bakedTiles = 0;
+    std::uint32_t bakeFlips  = 0;  // budgeted moves of `baked` completed
+    bool          fullMips   = false;  // rebuild every mip level after a bake (the bakecheck reference)
+    auto stagingSlot = [](std::uint32_t i) {
+      std::uint32_t columns = STAGING_SIDE / BAKE_ALIGN;
+      return glm::uvec2(i % columns, i / columns) * BAKE_ALIGN;
+    };
     for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);  // base paint
 
     auto reach = [](const Stroke& s) { return MIXWELL_MASK_R_FACTOR * s.r + GRID_PAD; };
-    // Moves the bake boundary to `target`, marking the tiles of every stroke it crosses.
+    // Moves the bake boundary to `target` now: every tile the crossed strokes reach is marked
+    // and re-baked in the next frame, whatever the budget. A staged batch is dropped (its
+    // tiles are among the ones marked, or the strokes it baked are gone).
     auto setBaked = [&](std::uint32_t target) {
       target = std::min<std::uint32_t>(target, static_cast<std::uint32_t>(strokes.size()));
       for (std::uint32_t i = std::min(target, baked); i < std::max(target, baked); ++i)
         markStroke(atlasLayout, strokes[i], reach(strokes[i]), tiles);
-      baked = target;
+      baked      = target;
+      bakeTarget = target;
+      batch      = BakeBatch{};
     };
-    // Before a stroke leaves the list: if it is in the bake, the bake has to lose it.
+    // Asks for `baked` to reach `target`: forward moves go through the budget, others at once.
+    auto aimBake = [&](std::uint32_t target) {
+      target = std::min<std::uint32_t>(target, static_cast<std::uint32_t>(strokes.size()));
+      if (!budgeted || target < baked) setBaked(target);
+      else bakeTarget = target;
+    };
+    // Before a stroke leaves the list: if it is in the bake, the bake has to lose it, and a
+    // batch staged with it is stale.
     auto removing = [&](std::uint32_t index) {
+      if (batch.active && index < batch.target) batch = BakeBatch{};
+      bakeTarget = std::min(bakeTarget, index);
       if (index >= baked) return;
       for (std::uint32_t i = index; i < baked; ++i) markStroke(atlasLayout, strokes[i], reach(strokes[i]), tiles);
       baked = index;
     };
     // After the strokes change: baked shows everything; hybrid and select re-bake once more
     // than `recent` strokes are waiting; direct leaves the bake alone.
-    auto usesRecent = [&] { return method == METHOD_HYBRID || method == METHOD_SELECT; };
+    auto usesRecent = [&] { return method == METHOD_HYBRID || method == METHOD_SELECT || method == METHOD_ACCUM; };
     auto bakePolicy = [&] {
       auto count = static_cast<std::uint32_t>(strokes.size());
-      if (method == METHOD_BAKED) setBaked(count);
-      if (usesRecent() && count - baked > recent) setBaked(count);
+      if (method == METHOD_BAKED) aimBake(count);
+      if (usesRecent() && count - bakeTarget > recent) aimBake(count);
     };
+    // At start-up the bake is made whole at once.
     if (method == METHOD_BAKED) setBaked(static_cast<std::uint32_t>(strokes.size()));
     if (usesRecent())
       setBaked(static_cast<std::uint32_t>(strokes.size()) - std::min<std::uint32_t>(recent, strokes.size()));
 
     // Frames are submitted and waited for one at a time, so neither buffer is in use here.
-    auto uploadStrokes = [&] {
+    // Both are host-mapped: the writes below land straight in them.
+    LiveGrid      liveGrid{};
+    std::uint32_t shownCount = 0;  // strokes the header last said, live tail included
+    auto writeHeader = [&](std::uint32_t count) {
+      shownCount = count;
       StrokeHeader header{};
-      header.count     = static_cast<std::uint32_t>(strokes.size());
+      header.count     = count;
       header.baked     = baked;
       header.method    = method;
+      header.ground    = ground;
       header.atlasSize = glm::vec2(atlasLayout.width, atlasLayout.height);
       for (std::size_t s = 0; s < atlasLayout.regions.size(); ++s) {
         const BakeRegion& r    = atlasLayout.regions[s];
@@ -282,65 +574,317 @@ int main(int argc, char** argv) {
         header.bake[s].map     = glm::vec4(glm::vec2(tpm) / size, (glm::vec2(r.origin) - r.trayMin * tpm) / size);
         header.bake[s].covers  = glm::vec4(r.trayMin, r.trayMax);
       }
-      auto* bytes  = static_cast<std::uint8_t*>(strokeBuffer.mapped);
-      std::memcpy(bytes, &header, sizeof(header));
-      if (!strokes.empty())
-        std::memcpy(bytes + sizeof(header), strokes.data(), strokes.size() * sizeof(Stroke));
-
-      std::vector<std::uint32_t> grid = buildStrokeGrid(strokes, traySizes, cellSize, binning, &gridStats);
-      VkDeviceSize               need = grid.size() * sizeof(std::uint32_t);
+      std::memcpy(strokeBuffer.mapped, &header, sizeof(header));
+    };
+    // strokes[from..] and then `tail`, if any, in the slot after the last stroke.
+    auto writeStrokes = [&](std::size_t from, const Stroke* tail) {
+      auto* slots = reinterpret_cast<Stroke*>(static_cast<std::uint8_t*>(strokeBuffer.mapped) + sizeof(StrokeHeader));
+      if (from < strokes.size()) std::memcpy(slots + from, strokes.data() + from, (strokes.size() - from) * sizeof(Stroke));
+      if (tail != nullptr) slots[strokes.size()] = *tail;
+    };
+    // Copies the grid words changed since the last flush (all of them after a reset, or when
+    // the grid outgrows its buffer).
+    auto flushGrid = [&] {
+      VkDeviceSize need = liveGrid.words.size() * sizeof(std::uint32_t);
       if (need > gridBuffer.size) {
         vkDeviceWaitIdle(dev.device);
         destroyBuffer(dev, gridBuffer);
         gridBuffer = createBuffer(dev, std::max(need, 2 * gridBuffer.size), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         for (VkDescriptorSet set : descs.sets) bindStorage(dev, set, 1, gridBuffer);
+        liveGrid.full = true;
       }
-      std::memcpy(gridBuffer.mapped, grid.data(), need);
+      auto* dst = static_cast<std::uint32_t*>(gridBuffer.mapped);
+      if (liveGrid.full) std::memcpy(dst, liveGrid.words.data(), need);
+      else
+        for (std::uint32_t w : liveGrid.dirty) dst[w] = liveGrid.words[w];
+      liveGrid.dirty.clear();
+      liveGrid.full = false;
+    };
+    // Everything again: every stroke, and the grid rebuilt (and compacted) from them.
+    auto uploadStrokes = [&] {
+      writeHeader(static_cast<std::uint32_t>(strokes.size()));
+      writeStrokes(0, nullptr);
+      resetLiveGrid(liveGrid, strokes, traySizes, cellSize, binning, &gridStats);
+      flushGrid();
     };
     uploadStrokes();
 
+    // Live painting (src/utils/Painter.h), shared by the window and the headless --opt paint=1
+    // benchmark. Only what changed is written: the header, the new strokes, the live tail
+    // (the newest stroke, never in `strokes`, so never baked and always recent), and the
+    // grid cells they reach.
+    PaintSettings paintSettings{};
+    paintSettings.radius    = TINE_RADIUS;
+    paintSettings.minStroke = MIN_STROKE;
+    paintSettings.segment   = args.options.count("seglen") ? std::stof(args.options.at("seglen")) : SEGMENT_LEN;
+    if (!(paintSettings.segment > 0.0f)) throw std::runtime_error("--opt seglen= must be > 0");
+    Painter painter{};
+    bool    hadTail = false;  // the grid and the buffer hold lastTail at index strokes.size()
+    Stroke  lastTail{};
+    bool    warnedFull = false;
+    auto applyPaint = [&](const BrushSample& brush) {
+      PaintStep   step    = paint(painter, brush, paintSettings);
+      std::size_t before  = strokes.size();
+      for (const Stroke& s : step.committed) {
+        if (strokes.size() >= MAX_STROKES) {
+          if (!warnedFull) std::cout << label("paint") << "stroke buffer full (" << MAX_STROKES << "), dropping" << std::endl;
+          warnedFull = true;
+          break;
+        }
+        strokes.push_back(s);
+      }
+      bool changed = strokes.size() > before;
+      if (changed) bakePolicy();
+      step.hasTail   = step.hasTail && strokes.size() < MAX_STROKES;  // the tail needs a free slot too
+      bool tailMoved = step.hasTail != hadTail ||
+                       (step.hasTail && (step.tail.a != lastTail.a || step.tail.b != lastTail.b));
+      if (changed || tailMoved) {
+        if (hadTail) popLiveGrid(liveGrid, lastTail, static_cast<std::uint32_t>(before));
+        for (std::size_t i = before; i < strokes.size(); ++i)
+          pushLiveGrid(liveGrid, strokes[i], static_cast<std::uint32_t>(i));
+        if (step.hasTail) pushLiveGrid(liveGrid, step.tail, static_cast<std::uint32_t>(strokes.size()));
+        writeHeader(static_cast<std::uint32_t>(strokes.size() + (step.hasTail ? 1 : 0)));
+        writeStrokes(before, step.hasTail ? &step.tail : nullptr);
+        flushGrid();
+      }
+      hadTail  = step.hasTail;
+      lastTail = step.tail;
+      return step;
+    };
+
+    // A bake tile's predicted cost (see unitMs): TILE_BASE plus the mean stroke-list length of
+    // the stroke-grid cells under it.
+    auto tileWeight = [&](std::uint32_t tile) {
+      std::uint32_t s = tileSurface(atlasLayout, tiles, tile);
+      if (s >= traySizes.size() || liveGrid.words.empty() || liveGrid.words[0] == 0u) return TILE_BASE;
+      const BakeRegion&    r    = atlasLayout.regions[s];
+      glm::uvec4           rect = tileRect(tiles, tile);
+      float                tpm  = atlasLayout.texelsPerMetre;
+      glm::vec2            lo   = (glm::vec2(rect.x, rect.y) - glm::vec2(r.origin)) / tpm + r.trayMin;
+      glm::vec2            hi   = (glm::vec2(rect.z, rect.w) - glm::vec2(r.origin)) / tpm + r.trayMin;
+      const std::uint32_t* g    = &liveGrid.words[4 + 4 * s];
+      float                inv  = std::bit_cast<float>(g[3]);
+      auto cell = [&](float m, std::uint32_t dim) {
+        return static_cast<std::uint32_t>(std::clamp(std::floor(m * inv), 0.0f, static_cast<float>(dim - 1)));
+      };
+      std::uint32_t x0 = cell(lo.x, g[0]), x1 = cell(std::nextafter(hi.x, lo.x), g[0]);
+      std::uint32_t y0 = cell(lo.y, g[1]), y1 = cell(std::nextafter(hi.y, lo.y), g[1]);
+      double sum = 0.0;
+      for (std::uint32_t y = y0; y <= y1; ++y)
+        for (std::uint32_t x = x0; x <= x1; ++x)
+          sum += liveGrid.words[GRID_DATA_WORD + 2 * (g[2] + y * g[0] + x) + 1];
+      return TILE_BASE + sum / static_cast<double>((x1 - x0 + 1) * (y1 - y0 + 1));
+    };
+
     // Every pass gets a GPU timestamp pair; "frame" spans all of them.
     PassTimer timer  = createPassTimer(dev, TIMED_PASSES);
-    auto      record = [&](VkCommandBuffer cmd, const Params&) {
+    auto      record = [&](VkCommandBuffer cmd, const Params& live) {
+      // Learn the cost of a unit of weight from the last frame, if it only staged tiles and
+      // has been read. Rising faster than falling errs towards staying inside the budget.
+      if (lastWeight > 0.0) {
+        double ms = lastPassMs(timer, "bake");
+        if (ms > 0.0) {
+          double sample = ms / lastWeight;
+          unitMs        = sample > unitMs ? 0.3 * unitMs + 0.7 * sample : 0.7 * unitMs + 0.3 * sample;
+        }
+      }
+      lastWeight = 0.0;
+      // The accum fill rate, steered by the last frame's room pass (read before the reset).
+      if (!accumFixed && method == METHOD_ACCUM) {
+        double ms = lastPassMs(timer, "room");
+        // Over the target: cut in proportion (at most to 0.3x); under it: grow 10% a frame.
+        if (ms > 0.0)
+          accumRate = std::clamp(accumRate * static_cast<float>(std::clamp(accumMs / ms, 0.3, 1.1)), ACCUM_RATE_MIN,
+                                 ACCUM_RATE_MAX);
+      }
       resetPassTimer(cmd, timer);
       std::uint32_t frame = beginTimed(cmd, timer, "frame");
 
       if (rebakeAll)
         for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
-      if (std::find(tiles.dirty.begin(), tiles.dirty.end(), true) != tiles.dirty.end()) {
-        std::uint32_t t = beginTimed(cmd, timer, "bake");
-        beginPass(cmd, bakePass);
-        bindProgram(cmd, bakeProg, descs.sets[1]);
-        VkDeviceSize zero = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &rectBuffer.handle, &zero);
-        auto*         rects = static_cast<glm::uvec4*>(rectBuffer.mapped);
-        std::uint32_t drawn = 0;
-        for (std::uint32_t s = 0; s < traySizes.size(); ++s) {
-          std::vector<glm::uvec4> mine = dirtyRects(atlasLayout, tiles, s);
-          if (mine.empty()) continue;
-          std::copy(mine.begin(), mine.end(), rects + drawn);
-          vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                             sizeof(s), &s);
-          vkCmdDraw(cmd, 6, static_cast<std::uint32_t>(mine.size()), 0, drawn);
-          drawn += static_cast<std::uint32_t>(mine.size());
+
+      // A budgeted move of the boundary starts once the last one has landed.
+      bool movedBaked = false;
+      if (!batch.active && bakeTarget > baked) {
+        BakeTiles reached = bakeTiles(atlasLayout);
+        for (std::uint32_t i = baked; i < bakeTarget; ++i) markStroke(atlasLayout, strokes[i], reach(strokes[i]), reached);
+        std::vector<std::uint32_t> list;
+        for (std::uint32_t t = 0; t < reached.dirty.size(); ++t)
+          if (reached.dirty[t]) list.push_back(t);  // a dirty one too: it is baked below at the old boundary
+        if (list.size() > stagingSlots) {
+          setBaked(bakeTarget);  // too many to stage: every tile this frame
+        } else if (list.empty()) {
+          baked = bakeTarget;
+        } else {
+          // Grouped by surface, so each surface's quads are one draw.
+          std::stable_sort(list.begin(), list.end(), [&](std::uint32_t a, std::uint32_t b) {
+            return tileSurface(atlasLayout, tiles, a) < tileSurface(atlasLayout, tiles, b);
+          });
+          batch = BakeBatch{ true, bakeTarget, std::move(list), 0, {} };
+          for (std::uint32_t tile : batch.tiles) batch.weight.push_back(tileWeight(tile));
         }
-        endPass(cmd);
-        generateMips(cmd, atlas);
-        endTimed(cmd, timer, t);
-        std::fill(tiles.dirty.begin(), tiles.dirty.end(), false);
-        lastTiles = drawn;
+        movedBaked = !batch.active;
       }
 
-      beginPass(cmd, pass);
+      // Draws quads[first, first + count) with bakeTo, one draw per run of one surface.
+      auto drawQuads = [&](const std::vector<std::uint32_t>& surfaceOf, std::uint32_t first,
+                           std::uint32_t bakeTo) {
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &rectBuffer.handle, &zero);
+        for (std::size_t i = 0; i < surfaceOf.size();) {
+          std::size_t j = i;
+          while (j < surfaceOf.size() && surfaceOf[j] == surfaceOf[i]) ++j;
+          std::uint32_t push[2] = { surfaceOf[i], bakeTo };
+          vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                             sizeof(push), push);
+          vkCmdDraw(cmd, 6, static_cast<std::uint32_t>(j - i), 0, first + static_cast<std::uint32_t>(i));
+          i = j;
+        }
+      };
+      auto*                   quads     = static_cast<BakeQuad*>(rectBuffer.mapped);
+      std::uint32_t           drawn     = 0;
+      std::vector<glm::uvec4> mipRects;  // level-0 texels that changed this frame
+      bool                    anyBake   = false;
+      std::uint32_t           t         = 0;
 
-      std::uint32_t t = beginTimed(cmd, timer, "room");
-      bindProgram(cmd, roomProg, descs.set);
+      // Tiles marked for the current boundary: straight into the atlas.
+      if (std::find(tiles.dirty.begin(), tiles.dirty.end(), true) != tiles.dirty.end()) {
+        anyBake = true;
+        t       = beginTimed(cmd, timer, "bake");
+        std::vector<std::uint32_t> surfaceOf;
+        for (std::uint32_t s = 0; s < traySizes.size(); ++s)
+          for (const glm::uvec4& r : dirtyRects(atlasLayout, tiles, s)) {
+            quads[drawn++] = { r, glm::uvec4(r.x, r.y, atlasLayout.width, atlasLayout.height) };
+            surfaceOf.push_back(s);
+            mipRects.push_back(r);
+          }
+        beginPass(cmd, bakePass);
+        bindProgram(cmd, bakeProg, descs.sets[1]);
+        drawQuads(surfaceOf, 0, baked);
+        endPass(cmd);
+        for (std::uint32_t tile = 0; tile < tiles.dirty.size(); ++tile)
+          if (tiles.dirty[tile]) bumpEpoch(tile);
+        std::fill(tiles.dirty.begin(), tiles.dirty.end(), false);
+      }
+
+      // The batch's next tiles: into staging, baked at the batch's boundary.
+      if (batch.active && batch.next < batch.tiles.size()) {
+        if (!anyBake) t = beginTimed(cmd, timer, "bake");
+        anyBake = true;
+        // This frame's slice: a fixed count, or the tiles whose predicted cost fits the time.
+        std::size_t upTo   = batch.tiles.size();
+        double      weight = 0.0;
+        if (budgeted && fixedTiles) upTo = std::min(upTo, batch.next + tileBudget);
+        if (budgeted && !fixedTiles) {
+          double room = bakeMs / unitMs;
+          upTo        = batch.next;
+          while (upTo < batch.tiles.size() && (upTo == batch.next || weight + batch.weight[upTo] <= room))
+            weight += batch.weight[upTo++];
+        }
+        std::uint32_t              first = drawn;
+        std::vector<std::uint32_t> surfaceOf;
+        for (std::size_t i = batch.next; i < upTo; ++i) {
+          glm::uvec4 r    = tileRect(tiles, batch.tiles[i]);
+          glm::uvec2 slot = stagingSlot(static_cast<std::uint32_t>(i));
+          quads[drawn++]  = { r, glm::uvec4(slot, STAGING_SIDE, STAGING_SIDE) };
+          surfaceOf.push_back(tileSurface(atlasLayout, tiles, batch.tiles[i]));
+        }
+        beginPass(cmd, stagingPass);
+        bindProgram(cmd, stageProg, descs.sets[1]);
+        drawQuads(surfaceOf, first, batch.target);
+        endPass(cmd);
+        if (weight == 0.0)
+          for (std::size_t i = batch.next; i < upTo; ++i) weight += batch.weight[i];
+        lastWeight = first > 0 ? 0.0 : weight;  // atlas tiles shared the timing: not a clean sample
+        batch.next = upTo;
+      }
+      if (anyBake) {
+        endTimed(cmd, timer, t);
+        lastTiles = drawn;
+        ++bakeRuns;
+        bakedTiles += drawn;
+      }
+
+      // The batch is complete: into the atlas in one go, and the boundary moves with it.
+      if (batch.active && batch.next == batch.tiles.size()) {
+        t = beginTimed(cmd, timer, "copy");
+        std::vector<TexelCopy> copies;
+        for (std::size_t i = 0; i < batch.tiles.size(); ++i) {
+          glm::uvec4 r = tileRect(tiles, batch.tiles[i]);
+          copies.push_back({ stagingSlot(static_cast<std::uint32_t>(i)), glm::uvec2(r.x, r.y), glm::uvec2(BAKE_ALIGN) });
+          mipRects.push_back(r);
+        }
+        copyTexels(cmd, staging, atlas, copies);
+        endTimed(cmd, timer, t);
+        for (std::uint32_t tile : batch.tiles) bumpEpoch(tile);
+        baked      = batch.target;
+        batch      = BakeBatch{};
+        movedBaked = true;
+        ++bakeFlips;
+      }
+      if (movedBaked) writeHeader(shownCount);
+
+      if (!mipRects.empty()) {
+        t = beginTimed(cmd, timer, "mips");
+        if (fullMips) generateMips(cmd, atlas);
+        else generateMipsIn(cmd, atlas, mipRects);
+        endTimed(cmd, timer, t);
+      }
+
+      // The surface cache: zeroed once, and this frame's room pass sees the last one's writes.
+      ++accumWords[0];
+      accumWords[7] = std::bit_cast<std::uint32_t>(accumRate);
+      if (!accumCleared) {
+        vkCmdFillBuffer(cmd, accumSlots.handle, 0, VK_WHOLE_SIZE, 0u);
+        accumCleared = true;
+      }
+      {
+        VkMemoryBarrier barrier{};
+        barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+      }
+
+      // TAA: this frame's camera with a sub-pixel jitter (R2 sequence), the last frame's
+      // unjittered camera for reprojection, and the blend weight (0 on the first frame).
+      std::uint32_t cur = taaFrame % 2;
+      if (taa) {
+        Params    p = live;
+        glm::vec2 r = glm::fract(glm::vec2(0.5f) + float(taaFrame % 1024) * glm::vec2(0.7548777f, 0.5698403f));
+        glm::vec2 o = r - 0.5f;  // pixels
+        p.proj[2][0] -= 2.0f * o.x / width;
+        p.proj[2][1] -= 2.0f * o.y / height;
+        p.prevViewProj = prevViewProj;
+        p.taa          = glm::vec4(taaFrame == 0 ? 0.0f : taaAlpha, taaClamp ? 1.0f : 0.0f, o);
+        uploadBuffer(uniform, &p, sizeof(Params));
+        prevViewProj = live.proj * live.view;
+        ++taaFrame;
+      }
+
+      beginPass(cmd, taa ? scenePass : pass);
+      t = beginTimed(cmd, timer, "room");
+      bindProgram(cmd, taa ? roomTaaProg : roomProg, descs.set);
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(s), &s);
         drawMeshRange(cmd, room, roomData.surfaces[s].firstIndex, roomData.surfaces[s].indexCount);
       }
       endTimed(cmd, timer, t);
+
+      if (taa) {
+        endPass(cmd);
+        t = beginTimed(cmd, timer, "taa");
+        beginPass(cmd, taaPass[cur]);
+        bindProgram(cmd, taaProg, descs.sets[2 + cur]);
+        drawFullscreen(cmd);
+        endPass(cmd);
+        beginPass(cmd, pass);
+        bindProgram(cmd, presentProg, descs.sets[4 + cur]);
+        drawFullscreen(cmd);
+        endTimed(cmd, timer, t);
+      }
 
       t = beginTimed(cmd, timer, "overlay");
       bindProgram(cmd, crossProg, descs.set);
@@ -385,33 +929,158 @@ int main(int argc, char** argv) {
                 << watch.ms() / 1000.0 << " s" << std::endl;
     }
 
-    // --opt bakecheck=1: move the bake boundary over the strokes not yet baked, re-baking only
-    // their tiles, then re-bake everything, and compare the two atlases byte for byte.
+    // --opt bakecheck=1: move the bake boundary over the strokes not yet baked the way painting
+    // does (through the budget, so over several frames, re-baking only the tiles those strokes
+    // reach, with mips rebuilt under them only), then re-bake everything with every mip level
+    // rebuilt, and compare the two atlases byte for byte at every level.
     if (args.options.count("bakecheck")) {
-      std::uint32_t from = baked;
-      setBaked(static_cast<std::uint32_t>(strokes.size()));
+      std::uint32_t from      = baked;
+      std::uint64_t tilesFrom = bakedTiles;
+      aimBake(static_cast<std::uint32_t>(strokes.size()));
       uploadStrokes();
-      renderOnce(dev, target, uniform, params, record);
-      std::uint32_t             partial = lastTiles;
-      std::vector<std::uint8_t> stepped = readTextureBytes(dev, atlas, 0);
+      std::uint32_t frames = 0;
+      do {
+        renderOnce(dev, target, uniform, params, record);
+        ++frames;
+      } while ((baked < bakeTarget || batch.active) && frames < 100000);
+      std::uint64_t partial = bakedTiles - tilesFrom;
+      std::vector<std::vector<std::uint8_t>> stepped;
+      for (std::uint32_t l = 0; l < atlas.levels; ++l) stepped.push_back(readTextureBytes(dev, atlas, l));
+
       for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
+      fullMips = true;
       renderOnce(dev, target, uniform, params, record);
-      std::vector<std::uint8_t> full = readTextureBytes(dev, atlas, 0);
-      std::size_t               differ = 0;
-      for (std::size_t i = 0; i < full.size(); ++i) differ += full[i] != stepped[i];
-      std::cout << label("bake check") << "baked " << from << " -> " << baked << " re-baked "
-                << partial << " of " << lastTiles << " tiles; " << differ
-                << " atlas bytes differ from a full bake " << (differ ? "FAIL" : "PASS") << std::endl;
+      fullMips = false;
+      std::size_t differ = 0, differLevels = 0;
+      for (std::uint32_t l = 0; l < atlas.levels; ++l) {
+        std::vector<std::uint8_t> full = readTextureBytes(dev, atlas, l);
+        std::size_t               here = 0;
+        for (std::size_t i = 0; i < full.size(); ++i) here += full[i] != stepped[l][i];
+        differ += here;
+        differLevels += here != 0;
+      }
+      std::cout << label("bake check") << "baked " << from << " -> " << baked << " in " << frames
+                << (frames == 1 ? " frame" : " frames") << " (" << budgetText() << "), re-baked "
+                << partial << " of " << lastTiles << " tiles; " << differ << " bytes in " << differLevels
+                << " of " << atlas.levels << " levels differ from a full bake " << (differ ? "FAIL" : "PASS")
+                << std::endl;
     }
     timePass(dev, WARMUP_FRAMES, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
     timer.history.clear();
     timer.historyNames.clear();
     timer.pending = false;
     std::uint32_t timedFrames = args.options.count("frames") ? std::stoul(args.options.at("frames")) : TIMED_FRAMES;
+    // --opt paint=1: the timed frames paint a live curve, a Lissajous figure in the tray of
+    // the surface under the crosshair, starting there and moving PAINT_SPEED (--opt
+    // paintspeed=) metres a frame, released on the last frame. It times live painting: the
+    // CPU stroke update (commit, bake policy, upload, grid rebuild) and every GPU pass.
+    // --opt walk=1: the timed frames follow the scripted walk once (walkPose, t from 0 to 1).
+    // With paint=1 as well, the brush is held down and paints wherever the crosshair falls,
+    // the way a player paints while moving, instead of the Lissajous figure.
+    // --opt csv=FILE writes one row a timed frame: each pass's ms, the CPU stroke update and
+    // the bake state. Strokes painted in the timed frames record how many frames each took to
+    // reach the bake (the latency line).
+    bool paintBench = args.options.count("paint") && args.options.at("paint") != "0";
+    bool walk       = args.options.count("walk") && args.options.at("walk") != "0";
+    // --opt walkend=t: the timed frames walk only [0, t) of the path, and --save gets the frame
+    // at t after them, as a player arriving there would see it (accumulated history included).
+    float walkEnd   = args.options.count("walkend") ? std::stof(args.options.at("walkend")) : 1.0f;
+    if (paintBench && !walk && startAim.w < AIM_HIT) throw std::runtime_error("--opt paint=1: the crosshair is not on a surface");
+    float               paintSpeed = args.options.count("paintspeed") ? std::stof(args.options.at("paintspeed")) : PAINT_SPEED;
+    std::size_t         paintFrom  = strokes.size();
+    std::uint32_t       runsFrom   = bakeRuns;
+    std::uint64_t       tilesFrom  = bakedTiles;
+    std::uint32_t       flipsFrom  = bakeFlips;
+    std::size_t         maxDirect  = 0;  // most strokes past the bake boundary in a frame
+    std::vector<double> updateMs;
+    float               lissT      = 0.0f;
+    auto lissajous = [&](float t) {
+      return glm::vec2(startAim) + PAINT_SIZE * glm::vec2(std::sin(3.0f * t), std::sin(4.0f * t));
+    };
+    std::ofstream csv;
+    const char*   CSV_PASSES[] = { "frame", "bake", "copy", "mips", "room", "overlay" };
+    if (args.options.count("csv")) {
+      std::filesystem::path path(args.options.at("csv"));
+      if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+      csv.open(path);
+      if (!csv) throw std::runtime_error("could not write " + path.string());
+      csv << "i";
+      for (const char* name : CSV_PASSES) csv << ',' << name << "_ms";
+      csv << ",cpu_update_ms,strokes,baked,direct\n";
+    }
+    std::vector<int>    commitFrame(strokes.size(), -1);  // timed frame each painted stroke was committed in
+    std::size_t         latNext = paintFrom;              // next stroke whose bake latency is pending
+    std::vector<double> latency;                          // frames from commit to baked
+    bool                walkHit = false;
+    glm::vec4           walkAim(0.0f);
+    glm::vec3           walkWorld(0.0f);
     for (std::uint32_t i = 0; i < timedFrames; ++i) {
+      double update = 0.0;
+      if (walk) {
+        WalkKey pose = walkPose(walkEnd * static_cast<float>(i) / static_cast<float>(timedFrames));
+        cam          = FlyCamera::looking(pose.eye, pose.look);
+        params.eye   = glm::vec4(cam.eye(), 1.0f);
+        params.view  = cam.view();
+        // timePass doesn't upload params (renderOnce does); the last frame has finished.
+        uploadBuffer(uniform, &params, sizeof(Params));
+      }
+      if (paintBench && walk) {
+        glm::vec3   world(0.0f);
+        glm::vec4   aim = aimAt(roomData, cam, &world);
+        BrushSample brush{};
+        brush.down    = i + 1 < timedFrames;
+        brush.hit     = aim.w == AIM_HIT;
+        brush.surface = static_cast<std::uint32_t>(aim.z);
+        brush.uv      = glm::vec2(aim);
+        brush.jumped  = brush.hit && walkHit && aim.z == walkAim.z &&
+                        glm::length(brush.uv - glm::vec2(walkAim)) > 2.0f * glm::length(world - walkWorld) + 0.02f;
+        walkHit   = brush.hit;
+        walkAim   = aim;
+        walkWorld = world;
+        Stopwatch watch;
+        applyPaint(brush);
+        update = watch.ms();
+      } else if (paintBench) {
+        // Advance by arc length in small steps, so the brush moves at a steady speed.
+        for (float left = i ? paintSpeed : 0.0f; left > 0.0f;) {
+          glm::vec2 d     = PAINT_SIZE * glm::vec2(3.0f * std::cos(3.0f * lissT), 4.0f * std::cos(4.0f * lissT));
+          float     piece = std::min(left, 0.002f);
+          lissT += piece / std::max(glm::length(d), 1e-3f);
+          left  -= piece;
+        }
+        BrushSample brush{};
+        brush.down    = i + 1 < timedFrames;
+        brush.hit     = true;
+        brush.surface = static_cast<std::uint32_t>(startAim.z);
+        brush.uv      = lissajous(lissT);
+        Stopwatch watch;
+        applyPaint(brush);
+        update = watch.ms();
+      }
+      if (paintBench) {
+        updateMs.push_back(update);
+        maxDirect = std::max<std::size_t>(maxDirect, strokes.size() - baked);
+        commitFrame.resize(strokes.size(), static_cast<int>(i));
+      }
       timePass(dev, 0, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
       readPassTimer(dev, timer);
+      for (; latNext < std::min<std::size_t>(baked, commitFrame.size()); ++latNext)
+        latency.push_back(static_cast<double>(i) - commitFrame[latNext]);
+      if (csv.is_open()) {
+        csv << i;
+        for (const char* name : CSV_PASSES) csv << ',' << std::max(0.0, lastPassMs(timer, name));
+        csv << ',' << update << ',' << strokes.size() << ',' << baked << ',' << strokes.size() - baked << '\n';
+      }
     }
+    // After the timed frames: the painted result, what the accum cache or TAA has converged
+    // to, or the walk's end pose.
+    if (walk) {
+      WalkKey pose = walkPose(walkEnd);
+      cam          = FlyCamera::looking(pose.eye, pose.look);
+      params.eye   = glm::vec4(cam.eye(), 1.0f);
+      params.view  = cam.view();
+    }
+    if (walk || paintBench || method == METHOD_ACCUM || taa) rgba = renderOnce(dev, target, uniform, params, record);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
@@ -438,6 +1107,41 @@ int main(int argc, char** argv) {
               << "\n" << std::setprecision(3);
     std::cout << label("resolution") << width << "x" << height << ", vsync off (offscreen)\n";
     printPassTable(timer);
+    if (walk) std::cout << label("walk") << "the scripted walk once over " << timedFrames << " frames\n";
+    // Frames from commit to baked over the painted strokes that reached the bake.
+    auto latencyText = [&] {
+      std::vector<double> l = latency;
+      std::sort(l.begin(), l.end());
+      std::ostringstream out;
+      std::size_t        pending = commitFrame.size() > paintFrom ? commitFrame.size() - paintFrom - l.size() : 0;
+      if (l.empty()) out << "no painted stroke reached the bake";
+      else
+        out << l.size() << " strokes baked after median " << int(l[l.size() / 2]) << " frames, p95 "
+            << int(l[std::min(l.size() - 1, l.size() * 95 / 100)]) << ", max " << int(l.back());
+      out << "; " << pending << " still direct at the end";
+      return out.str();
+    };
+    if (paintBench) {
+      std::vector<double> sorted = updateMs;
+      std::sort(sorted.begin(), sorted.end());
+      auto at = [&](double q) { return sorted.empty() ? 0.0 : sorted[std::min(sorted.size() - 1, std::size_t(q * sorted.size()))]; };
+      std::cout << label("paint") << strokes.size() - paintFrom << " segments over " << timedFrames
+                << " frames (" << (walk ? std::string("brush at the crosshair along the walk")
+                                         : std::to_string(paintSpeed * 100.0f) + " cm a frame")
+                << ", " << paintSettings.segment * 100.0f
+                << " cm segments), " << strokes.size() << " strokes in all\n"
+                << indent() << "cpu stroke update  median " << at(0.5) << " ms, p99 " << at(0.99)
+                << " ms, max " << (sorted.empty() ? 0.0 : sorted.back()) << " ms\n"
+                << indent() << "bake ran in " << bakeRuns - runsFrom << " frames, "
+                << bakedTiles - tilesFrom << " tiles in all, " << bakeFlips - flipsFrom
+                << " budgeted batches landed (" << budgetText() << ")\n"
+                << indent() << "at most " << maxDirect << " strokes past the bake boundary\n"
+                << indent() << "latency: " << latencyText() << "\n"
+                << indent() << "grid check: in-place grid "
+                << (sameGridLists(liveGrid.words, buildStrokeGrid(strokes, traySizes, cellSize, binning))
+                      ? "matches a full rebuild PASS" : "differs from a full rebuild FAIL")
+                << std::endl;
+    }
 
     if (!args.save.empty()) {
       writePng(args.save, rgba, target.width, target.height);
@@ -449,20 +1153,28 @@ int main(int argc, char** argv) {
 
       FrameHooks hooks{};
       hooks.record    = record;
-      hooks.shaders   = { "room.vert", "room.frag", "crosshair.frag", "bake.vert", "bake.frag" };
+      hooks.shaders   = { "room.vert", "room.frag", "room_taa.frag", "crosshair.frag", "bake.vert", "bake.frag",
+                          "taa.frag", "present.frag" };
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
-                        "left-drag on a surface adds a stroke; Backspace undoes, Delete clears,\n"
+                        "hold the left button and move: paints a curve live, segment by segment;\n"
+                        "Backspace undoes the last curve, Delete clears,\n"
                         "F5 saves them to report/strokes.txt\n"
                         "F3 shows the aim ring, the drag and the strokes\n"
-                        "M cycles direct / baked / hybrid / select, B bakes every stroke now";
+                        "M cycles direct / baked / hybrid / select / accum, B bakes every stroke now";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
+        reloadProgram(dev, roomTaaProg);
+        reloadProgram(dev, taaProg);
+        reloadProgram(dev, presentProg);
         reloadProgram(dev, crossProg);
         reloadProgram(dev, bakeProg);
-        // The marbling code may have changed: bake everything again.
+        reloadProgram(dev, stageProg);
+        // The marbling code may have changed: bake everything again, and drop a batch staged
+        // with the old code (the next frame stages it again).
         for (std::uint32_t s = 0; s < traySizes.size(); ++s) markSurface(atlasLayout, s, tiles);
+        batch = BakeBatch{};
       };
 
       hooks.onKey = [&](int key, Params&) {
@@ -480,14 +1192,21 @@ int main(int argc, char** argv) {
           uploadStrokes();
           std::cout << label("bake") << baked << " strokes" << std::endl;
         } else if (key == GLFW_KEY_BACKSPACE && !strokes.empty()) {
-          removing(static_cast<std::uint32_t>(strokes.size() - 1));
-          strokes.pop_back();
+          // A curve is many chained segments: undo all of it. Mid-drag, the curve ends here
+          // and a new one starts on the next frame.
+          std::size_t from = lastCurveStart(strokes);
+          removing(static_cast<std::uint32_t>(from));
+          std::size_t gone = strokes.size() - from;
+          strokes.resize(from);
+          painter.active = false;
           bakePolicy();
           uploadStrokes();
-          std::cout << label("undo") << strokes.size() << " strokes left" << std::endl;
+          std::cout << label("undo") << gone << (gone == 1 ? " stroke, " : " segments, ") << strokes.size()
+                    << " strokes left" << std::endl;
         } else if (key == GLFW_KEY_DELETE) {
           removing(0);
           strokes.clear();
+          painter.active = false;
           uploadStrokes();
           std::cout << label("cleared") << "all strokes" << std::endl;
         } else if (key == GLFW_KEY_F5) {
@@ -495,13 +1214,18 @@ int main(int argc, char** argv) {
           saveStrokes(path, strokes);
           std::cout << label("saved") << strokes.size() << " strokes to " << path << std::endl;
         }
+        hadTail = false;  // any upload above dropped the live tail: send it again next frame
       };
 
-      // Left button: press starts a drag at the aimed point; release on the same surface
-      // turns it into a segment stroke (a tine dragged from a to b).
-      bool      wasDown  = false;
-      bool      dragging = false;
-      Stopwatch sinceTitle;
+      // Left button held: the painter turns the crosshair's path into a live curve.
+      // A jump in tray uv much larger than the move in the world is a seam (the sphere net's
+      // outer edges, a cylinder's u seam): the curve ends there and a new one starts.
+      bool        wasActive  = false;
+      std::size_t curveFrom  = 0;
+      bool        prevHit    = false;
+      glm::vec4   prevAim(0.0f);
+      glm::vec3   prevWorld(0.0f);
+      Stopwatch   sinceTitle;
       hooks.onFrame = [&](Params& live) {
         // runWindow waits for each frame's submit, so last frame's timestamps are ready.
         readPassTimer(dev, timer);
@@ -510,43 +1234,34 @@ int main(int argc, char** argv) {
           glfwSetWindowTitle(handle, passTitle(timer).c_str());
         }
 
-        bool      down = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-        glm::vec4 aim  = aimAt(roomData, cam);
-        bool      hit  = aim.w == AIM_HIT;
+        glm::vec3 world(0.0f);
+        glm::vec4 aim = aimAt(roomData, cam, &world);
+        BrushSample brush{};
+        brush.down    = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        brush.hit     = aim.w == AIM_HIT;
+        brush.surface = static_cast<std::uint32_t>(aim.z);
+        brush.uv      = glm::vec2(aim);
+        brush.jumped  = brush.hit && prevHit && aim.z == prevAim.z &&
+                        glm::length(brush.uv - glm::vec2(prevAim)) > 2.0f * glm::length(world - prevWorld) + 0.02f;
+        prevHit   = brush.hit;
+        prevAim   = aim;
+        prevWorld = world;
 
-        if (down && !wasDown && hit) {
-          dragging      = true;
-          live.dragFrom = glm::vec4(aim.x, aim.y, aim.z, 0.0f);
+        PaintStep step = applyPaint(brush);
+        if (step.ended && wasActive) {
+          std::size_t made = strokes.size() >= curveFrom ? strokes.size() - curveFrom : 0;
+          if (made > 0)
+            std::cout << label("curve") << roomData.surfaces[strokes.back().surface].name << ": " << made
+                      << (made == 1 ? " segment, " : " segments, ") << strokes.size() << " strokes in all"
+                      << std::endl;
         }
-        if (!down && dragging) {
-          dragging = false;
-          Stroke stroke{};
-          stroke.a       = glm::vec2(live.dragFrom);
-          stroke.b       = glm::vec2(aim);
-          stroke.r       = TINE_RADIUS;
-          stroke.surface = static_cast<std::uint32_t>(live.dragFrom.z);
-          stroke.brush   = BRUSH_SEGMENT;
-          float length   = glm::length(stroke.b - stroke.a);
-          std::cout << label("stroke") << roomData.surfaces[stroke.surface].name << " from ("
-                    << stroke.a.x << ", " << stroke.a.y << ")";
-          if (!hit || aim.z != live.dragFrom.z) {
-            std::cout << ": released off that surface, dropped";
-          } else if (length < MIN_STROKE) {
-            std::cout << ": too short, dropped";
-          } else if (strokes.size() >= MAX_STROKES) {
-            std::cout << ": buffer full (" << MAX_STROKES << "), dropped";
-          } else {
-            strokes.push_back(stroke);
-            bakePolicy();
-            uploadStrokes();
-            std::cout << " to (" << stroke.b.x << ", " << stroke.b.y << "), " << length << " m, #"
-                      << strokes.size();
-          }
-          std::cout << std::endl;
-        }
-        wasDown = down;
+        if (step.started) curveFrom = strokes.size();
+        wasActive = painter.active;
 
-        if (dragging) aim.w += AIM_HELD;
+        if (painter.active) {
+          live.dragFrom = glm::vec4(painter.last, static_cast<float>(painter.surface), 0.0f);
+          aim.w += AIM_HELD;
+        }
         if (showAim) aim.w += AIM_SHOW;
         live.aim = aim;
       };
@@ -557,7 +1272,20 @@ int main(int argc, char** argv) {
     }
 
     destroyBuffer(dev, rectBuffer);
+    destroyProgram(dev, roomTaaProg);
+    destroyProgram(dev, taaProg);
+    destroyProgram(dev, presentProg);
+    destroyPass(dev, scenePass);
+    for (Pass& p : taaPass) destroyPass(dev, p);
+    destroyTexture(dev, sceneColor);
+    destroyTexture(dev, sceneWorld);
+    for (Texture& h : history) destroyTexture(dev, h);
+    destroyBuffer(dev, accumState);
+    destroyBuffer(dev, accumSlots);
     destroyProgram(dev, bakeProg);
+    destroyProgram(dev, stageProg);
+    destroyPass(dev, stagingPass);
+    destroyTexture(dev, staging);
     destroySamplers(dev, samplers);
     destroyPass(dev, bakePass);
     destroyTexture(dev, atlas);

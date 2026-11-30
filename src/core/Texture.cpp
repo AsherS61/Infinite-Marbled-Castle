@@ -214,6 +214,99 @@ void generateMips(VkCommandBuffer cmd, const Texture& texture) {
   }
 }
 
+// The blits from level-1 to level, the whole level or the given regions.
+static void blitLevel(VkCommandBuffer cmd, const Texture& texture, std::uint32_t level,
+                      const std::vector<VkImageBlit>& blits)
+{
+  constexpr VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+  constexpr VkImageLayout      READ  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  transitionImage(cmd, texture.image, COLOR, READ, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, level - 1, 1);
+  transitionImage(cmd, texture.image, COLOR, READ, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, level, 1);
+  vkCmdBlitImage(cmd, texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, texture.image,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(blits.size()),
+                 blits.data(), VK_FILTER_LINEAR);
+  transitionImage(cmd, texture.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, READ, level - 1, 1);
+  transitionImage(cmd, texture.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, READ, level, 1);
+}
+
+static VkImageBlit levelBlit(std::uint32_t level, glm::uvec2 dst0, glm::uvec2 dst1, glm::uvec2 src0,
+                             glm::uvec2 src1)
+{
+  VkImageBlit blit{};
+  blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1 };
+  blit.srcOffsets[0]  = { static_cast<std::int32_t>(src0.x), static_cast<std::int32_t>(src0.y), 0 };
+  blit.srcOffsets[1]  = { static_cast<std::int32_t>(src1.x), static_cast<std::int32_t>(src1.y), 1 };
+  blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+  blit.dstOffsets[0]  = { static_cast<std::int32_t>(dst0.x), static_cast<std::int32_t>(dst0.y), 0 };
+  blit.dstOffsets[1]  = { static_cast<std::int32_t>(dst1.x), static_cast<std::int32_t>(dst1.y), 1 };
+  return blit;
+}
+
+void generateMipsIn(VkCommandBuffer cmd, const Texture& texture, const std::vector<glm::uvec4>& rects) {
+  constexpr std::uint32_t CELL = 64;  // texels a side, at every level
+  std::vector<glm::uvec4> changed = rects;  // at level - 1
+  for (std::uint32_t level = 1; level < texture.levels; ++level) {
+    glm::uvec2 src(levelWidth(texture, level - 1), levelHeight(texture, level - 1));
+    glm::uvec2 dst(levelWidth(texture, level), levelHeight(texture, level));
+    if (src.x % 2 != 0 || src.y % 2 != 0) {
+      // No longer an exact halving: whole levels from here, as generateMips does.
+      for (std::uint32_t rest = level; rest < texture.levels; ++rest)
+        blitLevel(cmd, texture, rest,
+                  { levelBlit(rest, glm::uvec2(0), glm::uvec2(levelWidth(texture, rest), levelHeight(texture, rest)),
+                              glm::uvec2(0), glm::uvec2(levelWidth(texture, rest - 1), levelHeight(texture, rest - 1))) });
+      return;
+    }
+    if (changed.empty()) return;
+
+    // The cells of this level over the changed texels of the one above, each once.
+    glm::uvec2        cells((dst.x + CELL - 1) / CELL, (dst.y + CELL - 1) / CELL);
+    std::vector<bool> marked(std::size_t(cells.x) * cells.y, false);
+    for (const glm::uvec4& r : changed) {
+      glm::uvec2 lo = glm::uvec2(r.x, r.y) / 2u / CELL;
+      glm::uvec2 hi = (glm::uvec2(r.z, r.w) + 1u) / 2u;  // ceil(x1 / 2)
+      hi            = glm::min((hi + CELL - 1u) / CELL, cells);
+      for (std::uint32_t y = lo.y; y < hi.y; ++y)
+        for (std::uint32_t x = lo.x; x < hi.x; ++x) marked[std::size_t(y) * cells.x + x] = true;
+    }
+    std::vector<VkImageBlit> blits;
+    changed.clear();
+    for (std::uint32_t y = 0; y < cells.y; ++y)
+      for (std::uint32_t x = 0; x < cells.x; ++x) {
+        if (!marked[std::size_t(y) * cells.x + x]) continue;
+        glm::uvec2 d0(x * CELL, y * CELL);
+        glm::uvec2 d1 = glm::min(d0 + CELL, dst);
+        blits.push_back(levelBlit(level, d0, d1, 2u * d0, 2u * d1));
+        changed.push_back({ d0.x, d0.y, d1.x, d1.y });
+      }
+    blitLevel(cmd, texture, level, blits);
+  }
+}
+
+void copyTexels(VkCommandBuffer cmd, const Texture& from, const Texture& to,
+                const std::vector<TexelCopy>& copies)
+{
+  if (copies.empty()) return;
+  if (from.format != to.format) throw std::runtime_error("copyTexels: the textures differ in format");
+  constexpr VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+  constexpr VkImageLayout      READ  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  std::vector<VkImageCopy> regions;
+  for (const TexelCopy& c : copies) {
+    VkImageCopy r{};
+    r.srcSubresource = { COLOR, 0, 0, 1 };
+    r.srcOffset      = { static_cast<std::int32_t>(c.src.x), static_cast<std::int32_t>(c.src.y), 0 };
+    r.dstSubresource = { COLOR, 0, 0, 1 };
+    r.dstOffset      = { static_cast<std::int32_t>(c.dst.x), static_cast<std::int32_t>(c.dst.y), 0 };
+    r.extent         = { c.size.x, c.size.y, 1 };
+    regions.push_back(r);
+  }
+  transitionImage(cmd, from.image, COLOR, READ, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 1);
+  transitionImage(cmd, to.image, COLOR, READ, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+  vkCmdCopyImage(cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+  transitionImage(cmd, from.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, READ, 0, 1);
+  transitionImage(cmd, to.image, COLOR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, READ, 0, 1);
+}
+
 void destroyTexture(const Device& dev, Texture& texture) {
   if (texture.image == VK_NULL_HANDLE) return;
   if (texture.attachView != VK_NULL_HANDLE && texture.attachView != texture.view)

@@ -26,3 +26,7 @@ external/stb/*.h
 *.spv
 report/
 .DS_Store
+
+# Python venv for the evaluation scripts (system packages + flip-evaluator)
+.venv/
+__pycache__/

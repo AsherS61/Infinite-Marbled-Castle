@@ -24,6 +24,7 @@ void destroyPassTimer(const Device& dev, PassTimer& timer) {
 void resetPassTimer(VkCommandBuffer cmd, PassTimer& timer) {
   vkCmdResetQueryPool(cmd, timer.pool, 0, 2 * timer.capacity);
   timer.names.clear();
+  timer.lastMs.clear();
   timer.pending = true;
 }
 
@@ -56,6 +57,7 @@ void readPassTimer(const Device& dev, PassTimer& timer) {
   if (read != VK_SUCCESS) return;
 
   double period = dev.props.limits.timestampPeriod;
+  timer.lastMs.assign(count, 0.0);
   for (std::uint32_t i = 0; i < count; ++i) {
     auto at = std::find(timer.historyNames.begin(), timer.historyNames.end(), timer.names[i]);
     std::size_t slot = static_cast<std::size_t>(at - timer.historyNames.begin());
@@ -64,7 +66,8 @@ void readPassTimer(const Device& dev, PassTimer& timer) {
       timer.history.emplace_back();
     }
     std::deque<double>& samples = timer.history[slot];
-    samples.push_back(static_cast<double>(stamps[2 * i + 1] - stamps[2 * i]) * period / 1.0e6);
+    timer.lastMs[i] = static_cast<double>(stamps[2 * i + 1] - stamps[2 * i]) * period / 1.0e6;
+    samples.push_back(timer.lastMs[i]);
     if (samples.size() > timer.window) samples.pop_front();
   }
 }
@@ -86,4 +89,11 @@ std::vector<PassStats> passStats(const PassTimer& timer) {
     out.push_back(s);
   }
   return out;
+}
+
+double lastPassMs(const PassTimer& timer, const std::string& name) {
+  if (timer.pending || timer.lastMs.size() != timer.names.size()) return -1.0;
+  for (std::size_t i = 0; i < timer.names.size(); ++i)
+    if (timer.names[i] == name) return timer.lastMs[i];
+  return -1.0;
 }

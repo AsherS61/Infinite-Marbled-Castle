@@ -31,9 +31,15 @@ inline constexpr std::uint32_t METHOD_DIRECT = 0;  // marble() evaluates every s
 inline constexpr std::uint32_t METHOD_BAKED  = 1;  // sample the bake only
 inline constexpr std::uint32_t METHOD_HYBRID = 2;  // marble() may use the bake for strokes [0, baked)
 inline constexpr std::uint32_t METHOD_SELECT = 3;  // per pixel: direct where the bake would be magnified, else hybrid
-inline constexpr std::uint32_t METHOD_COUNT  = 4;
+inline constexpr std::uint32_t METHOD_ACCUM  = 4;  // hybrid, with a surface cache accumulated over frames where the bake would be magnified
+inline constexpr std::uint32_t METHOD_COUNT  = 5;
 
 inline constexpr std::uint32_t STROKE_MAX_SURFACES = 8;
+
+// The base paint strokes drag around (StrokeHeader::ground, mwBasePaint in mixwell_paint.glsl).
+inline constexpr std::uint32_t GROUND_DROPS = 0;  // scattered bullseye drops on paper
+inline constexpr std::uint32_t GROUND_STONE = 1;  // packed ink cells with thin veins (battal)
+inline constexpr std::uint32_t GROUND_COUNT = 2;
 
 // Where surface s is in the bake atlas: atlasUV = trayUV * map.xy + map.zw, valid for trayUV
 // in [covers.xy, covers.zw].
@@ -47,7 +53,7 @@ struct StrokeHeader {
   std::uint32_t count  = 0;
   std::uint32_t baked  = 0;  // strokes [0, baked) are in the bake atlas
   std::uint32_t method = METHOD_DIRECT;
-  std::uint32_t pad0   = 0;
+  std::uint32_t ground = 0;  // GROUND_*: the base paint before any stroke
   glm::vec2     atlasSize{1.0f};  // texels
   glm::vec2     pad1{0.0f};
   BakeMap       bake[STROKE_MAX_SURFACES]{};

@@ -144,6 +144,80 @@ Mesh arcWall(float radius, float angle, float height, std::uint32_t segments) {
   return mesh;
 }
 
+Mesh cylinder(float radius, float height, std::uint32_t segments) {
+  if (segments < 3) throw std::runtime_error("cylinder needs at least three segments");
+  Mesh mesh{};
+
+  for (std::uint32_t i = 0; i <= segments; ++i) {
+    float s = static_cast<float>(i) / static_cast<float>(segments);
+    // Start and end at -z, so the seam is at the back.
+    float theta = PI + s * 2.0f * PI;
+    glm::vec3 out(std::sin(theta), 0.0f, std::cos(theta));
+    for (float t : { 0.0f, 1.0f }) {
+      Vertex v{};
+      v.pos     = out * radius + glm::vec3(0.0f, (1.0f - t) * height, 0.0f);
+      v.normal  = out;
+      v.uv      = glm::vec2(s * 2.0f * PI * radius, t * height);
+      v.tangent = glm::vec4(std::cos(theta), 0.0f, -std::sin(theta), 1.0f);
+      mesh.vertices.push_back(v);
+    }
+  }
+
+  for (std::uint32_t i = 0; i < segments; ++i) {
+    std::uint32_t tl = 2 * i;
+    quadIndices(mesh.indices, tl, tl + 1, tl + 3, tl + 2);
+  }
+  return mesh;
+}
+
+Mesh cubeSphere(float radius, std::uint32_t segments) {
+  if (segments == 0) throw std::runtime_error("cubeSphere needs at least one segment");
+  // right and up are as seen from outside, so the pattern is not mirrored. Along the middle
+  // row each face's right edge is the next face's left edge; +Y's bottom edge and -Y's top
+  // edge are +Z's top and bottom edges.
+  struct Face {
+    glm::vec3 normal;
+    glm::vec3 right;
+    glm::vec3 up;
+    glm::vec2 cell;  // column, row in the net
+  };
+  static const std::array<Face, 6> FACES = {{
+    { { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 }, { 0, 1 } },
+    { { 0, 0,-1 }, {-1, 0,  0 }, { 0, 1, 0 }, { 1, 1 } },
+    { {-1, 0, 0 }, { 0, 0,  1 }, { 0, 1, 0 }, { 2, 1 } },
+    { { 0, 0, 1 }, { 1, 0,  0 }, { 0, 1, 0 }, { 3, 1 } },
+    { { 0, 1, 0 }, { 1, 0,  0 }, { 0, 0,-1 }, { 3, 0 } },
+    { { 0,-1, 0 }, { 1, 0,  0 }, { 0, 0, 1 }, { 3, 2 } },
+  }};
+
+  Mesh          mesh{};
+  float         side = radius * PI / 2.0f;
+  std::uint32_t n    = segments + 1;
+  for (const Face& face : FACES) {
+    std::uint32_t base = static_cast<std::uint32_t>(mesh.vertices.size());
+    for (std::uint32_t j = 0; j < n; ++j)
+      for (std::uint32_t i = 0; i < n; ++i) {
+        // Angles across the face, each in [-pi/4, pi/4]; b runs top to bottom with j.
+        float a = (static_cast<float>(i) / static_cast<float>(segments) - 0.5f) * PI / 2.0f;
+        float b = (0.5f - static_cast<float>(j) / static_cast<float>(segments)) * PI / 2.0f;
+        glm::vec3 dir = glm::normalize(face.normal + face.right * std::tan(a) + face.up * std::tan(b));
+
+        Vertex v{};
+        v.pos     = dir * radius;
+        v.normal  = dir;
+        v.uv      = face.cell * side + glm::vec2(a + PI / 4.0f, PI / 4.0f - b) * radius;
+        v.tangent = glm::vec4(glm::normalize(face.right - glm::dot(face.right, dir) * dir), 1.0f);
+        mesh.vertices.push_back(v);
+      }
+    for (std::uint32_t j = 0; j < segments; ++j)
+      for (std::uint32_t i = 0; i < segments; ++i) {
+        std::uint32_t tl = base + j * n + i;
+        quadIndices(mesh.indices, tl, tl + n, tl + n + 1, tl + 1);
+      }
+  }
+  return mesh;
+}
+
 Mesh transformed(const Mesh& mesh, const glm::mat4& m) {
   glm::mat3 linear(m);
   if (glm::determinant(linear) <= 0.0f)

@@ -49,6 +49,12 @@ void markStroke(const BakeAtlas& atlas, const Stroke& stroke, float reach, BakeT
 
 void markSurface(const BakeAtlas& atlas, std::uint32_t surface, BakeTiles& tiles);
 
+// Tile t as texel rect (x0, y0, x1, y1).
+glm::uvec4 tileRect(const BakeTiles& tiles, std::uint32_t tile);
+
+// The surface whose region holds tile t, or regions.size() if none does.
+std::uint32_t tileSurface(const BakeAtlas& atlas, const BakeTiles& tiles, std::uint32_t tile);
+
 // The dirty tiles of one surface as texel rects (x0, y0, x1, y1), ready to draw.
 std::vector<glm::uvec4> dirtyRects(const BakeAtlas& atlas, const BakeTiles& tiles,
                                    std::uint32_t surface);

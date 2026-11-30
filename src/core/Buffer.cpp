@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-Buffer createBuffer(const Device& dev, VkDeviceSize size, VkBufferUsageFlags usage) {
+static Buffer makeBuffer(const Device& dev, VkDeviceSize size, VkBufferUsageFlags usage, bool host) {
   Buffer buf{};
   buf.size = size;
 
@@ -21,17 +21,26 @@ Buffer createBuffer(const Device& dev, VkDeviceSize size, VkBufferUsageFlags usa
   allocInfo.allocationSize  = memReq.size;
   allocInfo.memoryTypeIndex = findMemoryType(
       dev, memReq.memoryTypeBits,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+           : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   check(vkAllocateMemory(dev.device, &allocInfo, nullptr, &buf.memory), "vkAllocateMemory");
 
   check(vkBindBufferMemory(dev.device, buf.handle, buf.memory, 0), "vkBindBufferMemory");
-  check(vkMapMemory(dev.device, buf.memory, 0, size, 0, &buf.mapped), "vkMapMemory");
+  if (host) check(vkMapMemory(dev.device, buf.memory, 0, size, 0, &buf.mapped), "vkMapMemory");
   return buf;
+}
+
+Buffer createBuffer(const Device& dev, VkDeviceSize size, VkBufferUsageFlags usage) {
+  return makeBuffer(dev, size, usage, true);
+}
+
+Buffer createDeviceBuffer(const Device& dev, VkDeviceSize size, VkBufferUsageFlags usage) {
+  return makeBuffer(dev, size, usage, false);
 }
 
 void destroyBuffer(const Device& dev, Buffer& buf) {
   if (buf.handle == VK_NULL_HANDLE) return;
-  vkUnmapMemory(dev.device, buf.memory);
+  if (buf.mapped != nullptr) vkUnmapMemory(dev.device, buf.memory);
   vkDestroyBuffer(dev.device, buf.handle, nullptr);
   vkFreeMemory(dev.device, buf.memory, nullptr);
   buf = Buffer{};

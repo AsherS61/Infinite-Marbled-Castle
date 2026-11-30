@@ -4,6 +4,10 @@
 #include "core/Device.h"
 #include "utils/image.h"
 
+#include <glm/glm.hpp>
+
+#include <vector>
+
 struct Texture {
   VkImage        image     = VK_NULL_HANDLE;
   VkDeviceMemory memory    = VK_NULL_HANDLE;
@@ -28,6 +32,25 @@ void    destroyTexture(const Device& dev, Texture& texture);
 // Rebuilds levels 1.. of a render texture from level 0 by repeated linear blits. Every level
 // is expected in, and left in, SHADER_READ_ONLY_OPTIMAL (where a pass leaves level 0).
 void generateMips(VkCommandBuffer cmd, const Texture& texture);
+
+// generateMips for a texture whose level 0 changed only inside `rects` (texels x0, y0, x1, y1).
+// While a level halves exactly (even source size) only the texels over the rects are rebuilt,
+// in 64 x 64 cells; from the first odd level on, whole levels as generateMips does. The result
+// is what generateMips would give. Same layouts as generateMips.
+void generateMipsIn(VkCommandBuffer cmd, const Texture& texture, const std::vector<glm::uvec4>& rects);
+
+// One rect copied between two textures' level 0: from (src.x, src.y) to (dst.x, dst.y),
+// size.x x size.y texels.
+struct TexelCopy {
+  glm::uvec2 src{0};
+  glm::uvec2 dst{0};
+  glm::uvec2 size{0};
+};
+
+// Copies rects of level 0 from one render texture to another of the same format. Both are
+// expected in, and left in, SHADER_READ_ONLY_OPTIMAL.
+void copyTexels(VkCommandBuffer cmd, const Texture& from, const Texture& to,
+                const std::vector<TexelCopy>& copies);
 
 void uploadTexture(const Device& dev, const Texture& texture, const std::vector<Image>& levels);
 

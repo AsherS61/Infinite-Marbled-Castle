@@ -12,11 +12,7 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 
 ## Status (end of 2026-10-25)
 
-Two Claude sessions work in parallel:
-- **Engine:** branch `skeleton`, in this folder.
-- **Mixwell:** branch `mixwell`, a worktree at `../mixwell`.
-
-The user commits and merges; the sessions never commit. `README.md` has every flag and the full API.
+**Branch:** `skeleton`, in this folder, is the only working branch. The `mixwell` branch and its `../mixwell` worktree were retired on 2026-11-30, after everything on them had been merged into `skeleton`. The Mixwell code (`marble.glsl`, `mixwell_*.glsl`, `reference/mixwell_ref.py`) is now worked on here too. Commit only when the user asks, and always ask before `git push`. `README.md` has every flag and the full API.
 
 **Built:**
 - **Room:** a first-person test room (floor, flat walls, a curved wall) with a crosshair.
@@ -25,8 +21,33 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **GPU timing:** per-pass timestamps.
 - **Stroke binning:** per-surface grid. It's exact, but measured at most 1.16x faster, because dense scenes are dominated by the work of in-reach strokes.
 - **Bake atlas:** with exact incremental per-tile re-bake.
-- **Methods:** direct / baked / hybrid / select. Select's engine side is done; the Mixwell session is writing its `marble()` branch.
+- **Methods:** direct / baked / hybrid / select / accum, all in `marble()`.
 - **Accumulation reference:** `--opt accumulate`.
+- **Bake budget (2026-11-30):** forward boundary moves bake into a staging texture under a time budget (`--opt bakems`, default 4 ms). Tiles are weighted by stroke-grid density, and the cost of a unit of weight is learned from GPU timestamps. `--opt bakebudget=N` sets a fixed tile count instead. A finished batch is copied in and `baked` flips in one frame. It's exact; bakecheck is byte-identical at all mip levels. Mips are rebuilt under changed tiles only (1.1 → 0.3 ms). Hybrid painting on back-1000: frame p99 17.2 → 4.9 ms.
+- **Showcase objects (2026-11-30):** a cube-sphere on a cylinder pedestal and a pillar are surfaces 4–6. `--opt props=0` gives the old 4-surface room, so use it to reproduce the numbers below.
+- **Marbled default room (2026-11-30):**
+  - Ground: a stone (battal) ground, `--opt ground=stone`, with a curved weighted Voronoi and a palette per surface.
+  - Design: a gallery of classic recipes made of strokes (`src/utils/Design.h`): chevron, nonpareil, feather and swirl.
+  - It starts in hybrid, with the design baked at start-up.
+  - Stroke-file scenes keep the drops ground and the direct default, so the numbers below still reproduce. For earlier empty-room numbers (e.g. `--opt paint=1` with no file), add `--opt design=none`.
+  - Checked: the Python reference has the stone ground (GPU vs Python, matched 4 spp: 47.0 dB for the ground alone, 35.4 dB with the back-wall design; the differences are isolated edge pixels). Bakecheck passes and sync validation is clean.
+- **Live painting (2026-11-30):** holding the button paints a curve of chained 3 cm segments plus a live tail stroke. The stroke grid updates in place (CPU 0.007 ms/frame at 1,000+ strokes, previously a ~1–6 ms rebuild). `--opt paint=1` benchmarks it headless.
+
+- **Evaluation (2026-11-30):**
+  - `reference/evaluate.py` runs the walk, scaling, quality, ablate and plots suites, using `--opt walk=1`, `--opt walkat=t` and `--opt csv`.
+  - At 1080p, hybrid holds walk p99 at 1.5 ms, and 3.3–5.6 ms while painting.
+  - Hybrid's cost with 1,000 vs 10 strokes is 1.01x.
+  - Failure cases: close-ups, where select costs as much as direct (308 ms p99) and the bake is magnified (min 22–27 dB); and the gallery's fine detail aliasing (< 30 dB).
+  - Full tables are in `docs/LOG.md`.
+
+- **Accum + TAA (2026-11-30):**
+  - `--opt method=accum` adds a surface cache (`shaders/accum.glsl`) of the baked marbling at finer than the bake, filled under a 4 ms room-pass budget.
+  - `--opt taa=1` is the 1 spp + TAA baseline.
+  - At close-ups held still, accum reaches 30.1 dB with FLIP 0.041 (TAA: 24.3 dB, 0.136) and doesn't flicker.
+  - While walking it gains little over hybrid.
+  - Details are in `docs/LOG.md`.
+
+**Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 
 **Key results** (6650 XT, 720p, 4 spp):
 - **back-1000, default view:**
@@ -42,10 +63,10 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
 
 **Next:**
-- Select quality/cost table, using accumulate truth.
-- A per-frame bake tile budget (big re-bakes currently stall one frame).
+- Accum: the cell-size bias experiment (`--opt accumbias=-1`), and faster convergence while walking.
+- Still missing: the 1440p median and repeated runs for variance.
 - Tighter atlas packing (about 45% wasted).
-- The sphere surface.
+- Bake budget: very large batches (for example from loaded scenes) at small budgets leave many strokes direct for a long time. Consider catching up when the direct window grows.
 
 **Caution:** a 64-spp single-frame close-up render of 1,000 strokes caused amdgpu ring timeouts. Keep each frame at ≤16 spp; use `--opt accumulate` for references.
 
