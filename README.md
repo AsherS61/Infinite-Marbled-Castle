@@ -37,7 +37,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
 | `--opt bakeres=t` | bake texels per metre (default 256) |
 | `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
-| `--opt bakebudget=N` | bake tiles a frame when the bake boundary moves forward (default 8; 0 bakes them all in one frame) |
+| `--opt bakems=X` | bake budget: ms of bake pass a frame when the bake boundary moves forward (default 4; 0 bakes every tile in one frame) |
+| `--opt bakebudget=N` | a fixed budget of N tiles a frame instead of `bakems` (0 bakes every tile in one frame) |
 | `--opt bakecheck=1` | self-test: move the boundary over the unbaked strokes through the budget, then check the atlas matches a full bake byte for byte at every mip level |
 | `--opt frames=N` | headless: frames timed per pass (default 240) |
 | `--opt accumulate=N` | headless reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
@@ -155,23 +156,26 @@ Strokes `[0, baked)` can be rendered into one mipmapped sRGB atlas. Each surface
 
 Moving `baked` changes the atlas only inside the reach of the strokes it crosses, so only those 64 x 64 tiles are re-baked (`src/utils/BakeAtlas.h`). Their mips are rebuilt only under those tiles (`generateMipsIn()`): 64 x 64 cells per level while levels halve exactly, then whole levels from the first odd one.
 
-**Bake budget.** Forward moves (painting, the hybrid's re-bakes) go through a per-frame budget, `--opt bakebudget` (8 tiles a frame by default):
+**Bake budget.** Forward moves (painting, the hybrid's re-bakes) go through a per-frame budget: `--opt bakems` (4 ms of bake pass a frame by default), or a fixed `--opt bakebudget` tiles a frame:
 - **Staging.** The tiles a move reaches are baked at the new boundary into a separate 2048² staging texture (1,024 tiles), N a frame. The room keeps reading the old atlas, which still matches the old `baked`, so every frame is exact.
 - **Flip.** The frame the last tile is done copies them all into the atlas (one `vkCmdCopyImage`, about 0.05 ms), and `baked` moves in that same frame. Each tile is baked once.
 - **Waiting.** Strokes that arrive meanwhile stay direct. The next move starts when this one lands.
 - **Immediate moves.** Backward moves (undo, clear), B, start-up, and moves reaching more tiles than staging holds bake every tile at once, as before.
+- **Time budget.** A tile's cost depends on how many strokes its texels walk, and that varies about 15× across a scene. So each tile gets a weight: 4, plus the mean stroke-list length of the stroke-grid cells under it (one cell a tile at the defaults). Each frame stages tiles in order until their weight times the cost of a unit of weight would pass the budget, always staging at least one. The cost of a unit of weight comes from the GPU timestamps of frames that only staged tiles: the bake time over the weight staged. The estimate rises faster than it falls.
 - **Self-test.** `--opt bakecheck=1` runs the budgeted path and compares every mip level against a full bake with full mips.
 
 Painting 94 segments over back-1000 in hybrid (6650 XT, 720p, `--opt paint=1`):
 
-| Budget (tiles/frame) | Frame median | Frame p99 | Bake pass p99 | Most strokes drawn direct |
+| Budget | Frame median | Frame p99 | Bake pass p99 | Most strokes drawn direct |
 | :- | :- | :- | :- | :- |
-| 0 (all at once) | 0.28 ms | 17.2 ms | 110 ms | 8 |
-| 4 | 0.44 ms | 5.8 ms | 5.6 ms | 32 |
-| 8 (default) | 0.28 ms | 8.5 ms | 8.4 ms | 19 |
-| 16 | 0.28 ms | 12.5 ms | 14.2 ms | 14 |
+| none (all at once) | 0.28 ms | 17.2 ms | 110 ms | 8 |
+| 8 tiles | 0.28 ms | 8.5 ms | 8.4 ms | 19 |
+| 16 tiles | 0.28 ms | 12.5 ms | 14.2 ms | 14 |
+| 4 ms (default) | 2.85 ms | 4.9 ms | 4.7 ms | 30 |
+| 8 ms | 0.28 ms | 9.1 ms | 8.9 ms | 15 |
 
-A tile costs about 0.7 ms here, in the densest scene. Tiles are far cheaper where there are fewer strokes, so a fixed tile budget is conservative there.
+- **Where tiles are cheap.** Painting on an empty wall with the 4 ms budget, a move lands in 10 bake frames rather than 27 with 8 tiles, because the time budget stages more tiles a frame there.
+- **Batch size limits the time budget.** At 2 ms, the first move in this run is about 237 dense tiles: it also bakes 8 long strokes left over from loading. It takes most of the run, and up to 93 strokes wait as direct strokes behind it.
 
 For `marble()` (`shaders/bake.glsl`, `strokes.glsl`):
 

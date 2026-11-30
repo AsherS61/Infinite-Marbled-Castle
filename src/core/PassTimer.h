@@ -30,6 +30,7 @@ struct PassTimer {
   std::uint32_t                    capacity = 0;  // passes a frame
   std::size_t                      window   = 0;  // samples kept per pass
   std::vector<std::string>         names;         // recorded this frame, in order
+  std::vector<double>              lastMs;        // ms of names[i], once readPassTimer has read the frame
   std::vector<std::deque<double>>  history;       // ms, one deque per name
   std::vector<std::string>         historyNames;
   bool                             pending = false;
@@ -46,5 +47,9 @@ void          endTimed(VkCommandBuffer cmd, const PassTimer& timer, std::uint32_
 void readPassTimer(const Device& dev, PassTimer& timer);
 
 std::vector<PassStats> passStats(const PassTimer& timer);
+
+// The named pass's time in the frame last read, or a negative number if that frame didn't
+// record it or hasn't been read yet.
+double lastPassMs(const PassTimer& timer, const std::string& name);
 
 #endif

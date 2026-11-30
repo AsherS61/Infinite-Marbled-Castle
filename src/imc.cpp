@@ -11,6 +11,7 @@
 #include "utils/image.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -40,7 +41,9 @@ static constexpr float         BAKE_RES      = 256.0f;  // bake texels per metre
 static constexpr float         BAKE_MARGIN   = 0.5f;    // metres baked around each tray
 static constexpr std::uint32_t BAKE_MAX_SIDE = 8192;    // atlas width limit, texels
 static constexpr std::uint32_t HYBRID_RECENT = 8;       // hybrid: strokes kept direct (--opt recent=)
-static constexpr std::uint32_t BAKE_BUDGET   = 8;       // bake tiles a frame when the boundary moves (--opt bakebudget=)
+static constexpr float         BAKE_MS       = 4.0f;    // ms of bake pass a frame when the boundary moves (--opt bakems=)
+static constexpr double        TILE_BASE     = 4.0;     // a bake tile's weight with no strokes, in strokes walked
+static constexpr double        UNIT_MS_GUESS = 0.015;   // ms per unit of tile weight until one is measured
 static constexpr std::uint32_t STAGING_SIDE  = 2048;    // texels: the budgeted bake's staging texture (1024 tiles)
 
 static const char* METHOD_NAMES[METHOD_COUNT] = { "direct", "baked", "hybrid", "select" };
@@ -220,6 +223,7 @@ int main(int argc, char** argv) {
     // Strokes, oldest first, mirrored into a storage buffer that strokes.glsl reads.
     std::vector<Stroke> strokes;
     if (args.options.count("strokes")) strokes = loadStrokes(args.options.at("strokes"));
+
     if (strokes.size() > MAX_STROKES)
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
@@ -273,12 +277,31 @@ int main(int argc, char** argv) {
     Pass          stagingPass  = createPass(dev, { { &staging, Load::Keep } });
     Program       stageProg    = createProgram(dev, stagingPass, layout, "bake.vert", "bake.frag", rectLayout);
     std::uint32_t stagingSlots = (STAGING_SIDE / BAKE_ALIGN) * (STAGING_SIDE / BAKE_ALIGN);
-    std::uint32_t bakeBudget   = args.options.count("bakebudget") ? std::stoul(args.options.at("bakebudget")) : BAKE_BUDGET;
+    // The budget is time (--opt bakems=X, the default): each frame stages as many tiles as fit
+    // in X ms of bake pass, by the measured cost of a tile. --opt bakebudget=N stages a fixed N
+    // tiles a frame instead. Either at 0 turns the budget off: every tile in one frame.
+    bool          fixedTiles = args.options.count("bakebudget") > 0;
+    std::uint32_t tileBudget = fixedTiles ? std::stoul(args.options.at("bakebudget")) : 0;
+    float         bakeMs     = args.options.count("bakems") ? std::stof(args.options.at("bakems")) : BAKE_MS;
+    bool          budgeted   = fixedTiles ? tileBudget > 0 : bakeMs > 0.0f;
+    // A tile's cost is predicted by its weight: TILE_BASE plus the strokes a texel there walks
+    // (the mean list length of the stroke-grid cells under it). The bake time of frames that
+    // only staged tiles, over the weight they staged, gives the ms per unit of weight.
+    double unitMs      = UNIT_MS_GUESS;
+    double lastWeight  = 0.0;  // weight the last frame staged (0: none, or it baked into the atlas too)
+    auto budgetText = [&] {
+      std::ostringstream out;
+      if (!budgeted) out << "no budget";
+      else if (fixedTiles) out << tileBudget << " tiles a frame";
+      else out << std::setprecision(3) << bakeMs << " ms a frame, " << unitMs * 1000.0 << " us a unit of tile weight now";
+      return out.str();
+    };
     struct BakeBatch {
       bool                       active = false;
       std::uint32_t              target = 0;  // the boundary the staged tiles are baked at
       std::vector<std::uint32_t> tiles;       // atlas tile indices; tile i goes to staging slot i
       std::size_t                next   = 0;  // tiles [0, next) are in staging
+      std::vector<double>        weight;      // per tile: its predicted cost (time budget)
     } batch;
     Buffer rectBuffer = createBuffer(dev, (tiles.dirty.size() + stagingSlots) * sizeof(BakeQuad),
                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -320,7 +343,7 @@ int main(int argc, char** argv) {
     // Asks for `baked` to reach `target`: forward moves go through the budget, others at once.
     auto aimBake = [&](std::uint32_t target) {
       target = std::min<std::uint32_t>(target, static_cast<std::uint32_t>(strokes.size()));
-      if (bakeBudget == 0 || target < baked) setBaked(target);
+      if (!budgeted || target < baked) setBaked(target);
       else bakeTarget = target;
     };
     // Before a stroke leaves the list: if it is in the bake, the bake has to lose it, and a
@@ -441,9 +464,43 @@ int main(int argc, char** argv) {
       return step;
     };
 
+    // A bake tile's predicted cost (see unitMs): TILE_BASE plus the mean stroke-list length of
+    // the stroke-grid cells under it.
+    auto tileWeight = [&](std::uint32_t tile) {
+      std::uint32_t s = tileSurface(atlasLayout, tiles, tile);
+      if (s >= traySizes.size() || liveGrid.words.empty() || liveGrid.words[0] == 0u) return TILE_BASE;
+      const BakeRegion&    r    = atlasLayout.regions[s];
+      glm::uvec4           rect = tileRect(tiles, tile);
+      float                tpm  = atlasLayout.texelsPerMetre;
+      glm::vec2            lo   = (glm::vec2(rect.x, rect.y) - glm::vec2(r.origin)) / tpm + r.trayMin;
+      glm::vec2            hi   = (glm::vec2(rect.z, rect.w) - glm::vec2(r.origin)) / tpm + r.trayMin;
+      const std::uint32_t* g    = &liveGrid.words[4 + 4 * s];
+      float                inv  = std::bit_cast<float>(g[3]);
+      auto cell = [&](float m, std::uint32_t dim) {
+        return static_cast<std::uint32_t>(std::clamp(std::floor(m * inv), 0.0f, static_cast<float>(dim - 1)));
+      };
+      std::uint32_t x0 = cell(lo.x, g[0]), x1 = cell(std::nextafter(hi.x, lo.x), g[0]);
+      std::uint32_t y0 = cell(lo.y, g[1]), y1 = cell(std::nextafter(hi.y, lo.y), g[1]);
+      double sum = 0.0;
+      for (std::uint32_t y = y0; y <= y1; ++y)
+        for (std::uint32_t x = x0; x <= x1; ++x)
+          sum += liveGrid.words[GRID_DATA_WORD + 2 * (g[2] + y * g[0] + x) + 1];
+      return TILE_BASE + sum / static_cast<double>((x1 - x0 + 1) * (y1 - y0 + 1));
+    };
+
     // Every pass gets a GPU timestamp pair; "frame" spans all of them.
     PassTimer timer  = createPassTimer(dev, TIMED_PASSES);
     auto      record = [&](VkCommandBuffer cmd, const Params&) {
+      // Learn the cost of a unit of weight from the last frame, if it only staged tiles and
+      // has been read. Rising faster than falling errs towards staying inside the budget.
+      if (lastWeight > 0.0) {
+        double ms = lastPassMs(timer, "bake");
+        if (ms > 0.0) {
+          double sample = ms / lastWeight;
+          unitMs        = sample > unitMs ? 0.3 * unitMs + 0.7 * sample : 0.7 * unitMs + 0.3 * sample;
+        }
+      }
+      lastWeight = 0.0;
       resetPassTimer(cmd, timer);
       std::uint32_t frame = beginTimed(cmd, timer, "frame");
 
@@ -467,7 +524,8 @@ int main(int argc, char** argv) {
           std::stable_sort(list.begin(), list.end(), [&](std::uint32_t a, std::uint32_t b) {
             return tileSurface(atlasLayout, tiles, a) < tileSurface(atlasLayout, tiles, b);
           });
-          batch = BakeBatch{ true, bakeTarget, std::move(list), 0 };
+          batch = BakeBatch{ true, bakeTarget, std::move(list), 0, {} };
+          for (std::uint32_t tile : batch.tiles) batch.weight.push_back(tileWeight(tile));
         }
         movedBaked = !batch.active;
       }
@@ -515,8 +573,16 @@ int main(int argc, char** argv) {
       if (batch.active && batch.next < batch.tiles.size()) {
         if (!anyBake) t = beginTimed(cmd, timer, "bake");
         anyBake = true;
-        std::size_t                upTo  = batch.tiles.size();
-        if (bakeBudget > 0) upTo = std::min(upTo, batch.next + bakeBudget);
+        // This frame's slice: a fixed count, or the tiles whose predicted cost fits the time.
+        std::size_t upTo   = batch.tiles.size();
+        double      weight = 0.0;
+        if (budgeted && fixedTiles) upTo = std::min(upTo, batch.next + tileBudget);
+        if (budgeted && !fixedTiles) {
+          double room = bakeMs / unitMs;
+          upTo        = batch.next;
+          while (upTo < batch.tiles.size() && (upTo == batch.next || weight + batch.weight[upTo] <= room))
+            weight += batch.weight[upTo++];
+        }
         std::uint32_t              first = drawn;
         std::vector<std::uint32_t> surfaceOf;
         for (std::size_t i = batch.next; i < upTo; ++i) {
@@ -529,6 +595,9 @@ int main(int argc, char** argv) {
         bindProgram(cmd, stageProg, descs.sets[1]);
         drawQuads(surfaceOf, first, batch.target);
         endPass(cmd);
+        if (weight == 0.0)
+          for (std::size_t i = batch.next; i < upTo; ++i) weight += batch.weight[i];
+        lastWeight = first > 0 ? 0.0 : weight;  // atlas tiles shared the timing: not a clean sample
         batch.next = upTo;
       }
       if (anyBake) {
@@ -648,7 +717,7 @@ int main(int argc, char** argv) {
         differLevels += here != 0;
       }
       std::cout << label("bake check") << "baked " << from << " -> " << baked << " in " << frames
-                << (frames == 1 ? " frame" : " frames") << " (budget " << bakeBudget << " tiles), re-baked "
+                << (frames == 1 ? " frame" : " frames") << " (" << budgetText() << "), re-baked "
                 << partial << " of " << lastTiles << " tiles; " << differ << " bytes in " << differLevels
                 << " of " << atlas.levels << " levels differ from a full bake " << (differ ? "FAIL" : "PASS")
                 << std::endl;
@@ -735,7 +804,7 @@ int main(int argc, char** argv) {
                 << " ms, max " << (sorted.empty() ? 0.0 : sorted.back()) << " ms\n"
                 << indent() << "bake ran in " << bakeRuns - runsFrom << " frames, "
                 << bakedTiles - tilesFrom << " tiles in all, " << bakeFlips - flipsFrom
-                << " budgeted batches landed (budget " << bakeBudget << " tiles a frame)\n"
+                << " budgeted batches landed (" << budgetText() << ")\n"
                 << indent() << "at most " << maxDirect << " strokes past the bake boundary\n"
                 << indent() << "grid check: in-place grid "
                 << (sameGridLists(liveGrid.words, buildStrokeGrid(strokes, traySizes, cellSize, binning))

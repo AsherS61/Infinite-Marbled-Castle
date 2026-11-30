@@ -27,7 +27,7 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 - **Bake atlas:** with exact incremental per-tile re-bake.
 - **Methods:** direct / baked / hybrid / select. Select's engine side is done; the Mixwell session is writing its `marble()` branch.
 - **Accumulation reference:** `--opt accumulate`.
-- **Bake budget (2026-11-30):** forward boundary moves bake into a staging texture, 8 tiles a frame (`--opt bakebudget`), then copy and flip in one frame. It's exact; bakecheck is byte-identical at all mip levels. Mips are rebuilt under changed tiles only (1.1 → 0.3 ms). Hybrid painting on back-1000 goes from 17.2 ms to 8.5 ms frame p99.
+- **Bake budget (2026-11-30):** forward boundary moves bake into a staging texture under a time budget (`--opt bakems`, default 4 ms). Tiles are weighted by stroke-grid density, and the cost of a unit of weight is learned from GPU timestamps. `--opt bakebudget=N` sets a fixed tile count instead. A finished batch is copied in and `baked` flips in one frame. It's exact; bakecheck is byte-identical at all mip levels. Mips are rebuilt under changed tiles only (1.1 → 0.3 ms). Hybrid painting on back-1000: frame p99 17.2 → 4.9 ms.
 - **Showcase objects (2026-11-30):** a cube-sphere on a cylinder pedestal and a pillar are surfaces 4–6. `--opt props=0` gives the old 4-surface room, so use it to reproduce the numbers below.
 - **Live painting (2026-11-30):** holding the button paints a curve of chained 3 cm segments plus a live tail stroke. The stroke grid updates in place (CPU 0.007 ms/frame at 1,000+ strokes, previously a ~1–6 ms rebuild). `--opt paint=1` benchmarks it headless.
 
@@ -47,7 +47,7 @@ The user commits and merges; the sessions never commit. `README.md` has every fl
 **Next:**
 - Select quality/cost table, using accumulate truth.
 - Tighter atlas packing (about 45% wasted).
-- Maybe a time-based bake budget (ms a frame, from the measured cost per tile) instead of a fixed tile count. Tile cost varies a lot with stroke density.
+- Bake budget: very large batches (for example from loaded scenes) at small budgets leave many strokes direct for a long time. Consider catching up when the direct window grows.
 
 **Caution:** a 64-spp single-frame close-up render of 1,000 strokes caused amdgpu ring timeouts. Keep each frame at ≤16 spp; use `--opt accumulate` for references.
 
