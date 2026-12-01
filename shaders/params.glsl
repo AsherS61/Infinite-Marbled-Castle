@@ -14,7 +14,7 @@ layout(set = 0, binding = 0) uniform Params {
   mat4  view;
   mat4  proj;
   vec4  aim;       // tray uv under the crosshair, surface id, flags (1 hit, 2 held, 4 overlay)
-  vec4  dragFrom;  // tray uv where the current drag started, surface id
+  vec4  dragFrom;  // tray uv where the current drag started, surface id, w the brush radius
   mat4  prevViewProj;  // TAA: last frame's unjittered projection * view
   vec4  taa;           // TAA: x blend weight of the new frame (0: no history), y clamp on, zw jitter in pixels
 } u;

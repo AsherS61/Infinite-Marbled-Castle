@@ -135,9 +135,11 @@ def main():
     ap.add_argument("--jobs", type=int, default=None)
     ap.add_argument("--ground", choices=["drops", "stone"], default="drops",
                     help="base paint the GPU used (--opt ground)")
+    ap.add_argument("--ground-scale", type=float, default=3.0,
+                    help="stone ground size (the engine's --opt designscale, default 3)")
     ap.add_argument("--out", default=os.path.join(mw.ROOT, "report"))
     a = ap.parse_args()
-    ground = BACK_WALL if a.ground == "stone" else None
+    ground = (BACK_WALL, a.ground_scale) if a.ground == "stone" else None
 
     os.makedirs(a.out, exist_ok=True)
     mask = wall_mask()

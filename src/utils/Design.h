@@ -26,9 +26,11 @@ void addComb(std::vector<Stroke>& out, std::uint32_t surface, glm::vec2 dir, flo
 void addSpiral(std::vector<Stroke>& out, std::uint32_t surface, glm::vec2 centre, float outer,
                float turns, float r, bool clockwise);
 
-// Named recipes over a whole tray: chevron, nonpareil, feather, swirl.
+// Named recipes over a whole tray: chevron, nonpareil, feather, swirl. `scale` multiplies
+// every length in them (pitches, gaps, radii, swirl sizes): 1 is the original fine design,
+// larger is bolder, with fewer, wider bands.
 bool isRecipe(const std::string& name);
 void addRecipe(std::vector<Stroke>& out, std::uint32_t surface, glm::vec2 tray,
-               const std::string& name, std::uint32_t seed);
+               const std::string& name, std::uint32_t seed, float scale = 1.0f);
 
 #endif

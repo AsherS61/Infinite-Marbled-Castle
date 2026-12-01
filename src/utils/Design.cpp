@@ -79,21 +79,22 @@ static float unitHash(std::uint32_t x) {
 }
 
 void addRecipe(std::vector<Stroke>& out, std::uint32_t surface, glm::vec2 tray,
-               const std::string& name, std::uint32_t seed) {
+               const std::string& name, std::uint32_t seed, float scale) {
+  const float k = scale;
   // Every recipe starts with strong rakes along u, which streak the ground's cells into
   // bands. The others then rake along v, half a pitch over, pulling each band into a V.
-  addRakes(out, surface, tray, 0, 0.5f, 0.2f);
-  if (name != "swirl") addRakes(out, surface, tray, 1, 0.5f, 0.1f, 0.25f);
+  addRakes(out, surface, tray, 0, 0.5f * k, 0.2f * k);
+  if (name != "swirl") addRakes(out, surface, tray, 1, 0.5f * k, 0.1f * k, 0.25f * k);
   if (name == "chevron") return;
 
-  if (name == "nonpareil" || name == "feather") addComb(out, surface, { 0.0f, 1.0f }, 0.012f, 0.04f);
+  if (name == "nonpareil" || name == "feather") addComb(out, surface, { 0.0f, 1.0f }, 0.012f * k, 0.04f * k);
   // Feather: a light rake back across the combed lines bends them into plumes.
-  if (name == "feather") addRakes(out, surface, tray, 0, 0.6f, 0.06f, 0.3f);
+  if (name == "feather") addRakes(out, surface, tray, 0, 0.6f * k, 0.06f * k, 0.3f * k);
 
   if (name == "swirl") {
-    // The bands, wound into about one swirl per 2.5 square metres, on a jittered grid,
+    // The bands, wound into about one swirl per 2.5 k^2 square metres, on a jittered grid,
     // turning alternate ways.
-    float cell = std::sqrt(2.5f);
+    float cell = std::sqrt(2.5f) * k;
     int   nx   = std::max(1, static_cast<int>(std::round(tray.x / cell)));
     int   ny   = std::max(1, static_cast<int>(std::round(tray.y / cell)));
     for (int j = 0; j < ny; ++j) {
@@ -101,7 +102,7 @@ void addRecipe(std::vector<Stroke>& out, std::uint32_t surface, glm::vec2 tray,
         std::uint32_t h = seed * 7919u + static_cast<std::uint32_t>(j * nx + i) * 2u;
         glm::vec2     c((i + 0.3f + 0.4f * unitHash(h)) * tray.x / nx,
                         (j + 0.3f + 0.4f * unitHash(h + 1u)) * tray.y / ny);
-        addSpiral(out, surface, c, 0.6f, 3.0f, 0.1f, (i + j) % 2 == 0);
+        addSpiral(out, surface, c, 0.6f * k, 3.0f, 0.1f * k, (i + j) % 2 == 0);
       }
     }
   }

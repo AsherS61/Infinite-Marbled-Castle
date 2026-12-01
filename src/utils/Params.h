@@ -19,7 +19,7 @@ struct Params {
   glm::mat4     view{1.0f};
   glm::mat4     proj{1.0f};
   glm::vec4     aim{0.0f};       // tray uv under the crosshair, surface id, AIM_* flags
-  glm::vec4     dragFrom{0.0f};  // tray uv where the current drag started, surface id
+  glm::vec4     dragFrom{0.0f};  // tray uv where the current drag started, surface id, w the brush radius
   glm::mat4     prevViewProj{1.0f};  // TAA: last frame's unjittered projection * view
   glm::vec4     taa{0.0f};           // TAA: x blend weight of the new frame (0: no history), y clamp on, zw jitter in pixels
 };
@@ -28,6 +28,7 @@ struct Params {
 inline constexpr float AIM_HIT  = 1.0f;  // the crosshair is on a surface
 inline constexpr float AIM_HELD = 2.0f;  // a drag is in progress
 inline constexpr float AIM_SHOW = 4.0f;  // the F3 overlay is on
+inline constexpr float AIM_RING = 8.0f;  // draw the brush ring (dragFrom.w: its radius, metres)
 
 static_assert(sizeof(Params) == 368,               "Params must match the std140 block in params.glsl");
 static_assert(offsetof(Params, resolution) ==   0, "resolution must start at byte 0");

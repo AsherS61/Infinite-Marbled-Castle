@@ -53,6 +53,7 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - **Accum level fix:** cells clamp below a texel, so accum no longer switches off where a pixel is 0.7–1 texel. Left walls: gallery 26.4 → 30.8 dB, back1000 35.7 → 41.9 dB.
   - **Refinement:** tried and off by default (`--opt accumrefine`). The half-pixel "win" was that gap, not finer cells.
   - **Fixed:** the crash when a key was pressed while painting.
+  - **Bolder room:** `--opt designscale` (default 3) scales the gallery and the stone ground. The window brush starts at 12 cm (headless stays 3 cm), and the brush ring is always on. Gallery numbers before this are at `designscale=1`.
   - The eval suites have not been re-run since.
 
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.

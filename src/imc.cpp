@@ -33,7 +33,8 @@ static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 static constexpr float PI = 3.14159265358979f;
 
 static constexpr std::uint32_t MAX_STROKES  = 16384;
-static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes from the mouse (--opt brushr=)
+static constexpr float         TINE_RADIUS  = 0.03f;  // metres: the brush of headless runs, the paint benchmarks (--opt brushr=)
+static constexpr float         BRUSH_RADIUS = 0.12f;  // metres: the window's starting brush ([ / ] change it)
 static constexpr float         BRUSH_STEP   = 1.25f;  // [ / ]: brush radius down / up by this factor
 static constexpr float         BRUSH_MIN    = 0.005f;
 static constexpr float         BRUSH_MAX    = 0.25f;
@@ -41,7 +42,8 @@ static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags a
 static constexpr float         SEGMENT_LEN  = 0.03f;  // metres of drag per committed segment (--opt seglen=)
 static constexpr float         PAINT_SPEED  = 0.015f; // headless --opt paint=1: metres of drag a frame
 static const glm::vec2         PAINT_SIZE(0.6f, 0.4f);  // headless --opt paint=1: Lissajous half-extent, metres
-static constexpr float         CELL_SIZE    = 0.25f;  // metres: stroke grid cell edge (--opt cell=)
+static constexpr float         DESIGN_SCALE = 3.0f;   // the gallery and stone ground, this many times the original size (--opt designscale=)
+static constexpr float         CELL_SIZE    = 0.25f; // metres: stroke grid cell edge (--opt cell=)
 
 static constexpr float         BAKE_RES      = 256.0f;  // bake texels per metre (--opt bakeres=)
 static constexpr float         BAKE_MARGIN   = 0.5f;    // metres baked around each tray
@@ -209,7 +211,7 @@ static WalkKey walkPose(float t) {
 }
 
 // The default room's design: a different classic recipe on each surface (src/utils/Design.h).
-static void addGallery(std::vector<Stroke>& out, const Room& room) {
+static void addGallery(std::vector<Stroke>& out, const Room& room, float scale) {
   for (std::uint32_t s = 0; s < room.surfaces.size(); ++s) {
     std::string name = room.surfaces[s].name;
     glm::vec2   tray = room.surfaces[s].traySize;
@@ -219,7 +221,9 @@ static void addGallery(std::vector<Stroke>& out, const Room& room) {
       float           side    = PI * SPHERE_R / 2.0f;
       const glm::vec2 cells[] = { { 0, 1 }, { 1, 1 }, { 2, 1 }, { 3, 1 }, { 3, 0 }, { 3, 2 } };
       for (std::uint32_t f = 0; f < 6; ++f)
-        addSpiral(out, s, (cells[f] + 0.5f) * side, 0.42f * side, 4.0f, 0.03f, f % 2 == 0);
+        // The face fixes the swirl's size, so a larger scale means a wider drag, fewer turns.
+        addSpiral(out, s, (cells[f] + 0.5f) * side, 0.42f * side, std::max(1.5f, 4.0f / scale), 0.03f * scale,
+                  f % 2 == 0);
       continue;
     }
     const char* recipe = name == "floor"       ? "chevron"
@@ -228,7 +232,7 @@ static void addGallery(std::vector<Stroke>& out, const Room& room) {
                        : name == "curved wall" ? "swirl"
                        : name == "pedestal"    ? "chevron"
                                                : "nonpareil";
-    addRecipe(out, s, tray, recipe, s);
+    addRecipe(out, s, tray, recipe, s, scale);
   }
 }
 
@@ -341,13 +345,17 @@ int main(int argc, char** argv) {
     bool        fromFile = args.options.count("strokes") > 0;
     std::string design   = args.options.count("design") ? args.options.at("design")
                                                         : (fromFile ? "none" : "gallery");
+    // --opt designscale=k draws the design and the stone ground k times larger (1: the original
+    // fine design, used by the 2026-11-30 numbers).
+    float designScale = args.options.count("designscale") ? std::stof(args.options.at("designscale")) : DESIGN_SCALE;
+    if (!(designScale > 0.0f)) throw std::runtime_error("--opt designscale= must be > 0");
     // The design goes under the file's strokes, as if the file were painted over it.
     std::vector<Stroke> designed;
     if (design == "gallery") {
-      addGallery(designed, roomData);
+      addGallery(designed, roomData, designScale);
     } else if (isRecipe(design)) {
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
-        addRecipe(designed, s, roomData.surfaces[s].traySize, design, s);
+        addRecipe(designed, s, roomData.surfaces[s].traySize, design, s, designScale);
     } else if (design != "none") {
       throw std::runtime_error("--opt design= wants gallery, none, chevron, nonpareil, feather or swirl");
     }
@@ -578,6 +586,7 @@ int main(int argc, char** argv) {
       header.baked     = baked;
       header.method    = method;
       header.ground    = ground;
+      header.groundScale = designScale;
       header.atlasSize = glm::vec2(atlasLayout.width, atlasLayout.height);
       for (std::size_t s = 0; s < atlasLayout.regions.size(); ++s) {
         const BakeRegion& r    = atlasLayout.regions[s];
@@ -631,7 +640,10 @@ int main(int argc, char** argv) {
     // grid cells they reach.
     PaintSettings paintSettings{};
     // --opt brushr=m sets the tine radius; [ and ] change it in the window.
-    paintSettings.radius    = args.options.count("brushr") ? std::stof(args.options.at("brushr")) : TINE_RADIUS;
+    // The window paints with a brush large enough to see on the design; headless runs keep the
+    // 3 cm tine the paint benchmarks were measured with.
+    paintSettings.radius    = args.options.count("brushr") ? std::stof(args.options.at("brushr"))
+                                                           : (args.headless ? TINE_RADIUS : BRUSH_RADIUS);
     if (!(paintSettings.radius > 0.0f)) throw std::runtime_error("--opt brushr= must be > 0");
     paintSettings.minStroke = MIN_STROKE;
     paintSettings.segment   = args.options.count("seglen") ? std::stof(args.options.at("seglen")) : SEGMENT_LEN;
@@ -1294,6 +1306,9 @@ int main(int argc, char** argv) {
           live.dragFrom = glm::vec4(painter.last, static_cast<float>(painter.surface), 0.0f);
           aim.w += AIM_HELD;
         }
+        // The brush ring, the size of the brush, is always on in the window.
+        live.dragFrom.w = paintSettings.radius;
+        aim.w += AIM_RING;
         if (showAim) aim.w += AIM_SHOW;
         live.aim = aim;
       };

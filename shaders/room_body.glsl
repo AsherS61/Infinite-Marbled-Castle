@@ -37,6 +37,7 @@ float segmentDistance(vec2 p, vec2 a, vec2 b) {
 const uint AIM_HIT  = 1u;
 const uint AIM_HELD = 2u;
 const uint AIM_SHOW = 4u;
+const uint AIM_RING = 8u;
 
 float lineCoverage(float distance, float pixel) {
   return 1.0 - smoothstep(AIM_WIDTH, AIM_WIDTH + pixel, distance);
@@ -47,11 +48,14 @@ float lineCoverage(float distance, float pixel) {
 vec2 overlayMarks(vec2 uv, float pixel) {
   uint flags = uint(u.aim.w);
   vec2 marks = vec2(0.0);
-  if ((flags & AIM_SHOW) == 0u) return marks;
+  if ((flags & (AIM_SHOW | AIM_RING)) == 0u) return marks;
 
-  uint here = drawSurface();
+  // The ring: the brush's size when the window sends it, the old fixed one otherwise.
+  uint  here   = drawSurface();
+  float radius = u.dragFrom.w > 0.0 ? u.dragFrom.w : AIM_RADIUS;
   if ((flags & AIM_HIT) != 0u && uint(u.aim.z) == here)
-    marks.x = max(marks.x, lineCoverage(abs(length(uv - u.aim.xy) - AIM_RADIUS), pixel));
+    marks.x = max(marks.x, lineCoverage(abs(length(uv - u.aim.xy) - radius), pixel));
+  if ((flags & AIM_SHOW) == 0u) return marks;
   // The line only makes sense while both ends are on this surface's tray.
   if ((flags & (AIM_HIT | AIM_HELD)) == (AIM_HIT | AIM_HELD) && uint(u.dragFrom.z) == here &&
       uint(u.aim.z) == here)

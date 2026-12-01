@@ -55,7 +55,8 @@ struct StrokeHeader {
   std::uint32_t method = METHOD_DIRECT;
   std::uint32_t ground = 0;  // GROUND_*: the base paint before any stroke
   glm::vec2     atlasSize{1.0f};  // texels
-  glm::vec2     pad1{0.0f};
+  float         groundScale = 1.0f;  // the ground is drawn this many times larger (designscale)
+  float         pad1        = 0.0f;
   BakeMap       bake[STROKE_MAX_SURFACES]{};
 };
 

@@ -13,6 +13,44 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-01: bolder design, bigger brush, brush ring
+
+**Why.** Painting was hard to see. A 3 cm brush dragged through the gallery's fine, dense pattern looked like more of the same pattern.
+
+| Brush | Pixels changed | What showed |
+| :- | :- | :- |
+| 3 cm | 4.4K of 921K | nothing visible |
+| 8 cm | 8.5K | a faint swirl |
+| 15 cm | 15.9K | a swirl, but camouflaged |
+
+(Painting a 3.6 m Lissajous on the back wall with `--opt paint=1 --opt brushr=r`.)
+
+**What.**
+- **`--opt designscale=k` (default 3):**
+  - every length in the recipes is multiplied by k: rake pitch and radius, comb gap and tine radius, swirl size and spacing;
+  - the stone ground is drawn k times larger: the shader evaluates it at p / k, passed in the stroke header's spare word;
+  - the sphere's swirls keep their size (the face fixes it), with wider drags and fewer turns.
+  - The gallery goes from 1,647 to 526 strokes.
+  - Default view room pass: direct 7.2 → 6.7 ms, hybrid unchanged at 0.44 ms, baked 0.08 → 0.05 ms.
+- **Brush:** the window starts at 12 cm. Headless runs keep 3 cm, so every paint benchmark stays comparable. `--opt brushr` overrides both.
+- **Brush ring:** in the window, the ring around the crosshair is drawn at the brush's radius and is always on. F3 still adds the drag line and stroke lines. Headless renders don't draw it.
+- **Python reference:** `--ground-scale k` in `mixwell_ref.py` and `compare_view.py` (default 3).
+
+**Checks.**
+- With design scale 3, a 12 cm cut on the back wall reads as a clear swirl.
+- GPU vs Python, stone ground alone, 1 spp: 44.5 dB at k = 3, 41.1 dB at k = 1. Commands:
+  ```sh
+  ./build/imc --headless --opt props=0 --knob 1 --opt strokes=empty.txt --opt ground=stone --save gpu_k1.png
+  reference/compare_view.py --strokes empty.txt --ground stone --ss 1 gpu_k1.png
+  ```
+- Debug: bakecheck `PASS`, and sync validation clean on accum + walk + paint.
+
+**Effect on earlier numbers.**
+- Every **gallery**-scene number in this log was measured at k = 1. `--opt designscale=1` reproduces them.
+- The back1000 / back10 / back100 scenes use the drops ground and no design, so they are unaffected.
+
+---
+
 ## 2026-12-01: atlas packing, bake catch-up, accum level fix (refinement tried, not kept), painting crash
 
 **Painting crash (fixed).**

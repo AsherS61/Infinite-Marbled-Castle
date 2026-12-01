@@ -254,9 +254,11 @@ def mw_unit(h):
 
 
 def base_paint(p, ground=None):
-    """ground: None for the drops ground, or the surface id for the stone ground (its palette)."""
+    """ground: None for the drops ground; for the stone ground, the surface id (its palette), or
+    (surface id, scale) for a ground drawn `scale` times larger (the engine's --opt designscale)."""
     if ground is not None:
-        return stone_ground(p, ground)
+        surface, scale = ground if isinstance(ground, tuple) else (ground, 1.0)
+        return stone_ground(p / scale, surface)
     home = np.floor(p / MW_DROP_CELL).astype(np.int64)
     n = len(p)
     hit = np.zeros(n, bool)
@@ -395,11 +397,13 @@ def main():
     ap.add_argument("--jobs", type=int, default=None, help="worker processes")
     ap.add_argument("--ground", choices=["drops", "stone"], default="drops",
                     help="base paint (the engine's --opt ground)")
+    ap.add_argument("--ground-scale", type=float, default=3.0,
+                    help="stone ground size (the engine's --opt designscale, default 3)")
     ap.add_argument("--out", default=os.path.join(ROOT, "report", "ref_tray.png"))
     a = ap.parse_args()
 
     strokes = load_strokes(a.strokes, a.surface)
-    ground = a.surface if a.ground == "stone" else None
+    ground = (a.surface, a.ground_scale) if a.ground == "stone" else None
     col = render_tray(*a.region, a.ppm, a.ss, strokes, a.jobs, ground=ground, step=a.step)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     Image.fromarray(to_png8(encode_srgb(col))).save(a.out)

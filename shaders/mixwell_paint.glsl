@@ -148,7 +148,8 @@ vec3 mwStoneGround(vec2 p, uint palette) {
 
 vec3 mwBasePaint(vec2 p) {
 #ifdef STROKES_GLSL_INCLUDED
-  if (baseGround() == MW_GROUND_STONE) return mwStoneGround(p, drawSurface());
+  // Scaling the point down draws the cells, veins and inner drops that many times larger.
+  if (baseGround() == MW_GROUND_STONE) return mwStoneGround(p / groundScale(), drawSurface());
 #endif
   return mwDropsGround(p);
 }
