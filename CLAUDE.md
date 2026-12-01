@@ -58,6 +58,9 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
     - R cycles brush presets (one tine / 5-tine rake / 9-tine comb, 50 cm). Comb tines must be thick, because thin Mixwell tines barely mark the design.
     - T plays a time-lapse of the room's strokes.
     - The studio look (`--opt shading=studio`, AO + key/fill + tone curve) is the default; `evaluate.py` pins `shading=plain`.
+  - **Topology:** `--opt solo=<surface>` and `evaluate.py topology` (the topology ablation).
+  - **Accum fix:** cells are now sized from the footprint warped by the recent strokes (sphere 24.8 → 31.4 dB), and samples are stratified (R2).
+  - **Raised ink:** `--opt relief` / `gloss`, studio only.
   - The eval suites have not been re-run since.
 
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
@@ -76,7 +79,7 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 - **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
 
 **Next:**
-- Re-run the evaluation suites (the atlas and the accum level fix change the numbers), then refresh the README status and the figures.
+- Re-run the evaluation suites, including `topology`. The atlas, design scale 3 and the accum fixes all change the numbers. Then refresh the README status and figures.
 - Accum: converge faster while walking.
 - Intel Arc numbers: run on the second machine (README, "Another GPU").
 - Merge PR #8 and tag `v1.0` (D3).

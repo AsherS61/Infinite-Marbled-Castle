@@ -136,18 +136,22 @@ void mwAccumFill(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, uint level, uint baked, ui
     uint   l    = level - r;
     float  size = acCellSize(l);
     ivec2  at   = ivec2(floor(q / size));
-    int    s    = acClaim(acCell(at, l));
+    AcCell c    = acCell(at, l);
+    int    s    = acClaim(c);
     if (s < 0) return;  // no room in the table
-    if (acPrepare(s, acEpoch((vec2(at) + 0.5) * size)) >= accumState.cap) continue;  // full: go finer
-    vec2 point = (vec2(at) + acRandom(pixel, 2u)) * size;
+    uint n = acPrepare(s, acEpoch((vec2(at) + 0.5) * size));
+    if (n >= accumState.cap) continue;  // full: go finer
+    // The cell's n-th sample goes to the n-th point of the R2 sequence, shifted by a per-cell
+    // random offset: stratified rather than random (measured +0.3 dB on a gallery wall
+    // close-up, no cost). Two lanes filling one cell in the same frame can share a point.
+    vec2 offset = vec2(acHash(c.print) & 0xffffu, acHash(c.print ^ 0x68bc21ebu) & 0xffffu) / 65536.0;
+    vec2 point  = (vec2(at) + fract(offset + float(n) * vec2(0.7548776662, 0.5698402910))) * size;
     acAdd(s, mwBasePaint(mwUndo(point, 0u, baked)));
     return;
   }
 }
 
-// The hybrid's evaluation; with level >= 0 it reads the baked marbling from the surface cache
-// at that level instead of from the bake.
-vec3 mwHybridCore(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid, int level) {
+vec3 mwHybrid(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
   uint baked = bakedCount();
   uint count = strokeCount();
   int  n     = min(grid, MW_HYBRID_MAX_GRID);
@@ -181,26 +185,32 @@ vec3 mwHybridCore(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid, int level) {
   for (int k = 0; k < n * n; ++k) {
     vec2 p = moved[k];
     if (!bakeCovers(p)) sum += mwBasePaint(mwUndo(p, 0u, baked));
-    else if (level >= 0) sum += mwCached(p, warpX, warpY, uint(level));
     else sum += sampleBake(p, warpX, warpY);
   }
   return sum / float(n * n);
 }
 
-vec3 mwHybrid(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
-  return mwHybridCore(trayUV, dUVdx, dUVdy, grid, -1);
-}
-
 // Accum: the hybrid, but where the bake would be magnified (a pixel smaller than a bake
 // texel) the baked marbling comes from the surface cache, which sharpens over frames while
 // the view holds, from the bake towards the exact box-filtered marbling of each cell.
+//
+// The cells are sized to the pixel's footprint where it lands once the recent strokes are
+// undone, not on screen: recent strokes can stretch it a lot (a rake compresses the paint
+// into fine lines), and cells sized to the screen pixel would then be too small and alias.
+// (Sized on screen, a sphere close-up under a feather's last rakes lost 4 dB to the hybrid.)
 vec3 mwAccum(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
-  int level = acLevel(max(length(dUVdx), length(dUVdy)), bakeTexelMetres());
+  uint baked = bakedCount();
+  uint count = strokeCount();
+  vec2 q     = mwUndo(trayUV, baked, count);
+  vec2 warpX = mwUndo(trayUV + dUVdx, baked, count) - q;
+  vec2 warpY = mwUndo(trayUV + dUVdy, baked, count) - q;
+  int  level = acLevel(max(length(warpX), length(warpY)), bakeTexelMetres());
   if (level < 0) return mwHybrid(trayUV, dUVdx, dUVdy, grid);
-  mwAccumFill(trayUV, dUVdx, dUVdy, uint(level), bakedCount(), strokeCount());
+  mwAccumFill(trayUV, dUVdx, dUVdy, uint(level), baked, count);
   // One sample a pixel: the cells are already box-filtered at about a pixel, and each extra
   // sample would cost four more cell reads.
-  return mwHybridCore(trayUV, dUVdx, dUVdy, 1, level);
+  if (!bakeCovers(q)) return mwBasePaint(mwUndo(q, 0u, baked));
+  return mwCached(q, warpX, warpY, uint(level));
 }
 
 // Select: direct where a pixel is under half a bake texel (the bake would be magnified),

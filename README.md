@@ -75,7 +75,9 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt timelapse=1` / `timelapseend=f` | headless: the timed frames replay the room's strokes from the bare ground (see Time-lapse) / stop at share f, so `--save` shows it part way |
 | `--opt timelapsesec=s` | window: seconds T's time-lapse takes (default 20) |
 | `--opt shading=s` | `studio` (default: key, fill and ambient light, ambient occlusion, a tone curve, a vignette) or `plain` (flat diffuse light; the evaluation and the Python comparisons use it) |
-| `--opt ao=a` / `vignette=v` | studio shading: ambient occlusion strength (default 1) / darkening at the frame's corners (default 0.35) |
+| `--opt ao=a` / `vignette=v` | studio shading: ambient occlusion strength (default 1; 0 with `solo`) / darkening at the frame's corners (default 0.35) |
+| `--opt relief=mm` / `gloss=g` | studio shading: raised ink, the height of the lightest ink in mm (default 2; 0 turns it off) / the key light's glint on the ink (default 0.25) |
+| `--opt solo=s` | one surface alone: `floor`, `back`, `left`, `curved`, `sphere`, `pedestal` or `pillar`. The others aren't drawn or picked, only that surface's strokes are kept, and the camera frames it (unless `eye`/`look`/`walkat` are given). For the topology ablation |
 | `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
 | `--opt paintspeed=m` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) |
 | `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room, for earlier measurements) |
@@ -179,7 +181,8 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
   - Light: a warm key light, a cool fill from the other side, and sky / floor-bounce ambient.
   - Ambient occlusion from a signed distance field of the room: planes, the curved wall's circle, the pillar, the pedestal and the sphere, five taps along the normal.
   - A filmic tone curve (ACES fit) and a soft vignette.
-  - It costs about 0.05 ms of room pass at 720p.
+  - Raised ink: the paint stands up in proportion to its luminance (`--opt relief`, 2 mm for the lightest ink). The normal is bumped with the surface gradient from screen-space derivatives (Mikkelsen 2010), so ink edges show as a thin embossed rim, clearest at close range, with a soft glint of the key light (`--opt gloss`). Inks are flat, so the relief lives at their edges.
+  - All of it costs about 0.05 ms of room pass at 720p.
   - `shading=plain` keeps the flat diffuse light, which `evaluate.py` and `compare_view.py` pin, so quality scores measure the marbling and stay comparable with earlier ones.
 
 #### Design and ground
@@ -243,6 +246,8 @@ Moving `baked` changes the atlas only inside the reach of the strokes it crosses
   - Blocks rather than single pixels, because a GPU wave runs as long as its slowest lane. Scattered single pixels made nearly every wave pay for a direct sample: 24 ms instead of 9.9 ms on a back-1000 close-up at a 25% rate.
   - The share is steered each frame from the room pass's GPU time towards `--opt accumms` (default 4 ms). It is cut in proportion when over the target and grows 10% a frame under it, so a dense close-up converges more slowly instead of slowing the frame.
 - **Display:** recent strokes are undone exactly, then the cells are read with a count-weighted bilinear blend, with the bake counting as `accumprior` samples. A view starts at the bake and sharpens with no pops.
+- **Cell size from the warped footprint:** cells are sized to the pixel's footprint where it lands once the recent strokes are undone, not on screen. Recent strokes can stretch it a lot: a rake compresses paint into fine lines. Sized on screen, a sphere close-up under the feather recipe's last rakes aliased and scored 24.8 dB against hybrid's 29.0. Sized after the warp it scores 31.4.
+- **Stratified samples:** a cell's n-th sample goes to the n-th point of an R2 sequence with a per-cell random offset (+0.3 dB on a wall close-up).
 - **Cost:** once converged, about 1 ms over the hybrid.
 - **Locality:** cells are hashed in 4 x 4 blocks to adjacent slots, so a bilinear read touches one or two cache lines.
 - **Invalidation:** the baked marbling changes only where the atlas is re-baked. The CPU bumps a per-tile epoch for those tiles and their neighbours, and a slot with an old epoch counts as empty, so painting never ghosts.
@@ -299,6 +304,7 @@ Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r ext
 - **scaling:** 10 / 100 / 1,000 strokes.
 - **motion:** quality at each keyframe after walking there, per run (accum and TAA included).
 - **converge:** quality over frames held still, and flicker, for accum (also with half-pixel cells, and refined) and TAA.
+- **topology:** the topology ablation. Each surface alone (`--opt solo`), framed to fill the view, all with the same recipe (`feather`). For every method: quality after 64 frames held against 256 spp, room pass per covered megapixel, and frame p99 while painting. `--solos` picks surfaces.
 - **repeat:** the still walk 5 times per run, for run-to-run spread.
 - **res1440:** the still walk at 2560x1440.
 - **`--tag name`:** results and figures for another GPU go to their own subfolders.

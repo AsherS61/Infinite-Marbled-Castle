@@ -51,14 +51,33 @@ vec3 lkTonemap(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
+// Raised ink: the paint stands up from the surface in proportion to its luminance (light
+// inks and veins a little proud), so ink boundaries catch the light as small ridges. The
+// normal is bumped with the surface gradient from screen-space derivatives (Mikkelsen 2010),
+// which needs no tangent frame. The same height step spans more surface per pixel further
+// away, so the relief fades with distance by itself.
+vec3 lkRelief(vec3 n, vec3 p, vec3 albedo) {
+  float h    = u.look2.x * dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+  vec3  dpdx = dFdxFine(p);
+  vec3  dpdy = dFdyFine(p);
+  vec3  r1   = cross(dpdy, n);
+  vec3  r2   = cross(n, dpdx);
+  float det  = dot(dpdx, r1);
+  if (abs(det) < 1e-12) return n;
+  vec3 grad = sign(det) * (dFdxFine(h) * r1 + dFdyFine(h) * r2);
+  return normalize(abs(det) * n - grad);
+}
+
 // Linear albedo at world point p with normal n -> linear colour, before the sRGB encode.
 vec3 studioShade(vec3 albedo, vec3 p, vec3 n) {
   vec3 v = normalize(u.eye.xyz - p);
   if (dot(n, v) < 0.0) n = -n;  // meshes are two-sided: light the side we see
+  vec3 nGeom = n;
+  n = lkRelief(n, p, albedo);
 
   vec3  key   = normalize(u.light.xyz);
   vec3  fillL = normalize(vec3(-key.x, 0.35, -key.z));
-  float ao    = lkOcclusion(p, n);
+  float ao    = lkOcclusion(p, nGeom);
 
   const vec3 KEY_COLOR    = vec3(1.00, 0.90, 0.76);
   const vec3 FILL_COLOR   = vec3(0.62, 0.74, 1.00);
@@ -68,7 +87,10 @@ vec3 studioShade(vec3 albedo, vec3 p, vec3 n) {
   vec3 light = KEY_COLOR * 1.05 * max(dot(n, key), 0.0) * mix(1.0, ao, 0.5)
              + FILL_COLOR * 0.35 * max(dot(n, fillL), 0.0) * ao
              + mix(BOUNCE_COLOR, SKY_COLOR, 0.5 + 0.5 * n.y) * 0.55 * ao;
-  vec3 c = lkTonemap(albedo * light * 1.25);
+  // A soft glint of the key light, as on glossy ink: it is what makes the relief read.
+  vec3  halfway = normalize(key + v);
+  float glint   = u.look2.y * pow(max(dot(n, halfway), 0.0), 48.0) * max(dot(nGeom, key), 0.0);
+  vec3 c = lkTonemap(albedo * light * 1.25 + KEY_COLOR * glint);
 
   // Vignette: a gentle darkening towards the corners of the frame.
   vec2  s = (gl_FragCoord.xy / u.resolution - 0.5) * vec2(u.resolution.x / u.resolution.y, 1.0);

@@ -315,6 +315,45 @@ def suite_converge(a):
     show(rows, ["scene", "t", "run", "frames", "psnr_db", "flip", "room_median_ms", "flicker"])
 
 
+SOLOS = ["back", "left", "floor", "curved", "sphere", "pillar", "pedestal"]
+TOPOLOGY = {"back": "flat", "left": "flat", "floor": "flat", "curved": "curved",
+            "sphere": "sphere", "pillar": "cylinder", "pedestal": "cylinder"}
+SKY_BYTES = np.array([158, 181, 209], np.uint8)  # SKY in src/imc.cpp, as the UNORM target stores it
+
+
+def suite_topology(a):
+    """The topology ablation: each surface alone (--opt solo), framed to fill the view, all with
+    the same recipe (feather). Still: quality after 64 frames held (so accum and TAA have
+    converged a while) against 256 spp, and room-pass cost per covered megapixel. Painting:
+    frame and room p99 while a curve is painted on it."""
+    rows = []
+    w, h = (int(v) for v in a.quality_size.split("x"))
+    for solo in a.solos:
+        base = [f"solo={solo}", "design=feather"]
+        truth_file = os.path.join(WORK, f"t_{solo}_feather_ds{GALLERY_SCALE}_truth.png")
+        if not os.path.exists(truth_file):
+            run(a, "gallery", base + ["method=direct", "accumulate=16"], knob=4, save=truth_file,
+                size=a.quality_size, frames=2)
+        truth = np.asarray(Image.open(truth_file).convert("RGB"))
+        mask = surface_mask(truth, SKY_BYTES)
+        cover = float(mask.mean())
+        for label, (knob, opts) in RUNS.items():
+            path = os.path.join(WORK, f"t_{solo}_{label}.png")
+            row, _ = run(a, "gallery", base + opts, knob=knob, save=path, size=a.quality_size, frames=64)
+            p, f, _ = score(path, truth, mask)
+            paint, _ = run(a, "gallery", base + opts + ["paint=1"], knob=knob, size=a.quality_size, frames=240)
+            room = row.get("room_median_ms")
+            rows.append({"surface": solo, "topology": TOPOLOGY[solo], "run": label, "coverage": round(cover, 3),
+                         "psnr_db": p, "flip": f, "room_median_ms": room,
+                         "room_ms_per_mpx": room / (cover * w * h / 1e6) if room else None,
+                         "paint_frame_p99_ms": paint.get("frame_p99_ms"),
+                         "paint_room_p99_ms": paint.get("room_p99_ms")})
+            print(f"  {solo} {label}: {p:.1f} dB, room {room} ms, painting frame p99 {paint.get('frame_p99_ms')} ms")
+    write_csv("topology.csv", rows)
+    show(rows, ["surface", "run", "coverage", "psnr_db", "flip", "room_median_ms", "room_ms_per_mpx",
+                "paint_frame_p99_ms"])
+
+
 def suite_quality(a):
     os.makedirs(WORK, exist_ok=True)
     size = a.quality_size
@@ -548,18 +587,43 @@ def suite_plots(a):
             fig.tight_layout()
             fig.savefig(os.path.join(FIGURES, "ablate_recent.png"), dpi=150)
             plt.close(fig)
+    rows = read_csv("topology.csv")
+    if rows:
+        surfaces = list(dict.fromkeys(r["surface"] for r in rows))
+        runs = list(dict.fromkeys(r["run"] for r in rows))
+        fig, axes = plt.subplots(1, 3, figsize=(13, 3.6))
+        width = 0.8 / len(runs)
+        for k, run_name in enumerate(runs):
+            for ax, key in zip(axes, ("room_ms_per_mpx", "psnr_db", "paint_frame_p99_ms")):
+                vals = [next((r[key] for r in rows if r["surface"] == s and r["run"] == run_name), np.nan)
+                        for s in surfaces]
+                ax.bar(np.arange(len(surfaces)) + (k - (len(runs) - 1) / 2) * width, vals, width,
+                       color=colors.get(run_name, "#888888"), label=run_name)
+        for ax, title in zip(axes, ("room pass per covered megapixel (ms)", "PSNR vs 256 spp, 64 frames held (dB)",
+                                    "frame p99 while painting (ms)")):
+            ax.set_xticks(np.arange(len(surfaces)))
+            ax.set_xticklabels([f"{s}\n({next(r['topology'] for r in rows if r['surface'] == s)})" for s in surfaces],
+                               fontsize=8)
+            ax.set_title(title, fontsize=10)
+        axes[0].set_yscale("log")
+        axes[2].set_yscale("log")
+        axes[0].legend(fontsize=7, ncol=2)
+        fig.tight_layout()
+        fig.savefig(os.path.join(FIGURES, "topology.png"), dpi=150)
+        plt.close(fig)
     print(f"  -> figures in {os.path.relpath(FIGURES, ROOT)}")
 
 
 SUITES = {"walk": suite_walk, "scaling": suite_scaling, "quality": suite_quality,
           "motion": suite_motion, "converge": suite_converge, "ablate": suite_ablate,
-          "repeat": suite_repeat, "res1440": suite_res1440, "plots": suite_plots}
+          "repeat": suite_repeat, "res1440": suite_res1440, "topology": suite_topology, "plots": suite_plots}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("suites", nargs="+", choices=list(SUITES) + ["all"])
     ap.add_argument("--scenes", nargs="+", default=["gallery", "back1000"])
+    ap.add_argument("--solos", nargs="+", default=SOLOS, choices=SOLOS, help="topology suite: surfaces")
     ap.add_argument("--size", default="1920x1080", help="timing runs (the success criteria are at 1080p)")
     ap.add_argument("--quality-size", default="1280x720", help="quality runs (truth is 256 spp)")
     ap.add_argument("--frames", type=int, default=600, help="timed frames per walk (one walk)")

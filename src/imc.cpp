@@ -34,6 +34,8 @@ static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 static constexpr float PI = 3.14159265358979f;
 
 static constexpr float LOOK_AO       = 1.0f;   // studio look: ambient occlusion strength (--opt ao=)
+static constexpr float LOOK_GLOSS     = 0.25f; // studio look: strength of the key light's glint on the ink (--opt gloss=)
+static constexpr float LOOK_RELIEF_MM = 2.0f;  // studio look: raised-ink height of the lightest ink, mm (--opt relief=)
 static constexpr float LOOK_VIGNETTE = 0.35f;  // studio look: darkening at the frame's corners (--opt vignette=)
 
 static constexpr std::uint32_t MAX_STROKES  = 16384;
@@ -152,6 +154,23 @@ static Room buildRoom(bool props) {
 
   return room;
 }
+
+// --opt solo= views: each surface alone, framed from inside the room.
+struct SoloView {
+  const char* alias;
+  const char* surface;
+  glm::vec3   eye, look;
+};
+// Each is framed so the surface fills most of the frame, from 1-2.5 m (props closer, being small).
+static const SoloView SOLO_VIEWS[] = {
+  { "floor", "floor", { 0.0f, 2.2f, 1.0f }, { 0.0f, 0.0f, -1.2f } },
+  { "back", "back wall", { 0.0f, 2.0f, -1.5f }, { 0.0f, 2.0f, -4.0f } },
+  { "left", "left wall", { -1.5f, 2.0f, 0.0f }, { -4.0f, 2.0f, 0.0f } },
+  { "curved", "curved wall", { 2.5f, 2.0f, 0.0f }, { 5.0f, 2.0f, 0.0f } },
+  { "sphere", "sphere", { -1.6f, 1.45f, -0.25f }, { -1.6f, 1.384f, -1.2f } },
+  { "pedestal", "pedestal", { -1.6f, 0.6f, -0.1f }, { -1.6f, 0.5f, -1.2f } },
+  { "pillar", "pillar", { 2.4f, 2.0f, -1.2f }, { 2.4f, 2.0f, -2.2f } },
+};
 
 // What the crosshair points at: the ray through the centre of the screen.
 // Returns (tray uv, surface id, AIM_HIT), or all zeros when it points at the sky.
@@ -300,6 +319,26 @@ int main(int argc, char** argv) {
 
     bool    props    = !(args.options.count("props") && args.options.at("props") == "0");
     Room    roomData = buildRoom(props);
+    // --opt solo=<surface>: the room has that one surface only (the topology ablation). The
+    // others' triangles are made degenerate, so they are never drawn or picked while every
+    // surface keeps its id, its index range and its atlas region.
+    const SoloView* soloView = nullptr;
+    std::uint32_t   solo     = static_cast<std::uint32_t>(roomData.surfaces.size());  // none
+    if (args.options.count("solo")) {
+      const std::string& want = args.options.at("solo");
+      for (const SoloView& v : SOLO_VIEWS)
+        if (want == v.alias || want == v.surface) soloView = &v;
+      for (std::uint32_t s = 0; soloView != nullptr && s < roomData.surfaces.size(); ++s)
+        if (roomData.surfaces[s].name == soloView->surface) solo = s;
+      if (solo == roomData.surfaces.size())
+        throw std::runtime_error("--opt solo= wants floor, back, left, curved, sphere, pedestal or pillar "
+                                 "(the last three need props)");
+      for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
+        if (s == solo) continue;
+        const Surface& other = roomData.surfaces[s];
+        std::fill_n(roomData.mesh.indices.begin() + other.firstIndex, other.indexCount, 0u);
+      }
+    }
     GpuMesh room     = uploadMesh(dev, roomData.mesh);
 
     // --opt eye=x,y,z / look=x,y,z place the camera (metres), e.g. for close-up comparisons.
@@ -312,8 +351,10 @@ int main(int argc, char** argv) {
         throw std::runtime_error(std::string("--opt ") + name + "= wants x,y,z");
       return v;
     };
-    glm::vec3 eye  = vec3Option("eye", glm::vec3(0.0f, 1.6f, 3.5f));
-    glm::vec3 look = vec3Option("look", glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
+    // Solo: a view framed on the surface, about as far from it as the default view is from
+    // the back wall's centre area, unless eye / look are given.
+    glm::vec3 eye  = vec3Option("eye", soloView ? soloView->eye : glm::vec3(0.0f, 1.6f, 3.5f));
+    glm::vec3 look = vec3Option("look", soloView ? soloView->look : glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
     // --opt walkat=t: the scripted walk's pose at time t in [0, 1), e.g. for a reference image
     // of one of the walk's views.
     if (args.options.count("walkat")) {
@@ -337,9 +378,14 @@ int main(int argc, char** argv) {
     {
       std::string look = args.options.count("shading") ? args.options.at("shading") : "studio";
       if (look != "studio" && look != "plain") throw std::runtime_error("--opt shading= wants studio or plain");
-      float ao       = args.options.count("ao") ? std::stof(args.options.at("ao")) : LOOK_AO;
+      // Solo: no occlusion by default, since the room it would come from isn't drawn.
+      float ao       = args.options.count("ao") ? std::stof(args.options.at("ao")) : (soloView ? 0.0f : LOOK_AO);
       float vignette = args.options.count("vignette") ? std::stof(args.options.at("vignette")) : LOOK_VIGNETTE;
       params.look    = glm::vec4(look == "studio" ? 1.0f : 0.0f, props ? 1.0f : 0.0f, ao, vignette);
+      // --opt relief=mm: how far the lightest ink stands proud of the surface (0 turns it off).
+      float relief   = args.options.count("relief") ? std::stof(args.options.at("relief")) : LOOK_RELIEF_MM;
+      float gloss    = args.options.count("gloss") ? std::stof(args.options.at("gloss")) : LOOK_GLOSS;
+      params.look2   = glm::vec4(relief / 1000.0f, gloss, 0.0f, 0.0f);
     }
     params.eye        = glm::vec4(cam.eye(), 1.0f);
     params.view       = cam.view();
@@ -389,6 +435,10 @@ int main(int argc, char** argv) {
       else if (g == "stone") ground = GROUND_STONE;
       else throw std::runtime_error("--opt ground= wants drops or stone");
     }
+    // Solo: only the strokes on that surface.
+    if (solo < roomData.surfaces.size())
+      strokes.erase(std::remove_if(strokes.begin(), strokes.end(), [&](const Stroke& s) { return s.surface != solo; }),
+                    strokes.end());
     if (strokes.size() > MAX_STROKES)
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),

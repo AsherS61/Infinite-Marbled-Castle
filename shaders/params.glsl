@@ -18,6 +18,7 @@ layout(set = 0, binding = 0) uniform Params {
   mat4  prevViewProj;  // TAA: last frame's unjittered projection * view
   vec4  taa;           // TAA: x blend weight of the new frame (0: no history), y clamp on, zw jitter in pixels
   vec4  look;          // mode 0 shading: x studio look on, y props in the room (AO), z AO strength, w vignette
+  vec4  look2;         // studio look: x raised-ink height, metres per unit of ink luminance, y gloss
 } u;
 
 layout(set = 0, binding = 1) uniform sampler2D tex0;

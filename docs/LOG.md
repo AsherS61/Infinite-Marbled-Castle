@@ -13,6 +13,52 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-01: solo surfaces and the topology suite, accum fix, raised ink
+
+**Why.**
+- The proposal's topology ablation (flat / curved / sphere) had never been measured on its own: the walk mixes every surface in one frame.
+- For presentation, the ink should look like it has some body. Real geometry deformation was ruled out: Mixwell is a 2D surface flow, and every part of the pipeline is keyed to the undeformed trays.
+
+**Solo** (`--opt solo=floor|back|left|curved|sphere|pedestal|pillar`).
+- The other surfaces' triangles are made degenerate before upload, so they're never drawn or picked, and every surface keeps its id, index range and atlas region.
+- Only the solo surface's strokes are kept, and the camera frames it from 1–2.5 m.
+- AO is off by default in solo, since the room it would come from isn't there.
+- Coverage of the frame at 720p: walls 99–100%, floor 84%, sphere 34%, pillar 30%, pedestal 19%.
+
+**Topology suite** (`evaluate.py topology`, `topology.csv`, `docs/figures/topology.png`).
+- Per surface, all with the `feather` recipe, and per method:
+  - PSNR / FLIP after 64 frames held, against 256 spp;
+  - room pass per covered megapixel;
+  - frame p99 while painting.
+- Smoke-tested on the sphere (6 s). The full run is pending, with the other suites.
+
+**Accum bug found by the topology suite, and fixed.**
+- **Symptom:** on the sphere close-up (`feather`, 64 frames held), accum scored **24.8 dB**, below hybrid (29.0) and 4-spp direct (28.1). Its edges were sharp but wrong.
+- **What it wasn't:**
+  - not a shift: the best alignment to the truth was (0, 0);
+  - not sample noise: stratifying the samples changed nothing;
+  - not cell size: `accumbias` ±1 gave 24.7 / 25.7 dB.
+- **What it was:** with `recent=0` accum scored 28.1. Accum sized its cells from the pixel's footprint *on screen* but read them where the pixel lands *after the recent strokes are undone*. The feather recipe's last strokes are rakes, which compress the paint into fine lines, so the warped footprint was far larger than the cells, and the cells aliased. Hybrid already uses the warped footprint for its bake lookup.
+- **Fix:** accum undoes the recent strokes at the pixel and at its two neighbours (as hybrid does at 1 spp) and sizes the cells to that warped footprint.
+- **Result:** sphere **24.8 → 31.4 dB** (FLIP 0.037 → 0.026), now above hybrid and direct.
+- **Stratified fill (kept):** a cell's n-th sample takes the n-th R2 point with a per-cell random offset. The sphere is unchanged (±0.05 dB); the gallery left wall close-up (design scale 3, 256 frames) goes 33.3 → 33.6 dB.
+- **Every accum number before this changes wherever recent strokes warp the view.** Re-run converge and motion with the other suites.
+
+**Raised ink** (studio shading only; `--opt relief=mm`, default 2; `--opt gloss=g`, default 0.25).
+- **What:** the height is proportional to the ink's luminance. The normal is bumped from the surface gradient (Mikkelsen 2010) with fine screen-space derivatives, and a soft Blinn glint of the key light makes it read. AO uses the geometric normal.
+- **Result:** inks are flat, so the relief shows as a thin embossed rim on ink edges, clearest at close range, and fades with distance by itself.
+- **Cost:** default view room pass 0.497 → 0.501 ms.
+- **Rejected:** coarse derivatives stair-stepped the edges, and diffuse light alone didn't show the relief, hence the glint.
+
+**Checks.** Debug, sync validation clean on:
+- solo sphere + accum + paint;
+- solo curved + walk;
+- accum + walk + paint (full room).
+
+Bakecheck `PASS`; the stroke grid matches a rebuild.
+
+---
+
 ## 2026-12-01: comb brush, time-lapse, studio look (AO + lighting)
 
 **Why.** For presentation: painting that reads as marbling, an opening shot that shows how a design is made, and less flat shading. Each was to be dropped if it cost too much.
