@@ -4,10 +4,19 @@ Real-time Mixwell marbling painted onto 3D surfaces (flat, curved and spherical 
 
 Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (James & James, SIGGRAPH 2026, TOG 45(4)).
 
-**Status:** W1 skeleton.
-- A first-person test room (floor, flat walls, a curved wall) plus showcase objects (a sphere on a pedestal, a pillar) renders through `marble()`.
-- A centre crosshair picks a surface and a tray point (CPU raycast), and left-drag records a drag on it (F3 shows it).
-- Mixwell itself is not in yet.
+**Status** (2026-11-30; see [docs/LOG.md](docs/LOG.md) for every step and its measurements):
+- **The room:** a first-person room with flat, curved, cylindrical and spherical surfaces, marbled by Mixwell strokes on a stone ground (a gallery of classic recipes). Hold the left button to paint live curves.
+- **Five ways to draw it:**
+  - `direct`: every stroke per pixel
+  - `baked`: a mipmapped atlas
+  - `hybrid`: old strokes baked, new ones direct
+  - `select`: direct where the bake would be magnified
+  - `accum`: hybrid plus a surface cache that sharpens close-ups over frames
+- **Comparison baseline:** a "1 sample + TAA" baseline.
+- **Evaluation:** a scripted walk and a runner (`reference/evaluate.py`) for timing, scaling, quality (PSNR / FLIP against 256 spp and a Python reference), motion, convergence and ablations.
+- **Headline results** (RX 6650 XT, 1080p):
+  - Hybrid walk p99 is 1.5 ms, 3.3–5.6 ms while painting, and the same with 10 or 1,000 strokes.
+  - At close-ups held still, accum reaches 30.1 dB with FLIP 0.041, against TAA's 24.3 dB and 0.136.
 
 ## Build and run
 
@@ -57,6 +66,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt csv=f.csv` | headless: one row a timed frame (each pass's ms, CPU stroke update, strokes / baked / direct) |
 | `--opt overlay=1` | start with the F3 overlay on |
 | `--opt seglen=m` | live painting: metres of drag per committed segment (default 0.03) |
+| `--opt brushr=m` | live painting: tine radius in metres (default 0.03; `[` / `]` change it in the window) |
 | `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
 | `--opt paintspeed=m` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) |
 | `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room, for earlier measurements) |
@@ -74,6 +84,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Shift | run (3x) |
 | Scroll | walking speed |
 | Left button held | paint live: move the crosshair and a curve follows it, one segment at a time (see Live painting) |
+| [ / ] | brush radius down / up (x1.25, 0.5–25 cm; default 3 cm, `--opt brushr=m`) |
 | Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: aim ring, drag in progress (orange), recorded strokes (blue) |
@@ -118,7 +129,7 @@ Every surface carries a *tray UV*: its position on the unrolled surface, in metr
 
 Surface ids: 0 floor, 1 back wall, 2 left wall, 3 curved wall, 4 sphere, 5 pedestal, 6 pillar. Ids 4–6 exist unless `--opt props=0`. The engine allows at most 8 surfaces (`STROKE_MAX_SURFACES`).
 
-`room.frag` calls `marble(trayUV, dFdx(uv), dFdy(uv))` and expects linear RGB back. The two derivatives are the pixel footprint, which lets the pattern filter itself at a distance. The current body is a filtered checker with stripes as a placeholder. Replace it with the Mixwell evaluation and keep the signature.
+`room.frag` calls `marble(trayUV, dFdx(uv), dFdy(uv))` and expects linear RGB back. The two derivatives are the pixel footprint, which lets the pattern filter itself at a distance. It evaluates Mixwell (`marble.glsl`): the strokes, newest first, through the authors' reverse-drift fields, then the base paint where the point started.
 
 ### Strokes
 
@@ -255,7 +266,10 @@ Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r ext
 - **walk:** the scripted walk per method, still and while painting.
 - **scaling:** 10 / 100 / 1,000 strokes.
 - **motion:** quality at each keyframe after walking there, per run (accum and TAA included).
-- **converge:** quality over frames held still, and flicker, for accum and TAA.
+- **converge:** quality over frames held still, and flicker, for accum (also with half-pixel cells) and TAA.
+- **repeat:** the still walk 5 times per run, for run-to-run spread.
+- **res1440:** the still walk at 2560x1440.
+- **`--tag name`:** results and figures for another GPU go to their own subfolders.
 - **quality:** PSNR and FLIP against a 256-spp reference at the walk's keyframes, plus a samples-per-pixel ablation.
 - **ablate:** the hybrid recent window, the bake budget, and binning.
 - **plots:** draws the figures.
@@ -271,9 +285,52 @@ Results and their interpretation are in [docs/LOG.md](docs/LOG.md), the project 
 
 ## Hardware tested
 
-| GPU | Driver | Vulkan |
-| :- | :- | :- |
-| AMD Radeon RX 6650 XT (RADV NAVI23) | Mesa 26.2.3 | 1.4.354 |
+| GPU | Driver | Vulkan | CPU, OS |
+| :- | :- | :- | :- |
+| AMD Radeon RX 6650 XT, 8 GB (RADV NAVI23) | Mesa 26.2.3 (results up to 2026-10-25), Mesa 26.2.6 (results from 2026-11-30) | 1.4.354 | Intel Core i5-12400F, 16 GB, CachyOS (Linux 7.3) |
+| Intel Arc (Core Ultra 125H iGPU) | not measured yet | | second machine |
+
+Toolchain used: GCC 16.2, CMake 4.5, glslc (shaderc 2026.4), Python 3.14 with numpy, Pillow, matplotlib and flip-evaluator.
+
+## Reproducing the results
+
+1. **Build and check:**
+
+   ```sh
+   make imc TYPE=Debug ARGS="--headless --opt bakecheck=1"        # Debug: validation layers on
+   VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true ./build/imc --headless --opt method=accum --opt walk=1 --opt paint=1 --opt frames=60
+   make imc ARGS="--headless --save report/room.png"              # back to Release before timing anything
+   ```
+
+   - The Debug runs should print no validation messages, and `bakecheck` should end in `PASS`.
+   - `make` builds into `build/` for either type, so time only after the Release rebuild.
+
+2. **Datasets.** Every scene is generated or checked in, with no downloads:
+   - **gallery:** the default room. Its strokes come from `src/utils/Design.cpp`; write them out with `--opt savestrokes=f.txt`.
+   - **back1000 / back10 / back100:** `reference/gen_strokes.py --layout back --count N --seed 0`. `reference/evaluate.py` writes these to `report/eval/work/back_N.txt` itself.
+   - **test_strokes:** `reference/test_strokes.txt`, a small scene for the Python reference.
+
+3. **Evaluation:**
+
+   ```sh
+   python3 -m venv --system-site-packages .venv && .venv/bin/pip install flip-evaluator
+   .venv/bin/python reference/evaluate.py walk scaling quality motion converge ablate repeat res1440 plots
+   ```
+
+   This takes about 45 min on the 6650 XT. CSVs go to `reference/results/eval/`, figures to `docs/figures/`, and the interpretation is in `docs/LOG.md`.
+
+4. **GPU vs the Python reference:** `reference/compare_view.py`; see its docstring for the commands.
+
+5. **Another GPU** (for example the Intel Arc 125H machine), into its own folders:
+
+   ```sh
+   make imc ARGS="--headless"     # build and check that it runs; note the gpu line it prints
+   .venv/bin/python reference/evaluate.py walk scaling res1440 repeat plots --tag arc --scenes gallery back1000 --size 1920x1080
+   ```
+
+   - Results go to `reference/results/eval/arc/` and figures to `docs/figures/arc/`. Every CSV row records the GPU name.
+   - On a slower GPU, add `--frames 300` to halve the time.
+   - For the record, also send `vulkaninfo --summary` (driver and Vulkan version).
 
 ## Credits, licenses, AI use
 
@@ -285,4 +342,12 @@ Results and their interpretation are in [docs/LOG.md](docs/LOG.md), the project 
 - `shaders/mixwell_brush.glsl`, `shaders/mixwell_segment.glsl` (a copy of its segment integrator with a step parameter), and the brush maths ported in `reference/mixwell_ref.py`: from the Mixwell release, MIT, (c) 2026 Doug L. James and Ethan James, github.com/dougjam/mixwell-2026 @ cd55250. The SPDX header is kept in the GLSL files.
 - lowbias32 integer hash (in `shaders/mixwell_paint.glsl`): Chris Wellons, hash-prospector (public domain).
 - stb_image / stb_image_write: public domain / MIT (`external/stb-LICENSE.txt`).
-- AI use: the W1 skeleton (framework adaptation, room, camera, placeholder shader) was written with Claude Code. Every step was built and checked by rendering headless screenshots of each debug mode.
+- The Mixwell MIT licence text: `external/mixwell-LICENSE.txt`.
+- flip-evaluator (NVIDIA FLIP, BSD-3-Clause): used only by the evaluation scripts, installed from PyPI into `.venv`, not bundled.
+
+**Assets and ethics.**
+- **No third-party assets.** All geometry is generated in code (`src/utils/Mesh.cpp`). The marbling is computed from strokes. The palettes and designs were chosen by us (`mixwell_paint.glsl`, `Design.cpp`).
+- **No game, film or scanned content.** The *Demon Slayer* Infinity Castle is mood inspiration for the theme only: no model, texture or image from it, or from any other game or film, is used. Concept images in the proposal that came from third-party art are mood references only and are not part of this repository.
+- **No personal data.** The app records only mouse strokes on its own walls.
+
+**AI use.** Claude Code was used throughout, for code, runs and documentation. [docs/AI_USE.md](docs/AI_USE.md) lists what it did, how each part was checked, and every correction made to AI-written code.

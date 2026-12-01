@@ -15,9 +15,12 @@ Suites (each writes CSVs to reference/results/eval/; renders go to report/eval/w
   converge  PSNR / FLIP after N frames held still at the two wall close-ups, for accum and
             TAA, and flicker: the mean change from frame N to N + 1 once converged
   ablate    hybrid painting: the recent window K, the bake budget, and stroke binning on/off
+  repeat    the still walk --reps times per run: mean and spread of the frame median / p99
+  res1440   the still walk at 2560x1440 per run (the criterion "1440p median <= 25 ms")
   plots     figures from whatever CSVs exist, into docs/figures/
     python3 reference/evaluate.py walk
     python3 reference/evaluate.py all --frames 300
+    python3 reference/evaluate.py walk scaling res1440 --tag arc    # another GPU: its own folders
 Run with .venv/bin/python for FLIP (a venv with the system packages plus flip-evaluator).
 Frames are timed back to back offscreen with vsync off, so "frames" are GPU frames, not
 display refreshes. Keep every frame at <= 16 spp (amdgpu ring timeouts above that).
@@ -60,6 +63,7 @@ MAX_DIRECT = re.compile(r"at most (\d+) strokes past the bake boundary")
 LATENCY = re.compile(r"latency: (\d+) strokes baked after median (\d+) frames, p95 (\d+), max (\d+); (\d+) still")
 NO_LATENCY = re.compile(r"latency: no painted stroke reached the bake; (\d+) still")
 SEGMENTS = re.compile(r"paint\s+(\d+) segments over")
+GPU_LINE = re.compile(r"^\s+gpu\s+(.+?)\s*$", re.M)
 UPDATE = re.compile(r"cpu stroke update\s+median ([\d.]+) ms, p99 ([\d.]+) ms")
 
 
@@ -95,6 +99,9 @@ def run(a, scene, opts=(), knob=0, save=None, size=None, frames=None):
     t = time.time()
     out = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=a.timeout).stdout
     row = {"wall_s": round(time.time() - t, 1)}
+    m = GPU_LINE.search(out)
+    if m:
+        row["gpu"] = m.group(1)
     in_table = False
     for line in out.splitlines():
         if "gpu passes" in line:
@@ -270,8 +277,8 @@ def suite_motion(a):
 
 
 def suite_converge(a):
-    runs = {"accum": RUNS["accum"], "taa": RUNS["taa"],
-            "taa, no clamp": (1, ["method=direct", "taa=1", "taaclamp=0"])}
+    runs = {"accum": RUNS["accum"], "accum, half-pixel cells": (0, ["method=accum", "accumbias=-1"]),
+            "taa": RUNS["taa"], "taa, no clamp": (1, ["method=direct", "taa=1", "taaclamp=0"])}
     rows = []
     for scene in a.scenes:
         for t in (KEYFRAMES[1], KEYFRAMES[3]):  # back wall and left wall at 1.4 m
@@ -338,6 +345,39 @@ def suite_quality(a):
                             "room_mean_ms": float(np.mean([r["room_median_ms"] for r in sel]))})
     write_csv("quality_summary.csv", summary)
     show(summary, ["scene", "run", "psnr_mean_db", "psnr_min_db", "flip_mean", "room_mean_ms"])
+
+
+def suite_repeat(a):
+    """Run-to-run spread: every run's still walk, --reps times."""
+    rows, summary = [], []
+    for scene in a.scenes:
+        for label, (knob, opts) in RUNS.items():
+            got = []
+            for rep_i in range(a.reps):
+                row, _ = run(a, scene, opts + ["walk=1"], knob=knob)
+                got.append(row)
+                rows.append({"scene": scene, "run": label, "rep": rep_i, **row})
+            med = np.array([r["frame_median_ms"] for r in got])
+            p99 = np.array([r["frame_p99_ms"] for r in got])
+            summary.append({"scene": scene, "run": label, "reps": a.reps,
+                            "median_mean_ms": float(med.mean()), "median_std_ms": float(med.std(ddof=1)) if len(med) > 1 else 0.0,
+                            "p99_mean_ms": float(p99.mean()), "p99_std_ms": float(p99.std(ddof=1)) if len(p99) > 1 else 0.0,
+                            "p99_cv_percent": float(100 * p99.std(ddof=1) / p99.mean()) if len(p99) > 1 else 0.0})
+            print(f"  {scene} {label}: p99 {p99.mean():.2f} +- {summary[-1]['p99_std_ms']:.2f} ms")
+    write_csv("repeat.csv", rows)
+    write_csv("repeat_summary.csv", summary)
+    show(summary, ["scene", "run", "reps", "median_mean_ms", "median_std_ms", "p99_mean_ms", "p99_std_ms", "p99_cv_percent"])
+
+
+def suite_res1440(a):
+    rows = []
+    for scene in a.scenes:
+        for label, (knob, opts) in RUNS.items():
+            row, _ = run(a, scene, opts + ["walk=1"], knob=knob, size="2560x1440")
+            rows.append({"scene": scene, "run": label, "size": "2560x1440", **row})
+            print(f"  {scene} {label}: median {row['frame_median_ms']:.2f} ms")
+    write_csv("res1440.csv", rows)
+    show(rows, ["scene", "run", "frame_median_ms", "frame_p99_ms", "frame_max_ms", "frames_over_16_6ms"])
 
 
 def suite_ablate(a):
@@ -448,9 +488,11 @@ def suite_plots(a):
         for scene in dict.fromkeys(r["scene"] for r in rows):
             fig, axes = plt.subplots(1, 2, figsize=(9, 3.4), sharey=True)
             for ax, t in zip(axes, dict.fromkeys(r["t"] for r in rows if r["scene"] == scene)):
-                for label, color, ls in (("accum", colors["accum"], "-"), ("taa", colors["taa"], "-"),
-                                         ("taa, no clamp", colors["taa"], "--")):
+                for label, color, ls in (("accum", colors["accum"], "-"), ("accum, half-pixel cells", colors["accum"], ":"),
+                                         ("taa", colors["taa"], "-"), ("taa, no clamp", colors["taa"], "--")):
                     sel = [r for r in rows if r["scene"] == scene and r["t"] == t and r["run"] == label]
+                    if not sel:
+                        continue
                     ax.plot([r["frames"] for r in sel], [r["psnr_db"] for r in sel], "o", ls=ls, color=color, label=label)
                 ax.set_xscale("log", base=2)
                 ax.set_xlabel("frames held still")
@@ -497,7 +539,8 @@ def suite_plots(a):
 
 
 SUITES = {"walk": suite_walk, "scaling": suite_scaling, "quality": suite_quality,
-          "motion": suite_motion, "converge": suite_converge, "ablate": suite_ablate, "plots": suite_plots}
+          "motion": suite_motion, "converge": suite_converge, "ablate": suite_ablate,
+          "repeat": suite_repeat, "res1440": suite_res1440, "plots": suite_plots}
 
 
 def main():
@@ -509,8 +552,14 @@ def main():
     ap.add_argument("--frames", type=int, default=600, help="timed frames per walk (one walk)")
     ap.add_argument("--quality-frames", type=int, default=20, help="timed frames per quality render")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per engine run")
+    ap.add_argument("--reps", type=int, default=5, help="repeat suite: runs per configuration")
+    ap.add_argument("--tag", default="", help="write results and figures to a subfolder (e.g. another GPU)")
     ap.add_argument("--imc", default=os.path.join(ROOT, "build", "imc"))
     a = ap.parse_args()
+    global RESULTS, FIGURES
+    if a.tag:
+        RESULTS = os.path.join(RESULTS, a.tag)
+        FIGURES = os.path.join(FIGURES, a.tag)
     names = list(SUITES) if "all" in a.suites else a.suites
     for name in names:
         print(f"== {name}")

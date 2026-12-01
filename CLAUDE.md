@@ -63,8 +63,9 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 - **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
 
 **Next:**
-- Accum: the cell-size bias experiment (`--opt accumbias=-1`), and faster convergence while walking.
-- Still missing: the 1440p median and repeated runs for variance.
+- Accum: refine progressively (coarse cells, then finer once converged). Half-pixel cells win where samples are cheap (left wall: 40.3 dB on back1000) but lose where they are dense. Converge faster while walking.
+- Intel Arc numbers: run on the second machine (README, "Another GPU").
+- Merge PR #8 and tag `v1.0` (D3).
 - Tighter atlas packing (about 45% wasted).
 - Bake budget: very large batches (for example from loaded scenes) at small budgets leave many strokes direct for a long time. Consider catching up when the direct window grows.
 

@@ -13,6 +13,77 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-11-30: deliverable docs, PR, brush size, variance, 1440p, cell-size experiment
+
+**What.**
+- **Deliverable docs:**
+  - `docs/AI_USE.md`: the course's AI-use log, with every correction made to AI-written code.
+  - `external/mixwell-LICENSE.txt`: the full MIT text for the Mixwell code.
+  - README: current status, a "Reproducing the results" section (build, datasets, evaluation, another GPU), hardware and toolchain, and a licences, assets and ethics statement.
+- **PR [#8](https://github.com/AsherS61/Infinite-Marbled-Castle/pull/8)** from `skeleton` into `main`.
+- **Brush size:** `[` / `]` in the window (x1.25, 0.5–25 cm) and `--opt brushr=m`. The default stays 3 cm, so the paint benchmarks stay comparable.
+- **Runner:**
+  - `--tag name`, so another GPU's results go to their own folders.
+  - The GPU name in every CSV row.
+  - New suites: `repeat` (run-to-run spread) and `res1440`.
+  - A half-pixel-cell accum variant in `converge`.
+
+**Checks.**
+- A fresh clone of `skeleton` from GitHub builds and runs with `make imc ARGS="--headless ..."` in 14 s, including the pinned stb download.
+- The README's Debug commands, run as written in that clone: bakecheck `PASS`, sync validation clean on accum + walk + painting.
+
+**Results** (`.venv/bin/python reference/evaluate.py converge repeat res1440 plots`):
+
+*Run-to-run spread* (`repeat_summary.csv`; the still walk at 1080p, 5 runs each, mean ± std):
+
+| Scene | Run | Frame median | Frame p99 |
+| :- | :- | :- | :- |
+| gallery | hybrid | 0.88 ± 0.00 ms | 1.50 ± 0.03 ms |
+| gallery | accum | 1.42 ± 0.02 | 4.14 ± 0.08 |
+| gallery | taa | 4.62 ± 0.03 | 12.16 ± 0.05 |
+| gallery | direct | 16.8 ± 0.4 | 47.7 ± 1.2 |
+| back1000 | hybrid | 0.82 ± 0.01 | 1.57 ± 0.02 |
+| back1000 | accum | 1.17 ± 0.01 | 6.17 ± 0.16 |
+| back1000 | taa | 16.6 ± 0.04 | 69.2 ± 0.1 |
+| back1000 | direct | 70.6 ± 0.4 | 314 ± 2.5 |
+
+- p99 varies by at most 2.6% between runs for every method except baked. Baked varies 13–14%, but its whole frame is about 0.4 ms. The single-run tables in this log can be read to about ±3%.
+
+*1440p, the still walk at 2560x1440* (`res1440.csv`; frame median / p99, criterion: median ≤ 25 ms, stretch 16.6):
+
+| Run | gallery | back1000 |
+| :- | :- | :- |
+| baked | 0.21 / 0.39 ms | 0.23 / 0.39 ms |
+| hybrid | 1.42 / 2.61 | 1.34 / 2.70 |
+| accum | 3.15 / 7.58 | 3.04 / 11.0 (3 frames over 16.6) |
+| taa | 8.2 / 21.2 | 27.6 / 117 |
+| select | 16.8 / 84.9 | 32.7 / 540 |
+| direct | 30.9 / 86.9 | 120 / 542 |
+
+- Hybrid and accum meet the 1440p stretch target by a wide margin. Direct, select and TAA do not on back1000.
+
+*Cell size: accum with half-pixel cells* (`--opt accumbias=-1`, `converge.csv`; PSNR / FLIP after 256 frames held still):
+
+| View | accum (default) | accum, half-pixel cells | TAA, no clamp |
+| :- | :- | :- | :- |
+| gallery back wall | **30.1 dB / 0.041**, 1.1 ms | 24.7 / 0.077, 4.4 ms | 26.8 / 0.121 |
+| gallery left wall | 26.4 / 0.059, 0.8 ms | **28.8 / 0.049**, 3.4 ms | 26.8 / 0.134 |
+| back1000 back wall | **29.1 / 0.053**, 4.0 ms | 27.6 / 0.064, 4.0 ms | 30.6 / 0.094, 29 ms |
+| back1000 left wall | 35.7 / 0.024, 0.4 ms | **40.3 / 0.016**, 3.1 ms | 39.8 / 0.021 |
+
+- **Half-pixel cells are sharper where they converge, but they need four times the samples.**
+  - Where few strokes are in reach, so each sample is cheap (the left walls), they converge within the 4 ms budget and beat both default accum and TAA. On back1000 the left wall reaches 40.3 dB, against TAA's 39.8.
+  - Where samples are expensive (the dense back walls), the budget-limited fill can't fill four times the cells in 256 frames, so they end up worse.
+- **Decision:** keep whole-pixel cells as the default.
+- **Next step this points to:** refine progressively, starting coarse and moving to finer cells once a cell has converged. That would get the left-wall gain without the back-wall loss.
+
+**Success criteria, updated:**
+- **1440p median:** now met for hybrid and accum (≤ 3.2 ms, stretch 16.6).
+- **Run-to-run spread:** measured.
+- **Still unmeasured:** only the Intel Arc numbers. The commands are in the README, under "Another GPU".
+
+---
+
 ## 2026-11-30: one working branch
 
 **Why.** Engine and Mixwell work had run on two branches (`skeleton`, and `mixwell` in a

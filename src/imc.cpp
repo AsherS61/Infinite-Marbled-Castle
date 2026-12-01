@@ -33,7 +33,10 @@ static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 static constexpr float PI = 3.14159265358979f;
 
 static constexpr std::uint32_t MAX_STROKES  = 16384;
-static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes from the mouse
+static constexpr float         TINE_RADIUS  = 0.03f;  // metres, for strokes from the mouse (--opt brushr=)
+static constexpr float         BRUSH_STEP   = 1.25f;  // [ / ]: brush radius down / up by this factor
+static constexpr float         BRUSH_MIN    = 0.005f;
+static constexpr float         BRUSH_MAX    = 0.25f;
 static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags are clicks, not strokes
 static constexpr float         SEGMENT_LEN  = 0.03f;  // metres of drag per committed segment (--opt seglen=)
 static constexpr float         PAINT_SPEED  = 0.015f; // headless --opt paint=1: metres of drag a frame
@@ -614,7 +617,9 @@ int main(int argc, char** argv) {
     // (the newest stroke, never in `strokes`, so never baked and always recent), and the
     // grid cells they reach.
     PaintSettings paintSettings{};
-    paintSettings.radius    = TINE_RADIUS;
+    // --opt brushr=m sets the tine radius; [ and ] change it in the window.
+    paintSettings.radius    = args.options.count("brushr") ? std::stof(args.options.at("brushr")) : TINE_RADIUS;
+    if (!(paintSettings.radius > 0.0f)) throw std::runtime_error("--opt brushr= must be > 0");
     paintSettings.minStroke = MIN_STROKE;
     paintSettings.segment   = args.options.count("seglen") ? std::stof(args.options.at("seglen")) : SEGMENT_LEN;
     if (!(paintSettings.segment > 0.0f)) throw std::runtime_error("--opt seglen= must be > 0");
@@ -1159,7 +1164,7 @@ int main(int argc, char** argv) {
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
                         "hold the left button and move: paints a curve live, segment by segment;\n"
-                        "Backspace undoes the last curve, Delete clears,\n"
+                        "[ / ] brush smaller / larger, Backspace undoes the last curve, Delete clears,\n"
                         "F5 saves them to report/strokes.txt\n"
                         "F3 shows the aim ring, the drag and the strokes\n"
                         "M cycles direct / baked / hybrid / select / accum, B bakes every stroke now";
@@ -1209,6 +1214,12 @@ int main(int argc, char** argv) {
           painter.active = false;
           uploadStrokes();
           std::cout << label("cleared") << "all strokes" << std::endl;
+        } else if (key == GLFW_KEY_LEFT_BRACKET || key == GLFW_KEY_RIGHT_BRACKET) {
+          // The next segment uses the new size; a curve in progress keeps going.
+          float step           = key == GLFW_KEY_RIGHT_BRACKET ? BRUSH_STEP : 1.0f / BRUSH_STEP;
+          paintSettings.radius = std::clamp(paintSettings.radius * step, BRUSH_MIN, BRUSH_MAX);
+          std::cout << label("brush") << std::setprecision(1) << paintSettings.radius * 100.0f << " cm radius"
+                    << std::endl;
         } else if (key == GLFW_KEY_F5) {
           std::string path = std::string(REPORT_DIR) + "/strokes.txt";
           saveStrokes(path, strokes);
