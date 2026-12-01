@@ -22,6 +22,7 @@ struct Params {
   glm::vec4     dragFrom{0.0f};  // tray uv where the current drag started, surface id, w the brush radius
   glm::mat4     prevViewProj{1.0f};  // TAA: last frame's unjittered projection * view
   glm::vec4     taa{0.0f};           // TAA: x blend weight of the new frame (0: no history), y clamp on, zw jitter in pixels
+  glm::vec4     look{0.0f};          // mode 0 shading: x studio look on, y props in the room (AO), z AO strength, w vignette
 };
 
 // aim.w is a sum of these flags.
@@ -30,7 +31,7 @@ inline constexpr float AIM_HELD = 2.0f;  // a drag is in progress
 inline constexpr float AIM_SHOW = 4.0f;  // the F3 overlay is on
 inline constexpr float AIM_RING = 8.0f;  // draw the brush ring (dragFrom.w: its radius, metres)
 
-static_assert(sizeof(Params) == 368,               "Params must match the std140 block in params.glsl");
+static_assert(sizeof(Params) == 384,               "Params must match the std140 block in params.glsl");
 static_assert(offsetof(Params, resolution) ==   0, "resolution must start at byte 0");
 static_assert(offsetof(Params, time)       ==   8, "time must start at byte 8");
 static_assert(offsetof(Params, mode)       ==  12, "mode must start at byte 12");
@@ -46,5 +47,6 @@ static_assert(offsetof(Params, aim)        == 256, "aim must start at byte 256")
 static_assert(offsetof(Params, dragFrom)   == 272, "dragFrom must start at byte 272");
 static_assert(offsetof(Params, prevViewProj) == 288, "prevViewProj must start at byte 288");
 static_assert(offsetof(Params, taa)        == 352, "taa must start at byte 352");
+static_assert(offsetof(Params, look)       == 368, "look must start at byte 368");
 
 #endif

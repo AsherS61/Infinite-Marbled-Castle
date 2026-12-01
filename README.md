@@ -69,7 +69,13 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt csv=f.csv` | headless: one row a timed frame (each pass's ms, CPU stroke update, strokes / baked / direct) |
 | `--opt overlay=1` | start with the F3 overlay on |
 | `--opt seglen=m` | live painting: metres of drag per committed segment (default 0.03) |
-| `--opt brushr=m` | live painting: tine radius in metres (default 0.12 in the window, 0.03 headless so the paint benchmarks stay comparable; `[` / `]` change it in the window) |
+| `--opt brushr=m` | live painting: brush radius in metres, one tine's radius or half a comb's width (default 0.12 in the window, 0.03 headless so the paint benchmarks stay comparable; `[` / `]` change it in the window) |
+| `--opt tines=n` / `tineshare=s` | live painting: a rigid comb of n tines across the brush (default 1) / each tine's radius as a share of the gap between tines (default 0.5). R cycles presets in the window |
+| `--opt paintpath=p` | with `paint=1`: `lissajous` (default, the benchmark's figure) or `line`, a straight pull through the aim point, the classic comb move |
+| `--opt timelapse=1` / `timelapseend=f` | headless: the timed frames replay the room's strokes from the bare ground (see Time-lapse) / stop at share f, so `--save` shows it part way |
+| `--opt timelapsesec=s` | window: seconds T's time-lapse takes (default 20) |
+| `--opt shading=s` | `studio` (default: key, fill and ambient light, ambient occlusion, a tone curve, a vignette) or `plain` (flat diffuse light; the evaluation and the Python comparisons use it) |
+| `--opt ao=a` / `vignette=v` | studio shading: ambient occlusion strength (default 1) / darkening at the frame's corners (default 0.35) |
 | `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
 | `--opt paintspeed=m` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) |
 | `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room, for earlier measurements) |
@@ -88,6 +94,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Scroll | walking speed |
 | Left button held | paint live: move the crosshair and a curve follows it, one segment at a time (see Live painting) |
 | [ / ] | brush radius down / up (x1.25, 0.5–25 cm; default 12 cm, `--opt brushr=m`). The ring around the crosshair shows the brush's size |
+| R | brush presets: one tine (24 cm), a 5-tine rake (50 cm), a 9-tine comb (50 cm) |
+| T | time-lapse: replay the room's strokes from the bare ground over 20 s; T again finishes it |
 | Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: drag in progress (orange), recorded strokes (blue); the brush ring is always on in the window |
@@ -155,6 +163,24 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
 - **Ending a curve.** The curve ends on release (keeping a last piece of at least 1 cm), when the brush leaves its surface, or when it jumps a tray seam. A seam jump is a uv jump more than twice the world-space move plus 2 cm. While the button stays down, a new curve starts where the brush is.
 - **Upload cost.** Strokes and the stroke grid are re-uploaded only on frames where something changed. Hybrid and select re-bake once more than `recent` segments are waiting, and only the tiles those segments reach.
 - **Undo.** Backspace removes the whole last curve. Strokes count as one curve when each starts exactly where the previous one ended, on the same surface. Stroke files keep full float precision, so curves survive F5 and `--opt strokes=`.
+
+#### Combs, time-lapse and the studio look
+
+- **Combs** (R, `--opt tines=n`).
+  - The brush becomes a rigid comb, as a marbler holds one: the tines sit evenly across the ring, on an axis at right angles to the curve's first segment, and the comb slides along the curve without turning. So each tine is its own exact chain of segments.
+  - Tines are thick (radius half the gap) and the presets are 50 cm wide. A Mixwell tine drags along only a band about its own radius wide, and ink beside it moves aside and comes back. A 24 cm comb of thin tines barely marks the design.
+  - Undo removes the whole comb curve: painted curves record where they start, since a comb's tines are interleaved in the list.
+  - A straight 3.6 m pull with the 9-tine comb (`--opt paint=1 --opt paintpath=line --opt brushr=0.25 --opt tines=9`) has frame p99 2.4 ms at 720p in hybrid.
+- **Time-lapse** (T, `--opt timelapse=1`).
+  - The room's strokes are taken away and laid down again, so the marbling builds up from the bare ground: stone, then raked bands, then chevrons, combs and swirls.
+  - A stroke changes only its own surface, so the replay interleaves the surfaces (each stroke at its share of its own surface's list) and every surface develops together. The result is the same image: in `direct`, the replay's last frame is byte-identical to the room's.
+  - The replay draws direct (room pass 1.4 → 5.9 ms at 720p as the strokes return). The method comes back at the end, and the bake catches up in one frame (about 120 ms for the gallery, which reaches every tile), while the image is already final.
+- **Studio look** (`--opt shading=studio`, the default; `shaders/look.glsl`).
+  - Light: a warm key light, a cool fill from the other side, and sky / floor-bounce ambient.
+  - Ambient occlusion from a signed distance field of the room: planes, the curved wall's circle, the pillar, the pedestal and the sphere, five taps along the normal.
+  - A filmic tone curve (ACES fit) and a soft vignette.
+  - It costs about 0.05 ms of room pass at 720p.
+  - `shading=plain` keeps the flat diffuse light, which `evaluate.py` and `compare_view.py` pin, so quality scores measure the marbling and stay comparable with earlier ones.
 
 #### Design and ground
 

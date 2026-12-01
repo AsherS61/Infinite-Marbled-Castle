@@ -7,7 +7,7 @@ minus a box around the crosshair.
 
     S=reference/test_strokes.txt
     ./build/imc --headless --mode 1 --save report/uv.png
-    ./build/imc --headless --mode 0 --knob 2 --opt strokes=$S --save report/gpu_k2.png
+    ./build/imc --headless --mode 0 --knob 2 --opt shading=plain --opt strokes=$S --save report/gpu_k2.png
     python3 reference/compare_view.py --strokes $S --uv report/uv.png report/gpu_k2.png
 
 For each GPU image --knob k (k x k samples a pixel; the file name must end in _k<k>.png,
@@ -80,7 +80,7 @@ def wall_mask():
 
 
 def shade(linear):
-    """What room.frag mode 0 writes for the back wall, as 8-bit sRGB."""
+    """What room.frag mode 0 writes for the back wall with --opt shading=plain, as 8-bit sRGB."""
     diff = abs(NORMAL @ (LIGHT / np.linalg.norm(LIGHT)))
     return mw.to_png8(mw.encode_srgb(linear * (0.35 + 0.65 * diff)))
 

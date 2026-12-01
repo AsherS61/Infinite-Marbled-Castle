@@ -13,6 +13,55 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-01: comb brush, time-lapse, studio look (AO + lighting)
+
+**Why.** For presentation: painting that reads as marbling, an opening shot that shows how a design is made, and less flat shading. Each was to be dropped if it cost too much.
+
+**Comb brush** (R presets, `--opt tines=n`, `tineshare=s`).
+- **What:** a rigid comb. The tines sit across the brush ring on an axis at right angles to the curve's first segment, and the comb translates without turning, so each tine is an exact chain. A step's tines go into the list one after another. Live tails became a list (one a tine), popped newest first. Undo uses recorded curve starts, because tines are interleaved.
+- **First try (24 cm comb, tine radius 0.3 of the gap) barely showed.**
+  - On the Lissajous path the comb changed 5.9K pixels, against 13.2K for one 12 cm tine.
+  - On a straight pull (new `--opt paintpath=line`), the stroke overlay showed five correct tine paths, but they only nudged the cells.
+  - A Mixwell tine is a cylinder in Stokes-like flow. Ink beside it moves aside and comes back, and only a band about its radius wide is dragged along.
+- **Tuning** on the straight pull over the gallery back wall:
+
+  | Width | Tines | Tine radius / gap | Frame p99 | Visible |
+  | :- | :- | :- | :- | :- |
+  | 24 cm | 5 | 0.3 | 1.35 ms | barely |
+  | 24 cm | 5 | 0.5 | 1.71 ms | slightly |
+  | 50 cm | 5 | 0.3 | 2.08 ms | a band |
+  | 50 cm | 5 | 0.5 | 3.72 ms | a clear combed band |
+  | 50 cm | 9 | 0.5 | 2.35 ms | clear, finer |
+  | 80 cm | 7 | 0.5 | 4.98 ms | broad |
+
+- **Kept:** tine radius 0.5 of the gap. R cycles presets: one tine (12 cm radius), a 5-tine rake and a 9-tine comb (both 50 cm wide).
+- **Checks:** the in-place stroke grid matches a full rebuild for 1, 5 and 9 tines; sync validation is clean.
+
+**Time-lapse** (T in the window, `--opt timelapse=1` / `timelapseend=f` headless).
+- **What:** the room's strokes are removed and laid down again through the painting path, drawn direct, with the method restored at the end. The surfaces are interleaved by each stroke's share of its own surface's list. Strokes on different surfaces commute, so the image is unchanged.
+- **Check:** in `direct`, the replay's final frame is byte-identical to a normal start (`cmp`). In hybrid it is 39 dB, because the replay ends with all 526 strokes baked instead of 8 left direct.
+- **Cost** (720p):
+  - room pass 1.4 → 5.9 ms as the strokes return;
+  - one 23 ms bake frame at the start (the bare-ground atlas);
+  - one 122 ms bake frame at the end. The rakes reach every tile, which is more than staging holds, so the bake can't be budgeted; the image is already final then.
+
+**Studio look** (`--opt shading=studio`, default; `shaders/look.glsl`).
+- **What:**
+  - warm key, cool fill, and sky / floor-bounce ambient;
+  - ambient occlusion from the room's SDF (floor, two walls, the curved wall's circle, pillar, pedestal, sphere; 5 taps along the normal, 0.1–0.5 m);
+  - an ACES-fit tone curve and a vignette.
+- **Cost:** room pass 0.446 → 0.497 ms on the default view, 0.333 → 0.390 ms at walk t = 0.3 (720p).
+- **Shading kept out of the measurements:** `shading=plain` keeps the old shading. `evaluate.py` now passes it on every run, and `compare_view.py` documents it. Quality scores stay about the marbling, and the cached 256-spp truths stay valid.
+- **Option name:** `--opt look=` was already the camera's look-at, so the option is `shading`.
+
+**Evaluation housekeeping.**
+- `evaluate.py` passes the gallery's `designscale=3` explicitly.
+- Gallery truths are cached under `q_gallery_ds3_*`, so the ones made with the fine design (k = 1) are never reused.
+
+**All kept.** Nothing cost enough to drop: the comb costs at most a few ms of bake while painting (inside the budget), the look 0.05 ms, and the time-lapse only while it runs.
+
+---
+
 ## 2026-12-01: bolder design, bigger brush, brush ring
 
 **Why.** Painting was hard to see. A 3 cm brush dragged through the gallery's fine, dense pattern looked like more of the same pattern.

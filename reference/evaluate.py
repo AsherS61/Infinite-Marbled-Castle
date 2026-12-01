@@ -69,9 +69,12 @@ UPDATE = re.compile(r"cpu stroke update\s+median ([\d.]+) ms, p99 ([\d.]+) ms")
 
 # --- engine runs ------------------------------------------------------------------------
 
+GALLERY_SCALE = 3  # the gallery's --opt designscale (the engine default since 2026-12-01)
+
+
 def scene_opts(scene):
     if scene == "gallery":
-        return []
+        return [f"designscale={GALLERY_SCALE}"]
     if scene.startswith("back"):
         count = int(scene[4:])
         path = os.path.join(WORK, f"back_{count}.txt")
@@ -92,7 +95,8 @@ def run(a, scene, opts=(), knob=0, save=None, size=None, frames=None):
     if frames_csv is None and "walk=1" in opts:
         frames_csv = os.path.join(WORK, "last_frames.csv")
         opts.append(f"csv={frames_csv}")
-    for o in scene_opts(scene) + [f"frames={frames or a.frames}"] + opts:
+    # The flat shading: the scores measure the marbling, and the cached truths were made with it.
+    for o in scene_opts(scene) + ["shading=plain", f"frames={frames or a.frames}"] + opts:
         cmd += ["--opt", o]
     if save:
         cmd += ["--save", save]
@@ -226,11 +230,18 @@ def flip_mean(test, ref, mask):
 _SKY = []
 
 
+def truth_path(scene, t):
+    """The cached 256-spp reference's file. Gallery references carry the design scale, so ones
+    rendered before the scale changed (2026-12-01, fine design) are never reused."""
+    tag = f"_ds{GALLERY_SCALE}" if scene == "gallery" else ""
+    return os.path.join(WORK, f"q_{scene}{tag}_t{t:.3f}_truth.png")
+
+
 def truth_at(a, scene, t):
     """The 256-spp reference at walk time t (direct, 4 x 4 samples x 16 jittered frames), the
     surface mask, and the file; rendered once and kept in report/eval/work/."""
     os.makedirs(WORK, exist_ok=True)
-    path = os.path.join(WORK, f"q_{scene}_t{t:.3f}_truth.png")
+    path = truth_path(scene, t)
     if not os.path.exists(path):
         run(a, scene, [f"walkat={t:.6f}", "method=direct", "accumulate=16"], knob=4, save=path,
             size=a.quality_size, frames=2)
@@ -314,9 +325,9 @@ def suite_quality(a):
             view = [f"walkat={t:.6f}"]
             base = os.path.join(WORK, f"q_{scene}_t{t:.3f}")
             # Truth: direct, 4 x 4 samples a frame x 16 jittered frames = 256 spp.
-            run(a, scene, view + ["method=direct", "accumulate=16"], knob=4, save=base + "_truth.png",
+            run(a, scene, view + ["method=direct", "accumulate=16"], knob=4, save=truth_path(scene, t),
                 size=size, frames=2)
-            truth = np.asarray(Image.open(base + "_truth.png").convert("RGB"))
+            truth = np.asarray(Image.open(truth_path(scene, t)).convert("RGB"))
             if sky is None:  # t = 0 looks at the back wall with sky above it
                 sky = truth[2, truth.shape[1] // 2].copy()
             mask = surface_mask(truth, sky)

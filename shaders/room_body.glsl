@@ -8,6 +8,7 @@
 #include <strokes.glsl>
 #include <bake.glsl>
 #include <marble.glsl>
+#include <look.glsl>
 
 // The accum method writes its surface cache from here; without this, a shader that stores
 // to memory runs after the depth test instead of before it, shading hidden fragments too.
@@ -88,13 +89,17 @@ void main() {
 
   vec3 col;
   if (u.mode == 0u) {
-    // Mode 0: the marbling, with simple diffuse light so the walls read as 3D.
+    // Mode 0: the marbling, lit: the studio look (look.glsl), or simple diffuse light.
     // METHOD_BAKED reads the bake alone (strokes after bakedCount() are not shown); direct
     // and hybrid go through marble(), which decides for itself whether to use the bake.
     vec3 albedo = renderMethod() == METHOD_BAKED && bakeCovers(inUV) ? sampleBake(inUV, dx, dy)
                                                                      : marble(inUV, dx, dy);
-    float diff   = abs(dot(n, normalize(u.light.xyz)));
-    col = encodeSrgb(albedo * (0.35 + 0.65 * diff));
+    if (u.look.x > 0.5) {
+      col = encodeSrgb(studioShade(albedo, inWorld, n));
+    } else {
+      float diff = abs(dot(n, normalize(u.light.xyz)));
+      col = encodeSrgb(albedo * (0.35 + 0.65 * diff));
+    }
   } else if (u.mode == 1u) {
     // Mode 1: raw tray UV, one colour cycle per metre.
     col = vec3(fract(inUV), 0.0);

@@ -14,9 +14,21 @@
 // While the button is held, every point at least `segment` metres from the curve's last
 // point commits a segment. The piece from that last point to the brush is returned as
 // `tail`. It isn't committed, so it can follow the brush every frame and is never baked.
+//
+// With more than one tine the brush is a rigid comb, held the way a marbler holds one: its
+// tines sit evenly across the brush's diameter (2 x radius) on an axis at right angles to the
+// curve's first segment, and the comb then slides along the curve without turning. Each tine
+// is its own exact chain of segments (tine k is the curve shifted by its offset); a step's
+// tines go into the list one after another (tine radius `tineShare` of the gap). A Mixwell
+// tine drags along only a band about its own radius wide (ink beside it moves aside and comes
+// back), so a comb needs thick tines and a wide span to show at room scale: thin tines on a
+// 24 cm comb barely mark the design.
+
 
 struct PaintSettings {
-  float         radius    = 0.03f;  // tine radius, metres
+  float         radius    = 0.03f;  // one tine: its radius; a comb: half its width, metres
+  std::uint32_t tines     = 1;      // 1, or a comb of this many tines
+  float         tineShare = 0.5f;   // a comb's tine radius, as a share of the gap between tines
   float         segment   = 0.03f;  // metres of brush travel per committed segment
   float         minStroke = 0.01f;  // metres: a shorter final piece is dropped
   std::uint32_t brush     = BRUSH_SEGMENT;
@@ -35,12 +47,13 @@ struct Painter {
   bool          active  = false;  // a curve is being painted
   std::uint32_t surface = 0;
   glm::vec2     last{0.0f};       // the curve's last committed point
+  bool          hasAxis = false;  // a comb's axis is fixed by the curve's first segment
+  glm::vec2     axis{1.0f, 0.0f}; // unit vector along the comb
 };
 
 struct PaintStep {
-  std::vector<Stroke> committed;          // new strokes, oldest first
-  bool                hasTail = false;
-  Stroke              tail{};             // last point -> brush, not committed
+  std::vector<Stroke> committed;          // new strokes, oldest first (a step's tines in order)
+  std::vector<Stroke> tails;              // last point -> brush, one a tine, not committed
   bool                started = false;    // a curve started this frame
   bool                ended   = false;    // a curve ended this frame
 };

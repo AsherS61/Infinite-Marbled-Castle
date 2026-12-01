@@ -54,6 +54,10 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - **Refinement:** tried and off by default (`--opt accumrefine`). The half-pixel "win" was that gap, not finer cells.
   - **Fixed:** the crash when a key was pressed while painting.
   - **Bolder room:** `--opt designscale` (default 3) scales the gallery and the stone ground. The window brush starts at 12 cm (headless stays 3 cm), and the brush ring is always on. Gallery numbers before this are at `designscale=1`.
+  - **Presentation:**
+    - R cycles brush presets (one tine / 5-tine rake / 9-tine comb, 50 cm). Comb tines must be thick, because thin Mixwell tines barely mark the design.
+    - T plays a time-lapse of the room's strokes.
+    - The studio look (`--opt shading=studio`, AO + key/fill + tone curve) is the default; `evaluate.py` pins `shading=plain`.
   - The eval suites have not been re-run since.
 
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.

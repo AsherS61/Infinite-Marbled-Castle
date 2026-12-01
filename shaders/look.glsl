@@ -1,0 +1,79 @@
+#ifndef LOOK_GLSL_INCLUDED
+#define LOOK_GLSL_INCLUDED
+
+// The studio look of mode 0 (--opt shading=studio, the default): the marbling under a warm key
+// light, a cool fill, sky and floor-bounce ambient, ambient occlusion from the room's own
+// shape, a filmic tone curve and a soft vignette. --opt shading=plain keeps the original flat
+// diffuse shading, which the evaluation and the Python comparisons are measured with.
+
+#include <params.glsl>
+
+// The room as a signed distance field, inside positive (src/imc.cpp buildRoom; keep in step).
+const float LK_ROOM       = 8.0;                    // ROOM
+const float LK_ARC_R      = 5.656854;               // ROOM / 2 * sqrt(2): the curved wall
+const vec2  LK_PILLAR     = vec2(2.4, -2.2);        // PILLAR_AT.xz
+const float LK_PILLAR_R   = 0.35;
+const vec2  LK_PEDESTAL   = vec2(-1.6, -1.2);       // PEDESTAL_AT.xz
+const float LK_PEDESTAL_R = 0.3;
+const float LK_PEDESTAL_H = 1.0;
+const vec3  LK_SPHERE     = vec3(-1.6, 1.384166, -1.2);  // on the pedestal, sunk by sqrt(r^2 - (0.32)^2)
+const float LK_SPHERE_R   = 0.5;
+
+float lkRoomDistance(vec3 p) {
+  float d = p.y;                                  // floor
+  d = min(d, p.z + 0.5 * LK_ROOM);                // back wall
+  d = min(d, p.x + 0.5 * LK_ROOM);                // left wall
+  d = min(d, LK_ARC_R - length(p.xz));            // curved wall
+  if (u.look.y > 0.5) {
+    d = min(d, length(p.xz - LK_PILLAR) - LK_PILLAR_R);
+    vec2 q = vec2(length(p.xz - LK_PEDESTAL) - LK_PEDESTAL_R, abs(p.y - 0.5 * LK_PEDESTAL_H) - 0.5 * LK_PEDESTAL_H);
+    d = min(d, min(max(q.x, q.y), 0.0) + length(max(q, 0.0)));
+    d = min(d, length(p - LK_SPHERE) - LK_SPHERE_R);
+  }
+  return d;
+}
+
+// Ambient occlusion: how much nearer the room is than open space would be, at five points
+// out along the normal (0.1 to 0.5 m), nearer points counting more.
+float lkOcclusion(vec3 p, vec3 n) {
+  float occ = 0.0;
+  float w   = 1.0;
+  for (int i = 1; i <= 5; ++i) {
+    float h = 0.1 * float(i);
+    occ += w * max(h - lkRoomDistance(p + n * h), 0.0);
+    w *= 0.6;
+  }
+  return clamp(1.0 - u.look.z * 2.2 * occ, 0.0, 1.0);
+}
+
+// Narkowicz's fit of the ACES filmic curve.
+vec3 lkTonemap(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+// Linear albedo at world point p with normal n -> linear colour, before the sRGB encode.
+vec3 studioShade(vec3 albedo, vec3 p, vec3 n) {
+  vec3 v = normalize(u.eye.xyz - p);
+  if (dot(n, v) < 0.0) n = -n;  // meshes are two-sided: light the side we see
+
+  vec3  key   = normalize(u.light.xyz);
+  vec3  fillL = normalize(vec3(-key.x, 0.35, -key.z));
+  float ao    = lkOcclusion(p, n);
+
+  const vec3 KEY_COLOR    = vec3(1.00, 0.90, 0.76);
+  const vec3 FILL_COLOR   = vec3(0.62, 0.74, 1.00);
+  const vec3 SKY_COLOR    = vec3(0.60, 0.68, 0.80);
+  const vec3 BOUNCE_COLOR = vec3(0.55, 0.45, 0.36);
+
+  vec3 light = KEY_COLOR * 1.05 * max(dot(n, key), 0.0) * mix(1.0, ao, 0.5)
+             + FILL_COLOR * 0.35 * max(dot(n, fillL), 0.0) * ao
+             + mix(BOUNCE_COLOR, SKY_COLOR, 0.5 + 0.5 * n.y) * 0.55 * ao;
+  vec3 c = lkTonemap(albedo * light * 1.25);
+
+  // Vignette: a gentle darkening towards the corners of the frame.
+  vec2  s = (gl_FragCoord.xy / u.resolution - 0.5) * vec2(u.resolution.x / u.resolution.y, 1.0);
+  c *= 1.0 - u.look.w * smoothstep(0.35, 1.0, length(s));
+  return c;
+}
+
+#endif

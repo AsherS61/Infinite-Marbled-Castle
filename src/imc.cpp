@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <numeric>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -32,9 +33,15 @@ static const glm::vec4 SKY(0.62f, 0.71f, 0.82f, 1.0f);
 
 static constexpr float PI = 3.14159265358979f;
 
+static constexpr float LOOK_AO       = 1.0f;   // studio look: ambient occlusion strength (--opt ao=)
+static constexpr float LOOK_VIGNETTE = 0.35f;  // studio look: darkening at the frame's corners (--opt vignette=)
+
 static constexpr std::uint32_t MAX_STROKES  = 16384;
 static constexpr float         TINE_RADIUS  = 0.03f;  // metres: the brush of headless runs, the paint benchmarks (--opt brushr=)
 static constexpr float         BRUSH_RADIUS = 0.12f;  // metres: the window's starting brush ([ / ] change it)
+static constexpr std::uint32_t RAKE_TINES   = 5;      // R's presets: a rake and a comb, both COMB_RADIUS * 2 wide
+static constexpr std::uint32_t COMB_TINES   = 9;
+static constexpr float         COMB_RADIUS  = 0.25f;
 static constexpr float         BRUSH_STEP   = 1.25f;  // [ / ]: brush radius down / up by this factor
 static constexpr float         BRUSH_MIN    = 0.005f;
 static constexpr float         BRUSH_MAX    = 0.25f;
@@ -42,6 +49,7 @@ static constexpr float         MIN_STROKE   = 0.01f;  // metres: shorter drags a
 static constexpr float         SEGMENT_LEN  = 0.03f;  // metres of drag per committed segment (--opt seglen=)
 static constexpr float         PAINT_SPEED  = 0.015f; // headless --opt paint=1: metres of drag a frame
 static const glm::vec2         PAINT_SIZE(0.6f, 0.4f);  // headless --opt paint=1: Lissajous half-extent, metres
+static constexpr float         TIMELAPSE_SEC = 20.0f; // T in the window: seconds the time-lapse takes (--opt timelapsesec=)
 static constexpr float         DESIGN_SCALE = 3.0f;   // the gallery and stone ground, this many times the original size (--opt designscale=)
 static constexpr float         CELL_SIZE    = 0.25f; // metres: stroke grid cell edge (--opt cell=)
 
@@ -323,6 +331,16 @@ int main(int argc, char** argv) {
     params.knob       = args.knob;
     params.knobf      = args.knobf;
     params.light      = glm::vec4(glm::normalize(glm::vec3(0.4f, 0.8f, 0.5f)), 0.0f);
+    // --opt shading=studio (default): key, fill and ambient light, ambient occlusion, a tone
+    // curve and a vignette (shaders/look.glsl). shading=plain: the flat diffuse shading the
+    // evaluation and the Python comparisons use. --opt ao= and --opt vignette= set the strengths.
+    {
+      std::string look = args.options.count("shading") ? args.options.at("shading") : "studio";
+      if (look != "studio" && look != "plain") throw std::runtime_error("--opt shading= wants studio or plain");
+      float ao       = args.options.count("ao") ? std::stof(args.options.at("ao")) : LOOK_AO;
+      float vignette = args.options.count("vignette") ? std::stof(args.options.at("vignette")) : LOOK_VIGNETTE;
+      params.look    = glm::vec4(look == "studio" ? 1.0f : 0.0f, props ? 1.0f : 0.0f, ao, vignette);
+    }
     params.eye        = glm::vec4(cam.eye(), 1.0f);
     params.view       = cam.view();
     params.proj       = perspectiveReversedZ(glm::radians(FOV_DEG),
@@ -597,11 +615,12 @@ int main(int argc, char** argv) {
       }
       std::memcpy(strokeBuffer.mapped, &header, sizeof(header));
     };
-    // strokes[from..] and then `tail`, if any, in the slot after the last stroke.
-    auto writeStrokes = [&](std::size_t from, const Stroke* tail) {
+    // strokes[from..] and then the live tails, if any, in the slots after the last stroke.
+    auto writeStrokes = [&](std::size_t from, const std::vector<Stroke>* tails) {
       auto* slots = reinterpret_cast<Stroke*>(static_cast<std::uint8_t*>(strokeBuffer.mapped) + sizeof(StrokeHeader));
       if (from < strokes.size()) std::memcpy(slots + from, strokes.data() + from, (strokes.size() - from) * sizeof(Stroke));
-      if (tail != nullptr) slots[strokes.size()] = *tail;
+      if (tails != nullptr)
+        for (std::size_t k = 0; k < tails->size(); ++k) slots[strokes.size() + k] = (*tails)[k];
     };
     // Copies the grid words changed since the last flush (all of them after a reset, or when
     // the grid outgrows its buffer).
@@ -621,16 +640,16 @@ int main(int argc, char** argv) {
       liveGrid.dirty.clear();
       liveGrid.full = false;
     };
-    bool   hadTail = false;  // the grid and the buffer hold lastTail at index strokes.size()
-    Stroke lastTail{};
+    // The grid and the buffer hold these live tails at indices strokes.size() and on.
+    std::vector<Stroke> lastTails;
     // Everything again: every stroke, and the grid rebuilt (and compacted) from them. That
-    // drops the live tail, so painting sends it again next frame.
+    // drops the live tails, so painting sends them again next frame.
     auto uploadStrokes = [&] {
       writeHeader(static_cast<std::uint32_t>(strokes.size()));
       writeStrokes(0, nullptr);
       resetLiveGrid(liveGrid, strokes, traySizes, cellSize, binning, &gridStats);
       flushGrid();
-      hadTail = false;
+      lastTails.clear();
     };
     uploadStrokes();
 
@@ -639,17 +658,24 @@ int main(int argc, char** argv) {
     // (the newest stroke, never in `strokes`, so never baked and always recent), and the
     // grid cells they reach.
     PaintSettings paintSettings{};
-    // --opt brushr=m sets the tine radius; [ and ] change it in the window.
+    // --opt brushr=m sets the brush radius; [ and ] change it in the window. --opt tines=n
+    // paints with a comb of n tines across it; R cycles 1 / 5 / 9 tines in the window.
     // The window paints with a brush large enough to see on the design; headless runs keep the
     // 3 cm tine the paint benchmarks were measured with.
     paintSettings.radius    = args.options.count("brushr") ? std::stof(args.options.at("brushr"))
                                                            : (args.headless ? TINE_RADIUS : BRUSH_RADIUS);
     if (!(paintSettings.radius > 0.0f)) throw std::runtime_error("--opt brushr= must be > 0");
+    paintSettings.tines     = args.options.count("tines") ? std::stoul(args.options.at("tines")) : 1;
+    if (paintSettings.tines < 1 || paintSettings.tines > 32) throw std::runtime_error("--opt tines= wants 1..32");
+    if (args.options.count("tineshare")) paintSettings.tineShare = std::stof(args.options.at("tineshare"));
     paintSettings.minStroke = MIN_STROKE;
     paintSettings.segment   = args.options.count("seglen") ? std::stof(args.options.at("seglen")) : SEGMENT_LEN;
     if (!(paintSettings.segment > 0.0f)) throw std::runtime_error("--opt seglen= must be > 0");
     Painter painter{};
     bool    warnedFull = false;
+    // Where each painted curve starts in `strokes`, for undo: a comb's tines are interleaved,
+    // so its curves can't be found by following chains back the way lastCurveStart does.
+    std::vector<std::size_t> curveStarts;
     auto applyPaint = [&](const BrushSample& brush) {
       PaintStep   step    = paint(painter, brush, paintSettings);
       std::size_t before  = strokes.size();
@@ -662,22 +688,83 @@ int main(int argc, char** argv) {
         strokes.push_back(s);
       }
       bool changed = strokes.size() > before;
+      if (step.started) curveStarts.push_back(strokes.size());
       if (changed) bakePolicy();
-      step.hasTail   = step.hasTail && strokes.size() < MAX_STROKES;  // the tail needs a free slot too
-      bool tailMoved = step.hasTail != hadTail ||
-                       (step.hasTail && (step.tail.a != lastTail.a || step.tail.b != lastTail.b));
+      if (strokes.size() + step.tails.size() > MAX_STROKES) step.tails.clear();  // the tails need free slots too
+      bool tailMoved = step.tails.size() != lastTails.size();
+      for (std::size_t k = 0; !tailMoved && k < step.tails.size(); ++k)
+        tailMoved = step.tails[k].a != lastTails[k].a || step.tails[k].b != lastTails[k].b;
       if (changed || tailMoved) {
-        if (hadTail) popLiveGrid(liveGrid, lastTail, static_cast<std::uint32_t>(before));
+        // The old tails come off newest first, so each is the newest in its cells.
+        for (std::size_t k = lastTails.size(); k-- > 0;)
+          popLiveGrid(liveGrid, lastTails[k], static_cast<std::uint32_t>(before + k));
         for (std::size_t i = before; i < strokes.size(); ++i)
           pushLiveGrid(liveGrid, strokes[i], static_cast<std::uint32_t>(i));
-        if (step.hasTail) pushLiveGrid(liveGrid, step.tail, static_cast<std::uint32_t>(strokes.size()));
-        writeHeader(static_cast<std::uint32_t>(strokes.size() + (step.hasTail ? 1 : 0)));
-        writeStrokes(before, step.hasTail ? &step.tail : nullptr);
+        for (std::size_t k = 0; k < step.tails.size(); ++k)
+          pushLiveGrid(liveGrid, step.tails[k], static_cast<std::uint32_t>(strokes.size() + k));
+        writeHeader(static_cast<std::uint32_t>(strokes.size() + step.tails.size()));
+        writeStrokes(before, &step.tails);
         flushGrid();
       }
-      hadTail  = step.hasTail;
-      lastTail = step.tail;
+      lastTails = step.tails;
       return step;
+    };
+
+    // Time-lapse (T in the window, --opt timelapse=1 headless): the room's strokes are taken
+    // away and laid down again, oldest first, so the marbling builds up from the bare ground.
+    // A stroke changes only its own surface, so strokes on different surfaces commute: the
+    // replay interleaves the surfaces (each stroke at its share of the way through its own
+    // surface's list), every surface develops together, and the end result is the same image.
+    // Strokes come back through the painting path (grid pushed in place, only new strokes
+    // uploaded). The replay draws direct, since every stroke is new; the method comes back
+    // at the end and the bake catches up then.
+    struct Replay {
+      bool                active = false;
+      std::vector<Stroke> all;     // the order the strokes come back in
+      std::size_t         next   = 0;
+      std::uint32_t       method = METHOD_DIRECT;  // restored at the end
+    } replay;
+    auto startReplay = [&] {
+      if (strokes.empty()) return;
+      std::vector<std::size_t> perSurface(STROKE_MAX_SURFACES + 1, 0), rank(strokes.size());
+      for (std::size_t i = 0; i < strokes.size(); ++i)
+        rank[i] = perSurface[std::min<std::size_t>(strokes[i].surface, STROKE_MAX_SURFACES)]++;
+      auto share = [&](std::size_t i) {
+        return (rank[i] + 0.5) / perSurface[std::min<std::size_t>(strokes[i].surface, STROKE_MAX_SURFACES)];
+      };
+      std::vector<std::size_t> order(strokes.size());
+      std::iota(order.begin(), order.end(), std::size_t{0});
+      std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return share(a) < share(b); });
+      replay = Replay{ true, {}, 0, replay.active ? replay.method : method };
+      for (std::size_t i : order) replay.all.push_back(strokes[i]);
+      removing(0);
+      strokes.clear();
+      curveStarts.clear();
+      painter.active = false;
+      method         = METHOD_DIRECT;
+      uploadStrokes();
+    };
+    // Brings back the first `progress` (0..1) of the strokes.
+    auto stepReplay = [&](double progress) {
+      if (!replay.active) return;
+      std::size_t want = std::min(replay.all.size(),
+                                  static_cast<std::size_t>(std::ceil(std::clamp(progress, 0.0, 1.0) * replay.all.size())));
+      if (want > replay.next) {
+        std::size_t before = strokes.size();
+        for (; replay.next < want; ++replay.next) {
+          strokes.push_back(replay.all[replay.next]);
+          pushLiveGrid(liveGrid, strokes.back(), static_cast<std::uint32_t>(strokes.size() - 1));
+        }
+        writeHeader(static_cast<std::uint32_t>(strokes.size()));
+        writeStrokes(before, nullptr);
+        flushGrid();
+      }
+      if (replay.next == replay.all.size()) {
+        replay.active = false;
+        method        = replay.method;
+        bakePolicy();
+        writeHeader(static_cast<std::uint32_t>(strokes.size()));
+      }
     };
 
     // A bake tile's predicted cost (see unitMs): TILE_BASE plus the mean stroke-list length of
@@ -1023,7 +1110,17 @@ int main(int argc, char** argv) {
     // at t after them, as a player arriving there would see it (accumulated history included).
     float walkEnd   = args.options.count("walkend") ? std::stof(args.options.at("walkend")) : 1.0f;
     if (paintBench && !walk && startAim.w < AIM_HIT) throw std::runtime_error("--opt paint=1: the crosshair is not on a surface");
+    // --opt timelapse=1: the timed frames replay the room's strokes from the bare ground (see
+    // startReplay); --opt timelapseend=f stops the replay at that share, so --save shows it
+    // part way.
+    bool  timelapse    = args.options.count("timelapse") && args.options.at("timelapse") != "0";
+    float timelapseEnd = args.options.count("timelapseend") ? std::stof(args.options.at("timelapseend")) : 1.0f;
+    if (timelapse && paintBench) throw std::runtime_error("--opt timelapse=1 and --opt paint=1 don't mix");
+    if (timelapse) startReplay();
     float               paintSpeed = args.options.count("paintspeed") ? std::stof(args.options.at("paintspeed")) : PAINT_SPEED;
+    bool                linePath   = args.options.count("paintpath") && args.options.at("paintpath") == "line";
+    if (args.options.count("paintpath") && !linePath && args.options.at("paintpath") != "lissajous")
+      throw std::runtime_error("--opt paintpath= wants lissajous or line");
     std::size_t         paintFrom  = strokes.size();
     std::uint32_t       runsFrom   = bakeRuns;
     std::uint64_t       tilesFrom  = bakedTiles;
@@ -1089,11 +1186,15 @@ int main(int argc, char** argv) {
         brush.down    = i + 1 < timedFrames;
         brush.hit     = true;
         brush.surface = static_cast<std::uint32_t>(startAim.z);
-        brush.uv      = lissajous(lissT);
+        // --opt paintpath=line: a straight pull along u through the aim point instead, the
+        // classic comb move, at the same speed (centred on the aim).
+        brush.uv      = linePath ? glm::vec2(startAim) + glm::vec2(paintSpeed * (static_cast<float>(i) - 0.5f * timedFrames), 0.0f)
+                                 : lissajous(lissT);
         Stopwatch watch;
         applyPaint(brush);
         update = watch.ms();
       }
+      if (timelapse) stepReplay(timelapseEnd * static_cast<double>(i + 1) / timedFrames);
       if (paintBench) {
         updateMs.push_back(update);
         maxDirect = std::max<std::size_t>(maxDirect, strokes.size() - baked);
@@ -1117,7 +1218,7 @@ int main(int argc, char** argv) {
       params.eye   = glm::vec4(cam.eye(), 1.0f);
       params.view  = cam.view();
     }
-    if (walk || paintBench || method == METHOD_ACCUM || taa) rgba = renderOnce(dev, target, uniform, params, record);
+    if (walk || paintBench || timelapse || method == METHOD_ACCUM || taa) rgba = renderOnce(dev, target, uniform, params, record);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
@@ -1198,10 +1299,12 @@ int main(int argc, char** argv) {
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
                         "hold the left button and move: paints a curve live, segment by segment;\n"
-                        "[ / ] brush smaller / larger, Backspace undoes the last curve, Delete clears,\n"
+                        "[ / ] brush smaller / larger, R one tine / rake / comb,\n"
+                        "Backspace undoes the last curve, Delete clears,\n"
                         "F5 saves them to report/strokes.txt\n"
                         "F3 shows the aim ring, the drag and the strokes\n"
-                        "M cycles direct / baked / hybrid / select / accum, B bakes every stroke now";
+                        "M cycles direct / baked / hybrid / select / accum, B bakes every stroke now\n"
+                        "T replays the room's strokes from the bare ground (a time-lapse)";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, roomTaaProg);
@@ -1216,8 +1319,21 @@ int main(int argc, char** argv) {
         batch = BakeBatch{};
       };
 
+      Stopwatch sinceReplay;  // since T started the time-lapse
+      float     timelapseSec = args.options.count("timelapsesec") ? std::stof(args.options.at("timelapsesec")) : TIMELAPSE_SEC;
       hooks.onKey = [&](int key, Params&) {
-        if (key == GLFW_KEY_F3) {
+        if (key == GLFW_KEY_T) {
+          // T: replay the room's strokes from the bare ground over --opt timelapsesec seconds;
+          // T again finishes it at once.
+          if (replay.active) {
+            stepReplay(1.0);
+          } else {
+            startReplay();
+            sinceReplay.restart();
+            std::cout << label("time-lapse") << replay.all.size() << " strokes over " << timelapseSec << " s"
+                      << std::endl;
+          }
+        } else if (key == GLFW_KEY_F3) {
           showAim = !showAim;
           std::cout << label("overlay") << (showAim ? "on" : "off") << std::endl;
         } else if (key == GLFW_KEY_M) {
@@ -1233,7 +1349,13 @@ int main(int argc, char** argv) {
         } else if (key == GLFW_KEY_BACKSPACE && !strokes.empty()) {
           // A curve is many chained segments: undo all of it. Mid-drag, the curve ends here
           // and a new one starts on the next frame.
+          // Painted curves undo by their recorded start; loaded ones by following the chain.
+          while (!curveStarts.empty() && curveStarts.back() >= strokes.size()) curveStarts.pop_back();
           std::size_t from = lastCurveStart(strokes);
+          if (!curveStarts.empty()) {
+            from = curveStarts.back();
+            curveStarts.pop_back();
+          }
           removing(static_cast<std::uint32_t>(from));
           std::size_t gone = strokes.size() - from;
           strokes.resize(from);
@@ -1245,9 +1367,19 @@ int main(int argc, char** argv) {
         } else if (key == GLFW_KEY_DELETE) {
           removing(0);
           strokes.clear();
+          curveStarts.clear();
           painter.active = false;
           uploadStrokes();
           std::cout << label("cleared") << "all strokes" << std::endl;
+        } else if (key == GLFW_KEY_R) {
+          // R: brush presets, from the next segment on: one tine, a rake, a comb. Each sets the
+          // tines and the width (the ring); [ and ] still change the width after.
+          paintSettings.tines  = paintSettings.tines == 1 ? RAKE_TINES : paintSettings.tines == RAKE_TINES ? COMB_TINES : 1;
+          paintSettings.radius = paintSettings.tines == 1 ? BRUSH_RADIUS : COMB_RADIUS;
+          std::cout << label("brush") << (paintSettings.tines == 1 ? std::string("one tine")
+                                          : std::to_string(paintSettings.tines) + "-tine " +
+                                              (paintSettings.tines == RAKE_TINES ? "rake" : "comb"))
+                    << ", " << std::lround(200.0f * paintSettings.radius) << " cm wide" << std::endl;
         } else if (key == GLFW_KEY_LEFT_BRACKET || key == GLFW_KEY_RIGHT_BRACKET) {
           // The next segment uses the new size; a curve in progress keeps going.
           float step           = key == GLFW_KEY_RIGHT_BRACKET ? BRUSH_STEP : 1.0f / BRUSH_STEP;
@@ -1291,6 +1423,11 @@ int main(int argc, char** argv) {
         prevAim   = aim;
         prevWorld = world;
 
+        // The time-lapse lays the strokes back down; no painting until it's done.
+        if (replay.active) {
+          stepReplay(sinceReplay.ms() / (1000.0 * timelapseSec));
+          brush.down = false;
+        }
         PaintStep step = applyPaint(brush);
         if (step.ended && wasActive) {
           std::size_t made = strokes.size() >= curveFrom ? strokes.size() - curveFrom : 0;
