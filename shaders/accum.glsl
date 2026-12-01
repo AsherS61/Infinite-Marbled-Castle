@@ -14,6 +14,11 @@
 // taking samples at `cap`. Slots are matched by a 32-bit fingerprint of (surface, level,
 // cell); a slot unused for EVICT_FRAMES frames can be taken by another cell.
 //
+// Progressive refinement (`refine` levels): a cell that has reached `cap` sends the samples
+// that land in it on to the cell one level finer, and so on. A finer cell's estimate starts
+// from the coarser one (worth refinePrior samples), so refining only ever adds detail, and
+// where samples are expensive the cache simply stays at the coarser level.
+//
 // The baked marbling changes only where the bake atlas is re-baked, so each slot records
 // the epoch of its bake tile when its samples were taken. The CPU bumps a tile's epoch
 // (and its neighbours') whenever the atlas changes there; a slot with an old epoch counts
@@ -32,8 +37,8 @@ layout(std430, set = 0, binding = 6) readonly buffer AccumState {
   float fillRate;     // share of 8 x 8 pixel blocks that add a sample a frame (set each frame)
   float prior;        // weight of the bake in a cell's estimate, in samples
   float levelBias;    // added to the level: -1 makes cells half a pixel
-  uint  pad1;
-  uint  pad2;
+  uint  refine;       // finer levels a converged cell hands its samples on to (progressive)
+  float refinePrior;  // weight of the coarser estimate in a finer cell, in samples
   uint  epoch[];      // per bake tile
 } accumState;
 
@@ -81,10 +86,15 @@ AcCell acCell(ivec2 at, uint level) {
   return c;
 }
 
-// The level for a pixel footprint (metres), or -1 where the bake is fine enough already.
+// The level for a pixel footprint (metres), or -1 where the bake is fine enough already (a
+// pixel covers a whole bake texel). Cells are about a pixel, but always finer than a bake
+// texel: where a pixel is between about 0.7 and 1 texel, rounding would pick cells as large as
+// a texel, so the next finer level is used instead.
 int acLevel(float footprint, float bakeTexel) {
+  if (!(footprint < bakeTexel)) return -1;
   float l     = round(log2(max(footprint, 1e-9) / accumState.baseCell) + accumState.levelBias);
   int   level = int(clamp(l, 0.0, float(accumState.levels - 1u)));
+  while (level > 0 && accumState.baseCell * exp2(float(level)) >= bakeTexel) --level;
   return accumState.baseCell * exp2(float(level)) < bakeTexel ? level : -1;
 }
 

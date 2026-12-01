@@ -47,6 +47,14 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - While walking it gains little over hybrid.
   - Details are in `docs/LOG.md`.
 
+- **2026-12-01:**
+  - **Atlas:** skyline packing (91% used, 121 MB, was 62% / 178 MB).
+  - **Bake catch-up:** `--opt bakecatchup`, default 4x. Past 4 x `recent` strokes waiting, the budget grows.
+  - **Accum level fix:** cells clamp below a texel, so accum no longer switches off where a pixel is 0.7–1 texel. Left walls: gallery 26.4 → 30.8 dB, back1000 35.7 → 41.9 dB.
+  - **Refinement:** tried and off by default (`--opt accumrefine`). The half-pixel "win" was that gap, not finer cells.
+  - **Fixed:** the crash when a key was pressed while painting.
+  - The eval suites have not been re-run since.
+
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 
 **Key results** (6650 XT, 720p, 4 spp):
@@ -63,11 +71,10 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 - **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
 
 **Next:**
-- Accum: refine progressively (coarse cells, then finer once converged). Half-pixel cells win where samples are cheap (left wall: 40.3 dB on back1000) but lose where they are dense. Converge faster while walking.
+- Re-run the evaluation suites (the atlas and the accum level fix change the numbers), then refresh the README status and the figures.
+- Accum: converge faster while walking.
 - Intel Arc numbers: run on the second machine (README, "Another GPU").
 - Merge PR #8 and tag `v1.0` (D3).
-- Tighter atlas packing (about 45% wasted).
-- Bake budget: very large batches (for example from loaded scenes) at small budgets leave many strokes direct for a long time. Consider catching up when the direct window grows.
 
 **Caution:** a 64-spp single-frame close-up render of 1,000 strokes caused amdgpu ring timeouts. Keep each frame at ≤16 spp; use `--opt accumulate` for references.
 

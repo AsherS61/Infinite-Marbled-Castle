@@ -49,6 +49,8 @@ found by a check above, not by eye.
 | 2026-11-30 | The accum cache chose fill pixels one by one, so every GPU wave paid for direct evaluation: 24 ms instead of about 1 ms | The converge suite's room-pass time stayed flat as the cache converged | Fill per 8 x 8 block, and a time-steered rate (`99d3db3`) |
 | 2026-11-30 | The fill-rate controller read the frame timing after `resetPassTimer` had cleared it, so it never adapted | A run that should have held 4 ms measured 15 ms | Read before the reset (`99d3db3`) |
 | 2026-11-30 | README: the sphere face size was written as 0.25π·r | Review against `Mesh.cpp` | π·r/2 |
+| 2026-12-01 | Any key pressed while painting (WASD, `[` / `]`) marked the live tail as gone while it was still in the stroke grid, so the next segment threw `pushLiveGrid: strokes must be added newest last` and the app quit | The app quit at the end of a painted curve in a window | Only a full re-upload forgets the tail (inside `uploadStrokes`) |
+| 2026-12-01 | Accum's level choice switched the cache off where a pixel was 0.7–1 bake texel (rounding gave texel-sized cells), leaving the bake magnified on much of the floor. The 2026-11-30 log read the half-pixel-cell gain there as "finer cells win where samples are cheap" | Per-row PSNR bands of one view: the gain was all on the floor, and on the wall pixel cells were better | Cells clamp to the finest level below a texel; the earlier conclusion corrected in `docs/LOG.md` |
 
 ## Team responsibility
 

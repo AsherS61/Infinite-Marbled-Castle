@@ -85,29 +85,44 @@ vec3 marbleRange(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, uint lowest, uint below) {
 // bilinear blend of the four cells around q at `level`, with the bake at q as a prior worth
 // accumState.prior samples, so a cell with few samples leans on the bake and a converged one
 // on its own mean.
-vec3 mwCached(vec2 q, vec2 warpX, vec2 warpY, uint level) {
+// The count-weighted bilinear blend of the four cells around q at `level`: sum (rgb) and
+// count (a).
+vec4 mwCells(vec2 q, uint level) {
   float size = acCellSize(level);
   vec2  g    = q / size - 0.5;
   ivec2 c0   = ivec2(floor(g));
   vec2  f    = g - vec2(c0);
-  float n    = max(accumState.prior, 1e-3);
-  vec3  sum  = n * sampleBake(q, warpX, warpY);
+  vec4  sum  = vec4(0.0);
   for (int j = 0; j <= 1; ++j) {
     for (int i = 0; i <= 1; ++i) {
       ivec2 at = c0 + ivec2(i, j);
       float w  = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
-      vec4  v  = acRead(acCell(at, level), acEpoch((vec2(at) + 0.5) * size));
-      sum += w * v.rgb;
-      n += w * v.a;
+      sum += w * acRead(acCell(at, level), acEpoch((vec2(at) + 0.5) * size));
     }
   }
-  return sum / n;
+  return sum;
+}
+
+// With refinement, each finer level that has samples here sharpens the estimate, starting
+// from the coarser one as its prior. A finer cell only takes samples once the one above it
+// is full, so the first level without any ends the walk.
+vec3 mwCached(vec2 q, vec2 warpX, vec2 warpY, uint level) {
+  float n   = max(accumState.prior, 1e-3);
+  vec4  c   = mwCells(q, level);
+  vec3  est = (n * sampleBake(q, warpX, warpY) + c.rgb) / (n + c.a);
+  for (uint r = 1u; r <= accumState.refine && r <= level; ++r) {
+    vec4 f = mwCells(q, level - r);
+    if (f.a <= 0.0) break;
+    est = (accumState.refinePrior * est + f.rgb) / (accumState.refinePrior + f.a);
+  }
+  return est;
 }
 
 // Adds one exact sample of the baked marbling to the cache, for a random point of this
 // pixel (a share accumState.fillRate of 8 x 8 pixel blocks a frame): the cell the point lands in after
-// the recent strokes are undone takes a sample at a random point inside it, unless it has
-// accumState.cap already.
+// the recent strokes are undone takes a sample at a random point inside it. A cell that has
+// accumState.cap already passes it on to the finer cell under the same point (up to
+// accumState.refine levels finer); once those are full too, no sample is taken.
 void mwAccumFill(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, uint level, uint baked, uint count) {
   uvec2 pixel = uvec2(gl_FragCoord.xy);
   // Decided per 8 x 8 block of pixels, so whole GPU waves fill or skip together: a wave runs
@@ -117,13 +132,17 @@ void mwAccumFill(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, uint level, uint baked, ui
   vec2 j = acRandom(pixel, 1u) - 0.5;
   vec2 q = mwUndo(trayUV + j.x * dUVdx + j.y * dUVdy, baked, count);
   if (!bakeCovers(q)) return;
-  float  size = acCellSize(level);
-  ivec2  at   = ivec2(floor(q / size));
-  AcCell c    = acCell(at, level);
-  int    s    = acClaim(c);
-  if (acPrepare(s, acEpoch((vec2(at) + 0.5) * size)) >= accumState.cap) return;
-  vec2 point = (vec2(at) + acRandom(pixel, 2u)) * size;
-  acAdd(s, mwBasePaint(mwUndo(point, 0u, baked)));
+  for (uint r = 0u; r <= accumState.refine && r <= level; ++r) {
+    uint   l    = level - r;
+    float  size = acCellSize(l);
+    ivec2  at   = ivec2(floor(q / size));
+    int    s    = acClaim(acCell(at, l));
+    if (s < 0) return;  // no room in the table
+    if (acPrepare(s, acEpoch((vec2(at) + 0.5) * size)) >= accumState.cap) continue;  // full: go finer
+    vec2 point = (vec2(at) + acRandom(pixel, 2u)) * size;
+    acAdd(s, mwBasePaint(mwUndo(point, 0u, baked)));
+    return;
+  }
 }
 
 // The hybrid's evaluation; with level >= 0 it reads the baked marbling from the surface cache

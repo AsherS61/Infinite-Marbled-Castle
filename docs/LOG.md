@@ -13,6 +13,81 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-01: atlas packing, bake catch-up, accum level fix (refinement tried, not kept), painting crash
+
+**Painting crash (fixed).**
+- Pressing any key while painting (WASD to walk, or `[` / `]`) made the app quit at the next segment with `pushLiveGrid: strokes must be added newest last`.
+- Cause: `onKey` marked the live tail as gone after every key, but only a full re-upload removes it from the stroke grid. The next segment was then pushed at the tail's index, which was still in the grid's lists.
+- Fix: `uploadStrokes` itself forgets the tail, so nothing else does.
+- Not testable headless, because the paint benchmark presses no keys. The reasoning is in the code comment.
+
+**Atlas packing.**
+- **What:** skyline packing in place of shelf packing. It tries every atlas width on the 64-texel grid and four orders (tallest, widest, largest and longest side first), and the smallest atlas wins.
+- **Results:**
+
+  | Room | Before | After |
+  | :- | :- | :- |
+  | default | 7808 x 4480, 62% used, 178 MB with mips | 3392 x 7040, **91%**, **121 MB** |
+  | `props=0` | 56% | 88%, 112 MB |
+
+  The start-up line now prints the share used.
+- **Checks:**
+  - Bakecheck `PASS` (Release and Debug).
+  - The default view against the old layout: 97% of pixels identical, 59 dB, with differences only at pattern edges. The cause is float rounding, because normalised atlas coordinates change with the atlas size.
+
+**Bake catch-up** (`--opt bakecatchup=X`, default 4).
+- **What:** past 4 x `recent` strokes waiting behind a batch, each further `recent` strokes adds one more budget, up to X times.
+- **Results:** painting over back-1000 in hybrid (`--opt paint=1`, 720p):
+
+  | Budget | Catch-up | Most strokes direct | Painted strokes baked by the end | Latency median / max | Frame p99 |
+  | :- | :- | :- | :- | :- | :- |
+  | 2 ms | off | 93 | 1 | 205 / 205 frames | 4.4 ms |
+  | 2 ms | on (reached 3.4x) | **51** | **82** | **36 / 110** | 6.2 ms |
+  | 4 ms (default) | off | 31 | 82 | 25 / 67 | 5.2 ms |
+  | 4 ms (default) | on | 31 | 82 | 25 / 66 | 5.2 ms |
+
+  The default never reaches the threshold, so earlier painting numbers still hold.
+- **Command:** `./build/imc --headless --opt strokes=report/eval/work/back_1000.txt --opt method=hybrid --opt paint=1 --opt bakems=2 --opt bakecatchup=4`
+
+**Accum: progressive refinement, tried.**
+- **Plan (from the last entry):** a cell that reaches the cap passes further samples to the half-size cell under the same point, and a finer cell's estimate starts from the coarser one (`--opt accumrefine=1`, `accumrefineprior=w`).
+- **Result:** no gain. On the gallery left wall (whole-image PSNR) it stayed at about 26.3 dB from 512 to 4096 frames, below no refinement (26.4).
+- **Finding:** per-row PSNR bands showed what the half-pixel cells had really won on 2026-11-30:
+
+  | Band of the view | Pixel cells | Refined | Half-pixel cells |
+  | :- | :- | :- | :- |
+  | wall (rows 0–450) | **30.0–30.8 dB** | 27.6–29.5 | 28.7–30.6 |
+  | floor (rows 450–720) | 22.8–24.5 | 22.8–24.3 | **30.9–31.6** |
+
+  - Where a pixel was 0.7–1 bake texel, rounding picked texel-sized cells, and `acLevel` then switched accum off. The floor there showed the magnified bake.
+  - Half-pixel cells happened to stay below a texel, so they kept accumulating. That was their whole gain.
+  - On the wall, finer cells are slightly *worse*: one sample a pixel, read from cells finer than a pixel, aliases against the box-filtered reference.
+  - So the conclusion of 2026-11-30 ("half-pixel cells are sharper where samples are cheap") was wrong.
+
+**Accum: level fix (kept).**
+- **What:** accum applies wherever a pixel is smaller than a bake texel, and cells clamp to the finest level below a texel.
+- **Results:** 256 frames held still, 720p, whole-image PSNR against the cached 256-spp truth (the suite's masked numbers will differ slightly):
+
+  | View | Before | After | Room pass |
+  | :- | :- | :- | :- |
+  | gallery back wall | 30.1 dB | 30.1 dB | 1.1 ms |
+  | gallery left wall | 26.4 | **30.8** | 1.3 ms |
+  | back1000 back wall | 29.1 | 29.0 | 4.0 ms |
+  | back1000 left wall | 35.7 | **41.9** | 0.7 ms |
+
+  - The left walls now beat both half-pixel cells (28.8 / 40.3) and TAA without the clamp (26.8 / 39.8).
+  - With the fix, refinement adds 0.2 dB at 2048 frames, but keeps the room pass at 4–5 ms. It stays as an option, off by default. The converge suite now runs it as "accum, refined".
+
+**Checks.**
+- Debug build: bakecheck `PASS`.
+- Sync validation clean for:
+  - accum + refine + walk + paint;
+  - hybrid painting with catch-up at 2 ms.
+
+**Not yet re-run:** the evaluation suites. Every bake-reading number shifts slightly with the new atlas (float rounding), and accum's numbers change on views with floor. The tables above are quick checks. The official numbers come from the next `evaluate.py` run.
+
+---
+
 ## 2026-11-30: deliverable docs, PR, brush size, variance, 1440p, cell-size experiment
 
 **What.**

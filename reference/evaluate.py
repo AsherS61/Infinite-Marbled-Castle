@@ -278,6 +278,7 @@ def suite_motion(a):
 
 def suite_converge(a):
     runs = {"accum": RUNS["accum"], "accum, half-pixel cells": (0, ["method=accum", "accumbias=-1"]),
+            "accum, refined": (0, ["method=accum", "accumrefine=1"]),
             "taa": RUNS["taa"], "taa, no clamp": (1, ["method=direct", "taa=1", "taaclamp=0"])}
     rows = []
     for scene in a.scenes:
@@ -489,6 +490,7 @@ def suite_plots(a):
             fig, axes = plt.subplots(1, 2, figsize=(9, 3.4), sharey=True)
             for ax, t in zip(axes, dict.fromkeys(r["t"] for r in rows if r["scene"] == scene)):
                 for label, color, ls in (("accum", colors["accum"], "-"), ("accum, half-pixel cells", colors["accum"], ":"),
+                                         ("accum, refined", colors["accum"], "--"),
                                          ("taa", colors["taa"], "-"), ("taa, no clamp", colors["taa"], "--")):
                     sel = [r for r in rows if r["scene"] == scene and r["t"] == t and r["run"] == label]
                     if not sel:

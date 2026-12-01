@@ -48,7 +48,8 @@ static constexpr float         BAKE_MARGIN   = 0.5f;    // metres baked around e
 static constexpr std::uint32_t BAKE_MAX_SIDE = 8192;    // atlas width limit, texels
 static constexpr std::uint32_t HYBRID_RECENT = 8;       // hybrid: strokes kept direct (--opt recent=)
 static constexpr float         BAKE_MS       = 4.0f;    // ms of bake pass a frame when the boundary moves (--opt bakems=)
-static constexpr double        TILE_BASE     = 4.0;     // a bake tile's weight with no strokes, in strokes walked
+static constexpr float         BAKE_CATCHUP  = 4.0f;    // most the bake budget grows by while catching up (--opt bakecatchup=)
+static constexpr double        TILE_BASE     = 4.0;    // a bake tile's weight with no strokes, in strokes walked
 static constexpr double        UNIT_MS_GUESS = 0.015;   // ms per unit of tile weight until one is measured
 static constexpr std::uint32_t STAGING_SIDE  = 2048;    // texels: the budgeted bake's staging texture (1024 tiles)
 
@@ -59,7 +60,8 @@ static constexpr std::uint32_t MARBLE_HYBRID_MAX_GRID = 4;  // MW_HYBRID_MAX_GRI
 
 static constexpr std::uint32_t TIMED_PASSES  = 8;
 // The accum method's surface cache (shaders/accum.glsl); --opt accumslots / accumcap /
-// accumms / accumrate / accumcell / accumprior / accumbias override these.
+// accumms / accumrate / accumcell / accumprior / accumbias / accumrefine / accumrefineprior
+// override these.
 static constexpr std::uint32_t ACCUM_SLOTS_LOG2 = 22;       // 4M slots x 32 bytes = 128 MB
 static constexpr std::uint32_t ACCUM_CAP        = 32;       // samples a cell takes
 static constexpr float         ACCUM_MS         = 4.0f;     // room pass the fill rate is steered to (--opt accumms=)
@@ -69,6 +71,8 @@ static constexpr float         ACCUM_RATE_START = 1.0f / 16.0f;
 static constexpr float         ACCUM_CELL       = 0.00025f; // metres: cell edge at level 0
 static constexpr std::uint32_t ACCUM_LEVELS     = 8;
 static constexpr float         ACCUM_PRIOR      = 2.0f;     // the bake's weight in a cell, in samples
+static constexpr std::uint32_t ACCUM_REFINE     = 0;        // finer levels a full cell refines into (--opt accumrefine=)
+static constexpr float         ACCUM_REFINE_PRIOR = 4.0f;   // the coarser estimate's weight in a finer cell, in samples
 static constexpr std::uint32_t ACCUM_HEADER     = 12;       // words before the tile epochs
 static constexpr float         TAA_ALPHA     = 0.1f;  // TAA: the new frame's weight (--opt taaalpha=)
 static constexpr std::uint32_t TIMED_FRAMES  = 240;  // headless: frames measured per pass (--opt frames=)
@@ -433,7 +437,8 @@ int main(int argc, char** argv) {
       std::uint32_t header[ACCUM_HEADER] = {
         0, (1u << accumSlotsLog2) - 1u, tiles.columns, tileCount, asWord(optF("accumcell", ACCUM_CELL)),
         ACCUM_LEVELS, optU("accumcap", ACCUM_CAP), asWord(ACCUM_RATE_MAX),
-        asWord(optF("accumprior", ACCUM_PRIOR)), asWord(optF("accumbias", 0.0f)), 0, 0 };
+        asWord(optF("accumprior", ACCUM_PRIOR)), asWord(optF("accumbias", 0.0f)),
+        optU("accumrefine", ACCUM_REFINE), asWord(optF("accumrefineprior", ACCUM_REFINE_PRIOR)) };
       std::memcpy(accumWords, header, sizeof(header));
       std::fill(accumWords + ACCUM_HEADER, accumWords + ACCUM_HEADER + tileCount, 0u);
     }
@@ -471,6 +476,10 @@ int main(int argc, char** argv) {
     std::uint32_t tileBudget = fixedTiles ? std::stoul(args.options.at("bakebudget")) : 0;
     float         bakeMs     = args.options.count("bakems") ? std::stof(args.options.at("bakems")) : BAKE_MS;
     bool          budgeted   = fixedTiles ? tileBudget > 0 : bakeMs > 0.0f;
+    // --opt bakecatchup=X: how far the budget may grow while a long direct window waits (1: never).
+    float         bakeCatchup = args.options.count("bakecatchup") ? std::stof(args.options.at("bakecatchup")) : BAKE_CATCHUP;
+    if (!(bakeCatchup >= 1.0f)) throw std::runtime_error("--opt bakecatchup= must be >= 1");
+    double        maxCatchup  = 1.0;  // the largest catch-up factor used
     // A tile's cost is predicted by its weight: TILE_BASE plus the strokes a texel there walks
     // (the mean list length of the stroke-grid cells under it). The bake time of frames that
     // only staged tiles, over the weight they staged, gives the ms per unit of weight.
@@ -603,12 +612,16 @@ int main(int argc, char** argv) {
       liveGrid.dirty.clear();
       liveGrid.full = false;
     };
-    // Everything again: every stroke, and the grid rebuilt (and compacted) from them.
+    bool   hadTail = false;  // the grid and the buffer hold lastTail at index strokes.size()
+    Stroke lastTail{};
+    // Everything again: every stroke, and the grid rebuilt (and compacted) from them. That
+    // drops the live tail, so painting sends it again next frame.
     auto uploadStrokes = [&] {
       writeHeader(static_cast<std::uint32_t>(strokes.size()));
       writeStrokes(0, nullptr);
       resetLiveGrid(liveGrid, strokes, traySizes, cellSize, binning, &gridStats);
       flushGrid();
+      hadTail = false;
     };
     uploadStrokes();
 
@@ -624,8 +637,6 @@ int main(int argc, char** argv) {
     paintSettings.segment   = args.options.count("seglen") ? std::stof(args.options.at("seglen")) : SEGMENT_LEN;
     if (!(paintSettings.segment > 0.0f)) throw std::runtime_error("--opt seglen= must be > 0");
     Painter painter{};
-    bool    hadTail = false;  // the grid and the buffer hold lastTail at index strokes.size()
-    Stroke  lastTail{};
     bool    warnedFull = false;
     auto applyPaint = [&](const BrushSample& brush) {
       PaintStep   step    = paint(painter, brush, paintSettings);
@@ -777,11 +788,20 @@ int main(int argc, char** argv) {
         if (!anyBake) t = beginTimed(cmd, timer, "bake");
         anyBake = true;
         // This frame's slice: a fixed count, or the tiles whose predicted cost fits the time.
+        // Catching up: strokes keep arriving while a batch bakes, and they stay direct until it
+        // lands. Past 4 x `recent` of them the budget grows by one more budget for every
+        // `recent` further strokes, up to bakeCatchup x.
+        double catchup = 1.0;
+        if (recent > 0 && strokes.size() > baked + 4 * recent)
+          catchup = std::min<double>(bakeCatchup, 1.0 + double(strokes.size() - baked - 4 * recent) / recent);
+        catchup     = std::max(catchup, 1.0);
+        maxCatchup  = std::max(maxCatchup, catchup);
         std::size_t upTo   = batch.tiles.size();
         double      weight = 0.0;
-        if (budgeted && fixedTiles) upTo = std::min(upTo, batch.next + tileBudget);
+        if (budgeted && fixedTiles)
+          upTo = std::min(upTo, batch.next + static_cast<std::size_t>(std::ceil(tileBudget * catchup)));
         if (budgeted && !fixedTiles) {
-          double room = bakeMs / unitMs;
+          double room = bakeMs * catchup / unitMs;
           upTo        = batch.next;
           while (upTo < batch.tiles.size() && (upTo == batch.next || weight + batch.weight[upTo] <= room))
             weight += batch.weight[upTo++];
@@ -1107,7 +1127,8 @@ int main(int argc, char** argv) {
               << atlasLayout.height << " (" << std::setprecision(0)
               << atlasLayout.texelsPerMetre << " texels/m, "
               << atlasLayout.width * double(atlasLayout.height) * 4.0 * 4.0 / 3.0 / (1 << 20)
-              << " MB with mips), " << baked << " of " << strokes.size() << " strokes baked"
+              << " MB with mips, " << 100.0 * atlasUsed(atlasLayout) << "% used), " << baked << " of "
+              << strokes.size() << " strokes baked"
               << (usesRecent() ? ", " + std::to_string(recent) + " kept direct" : "")
               << "\n" << std::setprecision(3);
     std::cout << label("resolution") << width << "x" << height << ", vsync off (offscreen)\n";
@@ -1140,7 +1161,8 @@ int main(int argc, char** argv) {
                 << indent() << "bake ran in " << bakeRuns - runsFrom << " frames, "
                 << bakedTiles - tilesFrom << " tiles in all, " << bakeFlips - flipsFrom
                 << " budgeted batches landed (" << budgetText() << ")\n"
-                << indent() << "at most " << maxDirect << " strokes past the bake boundary\n"
+                << indent() << "at most " << maxDirect << " strokes past the bake boundary, budget up to "
+                << std::setprecision(2) << maxCatchup << "x while catching up\n" << std::setprecision(3)
                 << indent() << "latency: " << latencyText() << "\n"
                 << indent() << "grid check: in-place grid "
                 << (sameGridLists(liveGrid.words, buildStrokeGrid(strokes, traySizes, cellSize, binning))
@@ -1225,7 +1247,6 @@ int main(int argc, char** argv) {
           saveStrokes(path, strokes);
           std::cout << label("saved") << strokes.size() << " strokes to " << path << std::endl;
         }
-        hadTail = false;  // any upload above dropped the live tail: send it again next frame
       };
 
       // Left button held: the painter turns the crosshair's path into a live curve.

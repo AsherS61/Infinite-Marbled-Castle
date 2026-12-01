@@ -27,9 +27,13 @@ struct BakeAtlas {
 
 inline constexpr std::uint32_t BAKE_ALIGN = 64;  // texels: regions start and end on this grid
 
-// Shelf-packs one region per tray (rows of at most maxWidth texels).
+// Packs one region per tray into the smallest atlas it finds (skyline packing over every
+// width on the BAKE_ALIGN grid), no side over maxSide texels. Regions are not rotated.
 BakeAtlas packBakeAtlas(const std::vector<glm::vec2>& traySizes, float texelsPerMetre, float margin,
-                        std::uint32_t maxWidth);
+                        std::uint32_t maxSide);
+
+// The share of the atlas's texels that belong to a region (the rest is never sampled).
+double atlasUsed(const BakeAtlas& atlas);
 
 // The atlas is re-baked in BAKE_ALIGN x BAKE_ALIGN tiles. Regions are aligned to the same
 // grid, so every tile belongs to at most one surface.

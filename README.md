@@ -45,12 +45,14 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt method=m` | `direct`, `baked`, `hybrid`, `select` or `accum`; see Bake and hybrid and Surface cache. Default: `hybrid` for a design, otherwise `direct` |
 | `--opt accumms=X` / `accumrate=r` / `accumcap=n` | accum: room-pass ms the fill rate is steered to (default 4) / a fixed share of 8 x 8 pixel blocks that add a sample a frame instead / samples a cell takes (default 32) |
 | `--opt accumslots=n` / `accumcell=m` / `accumbias=b` / `accumprior=w` | accum: 2^n hash slots of 32 bytes (default 22, 128 MB) / level-0 cell edge (default 0.25 mm) / level shift (default 0; -1 = cells half a pixel) / the bake's weight in a cell, in samples (default 2) |
+| `--opt accumrefine=n` / `accumrefineprior=w` | accum, experimental: a full cell hands its samples on to cells up to n levels finer (default 0, off) / the coarser estimate's weight in a finer cell (default 4) |
 | `--opt taa=1` | screen-space TAA over any method (the "1 sample + TAA" baseline is `--knob 1 --opt method=direct --opt taa=1`) |
 | `--opt taaalpha=a` / `taaclamp=0` | TAA: the new frame's weight (default 0.1) / turn off the 3 x 3 neighbourhood clamp |
 | `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
 | `--opt bakeres=t` | bake texels per metre (default 256) |
 | `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
 | `--opt bakems=X` | bake budget: ms of bake pass a frame when the bake boundary moves forward (default 4; 0 bakes every tile in one frame) |
+| `--opt bakecatchup=X` | the most the bake budget grows by while catching up with a long direct window (default 4; 1 never grows it) |
 | `--opt bakebudget=N` | a fixed budget of N tiles a frame instead of `bakems` (0 bakes every tile in one frame) |
 | `--opt bakecheck=1` | self-test: move the boundary over the unbaked strokes through the budget, then check the atlas matches a full bake byte for byte at every mip level |
 | `--opt frames=N` | headless: frames timed per pass (default 240) |
@@ -195,7 +197,7 @@ Each surface's tray has a grid (`src/utils/StrokeGrid.h`, rebuilt on the CPU whe
 
 ### Bake and hybrid
 
-Strokes `[0, baked)` can be rendered into one mipmapped sRGB atlas. Each surface gets a region of the atlas covering its tray plus 0.5 m, at 256 texels/m by default. The room samples the atlas with 16x anisotropic filtering.
+Strokes `[0, baked)` can be rendered into one mipmapped sRGB atlas. Each surface gets a region of the atlas covering its tray plus 0.5 m, at 256 texels/m by default. The regions are skyline-packed, trying every atlas width on the 64-texel grid and a few orders, and the smallest atlas wins: the default room's atlas is 3392 x 7040, 91% of it regions (121 MB with mips; the earlier shelf packing used 62% and 178 MB). The room samples the atlas with 16x anisotropic filtering.
 - **direct:** `marble()` evaluates every stroke for every pixel.
 - **baked:** the room reads the atlas only, and every stroke is baked as it is made.
 - **hybrid:** `marble()` walks only the recent strokes `[baked, count)`, then reads the atlas at the point it ends on. Once more than `recent` strokes are waiting, the rest are baked.
@@ -207,7 +209,7 @@ Moving `baked` changes the atlas only inside the reach of the strokes it crosses
 
 **accum** is the hybrid plus a surface cache (`shaders/accum.glsl`), which fixes the hybrid's weak spot at close range: there the bake is magnified.
 - **What's cached:** the marbling of the baked strokes, at finer than the bake, only where a pixel is smaller than a bake texel.
-- **Cells:** cells live in a hash table keyed by (surface, level, cell). A cell's edge is the pixel footprint rounded to a power of two (0.25 mm · 2^level).
+- **Cells:** cells live in a hash table keyed by (surface, level, cell). A cell's edge is the pixel footprint rounded to a power of two (0.25 mm · 2^level), but always finer than a bake texel: where a pixel is between about 0.7 and 1 texel, rounding would give texel-sized cells, so the next finer level is used. (Before 2026-12-01 accum turned off there, leaving the bake magnified on much of the floor.)
 - **What a cell holds:** the sum and count of exact samples at random points inside it, so its mean is the box-filtered marbling over the cell.
 - **Filling:** each frame, a share of 8 x 8 pixel blocks undo the recent strokes from a random point in each pixel and add one sample to the cell it lands in, until the cell has `accumcap`.
   - Blocks rather than single pixels, because a GPU wave runs as long as its slowest lane. Scattered single pixels made nearly every wave pay for a direct sample: 24 ms instead of 9.9 ms on a back-1000 close-up at a 25% rate.
@@ -217,6 +219,7 @@ Moving `baked` changes the atlas only inside the reach of the strokes it crosses
 - **Locality:** cells are hashed in 4 x 4 blocks to adjacent slots, so a bilinear read touches one or two cache lines.
 - **Invalidation:** the baked marbling changes only where the atlas is re-baked. The CPU bumps a per-tile epoch for those tiles and their neighbours, and a slot with an old epoch counts as empty, so painting never ghosts.
 - **Eviction:** slots unused for 600 frames can be reclaimed.
+- **Refinement (experimental, off):** with `--opt accumrefine=1` a full cell passes further samples on to the half-size cell under the same point, whose estimate starts from the coarser one. It was the planned way to get finer cells only where they converge. Measured, it gains at most 0.2 dB and keeps the room pass at 4–5 ms: one sample a pixel read from cells finer than a pixel is slightly aliased against the box-filtered reference, so pixel-sized cells are already the best (`docs/LOG.md`, 2026-12-01).
 
 **TAA** (`--opt taa=1`, `shaders/taa.frag`) is the comparison baseline, in its common form:
 - The room is rendered with a sub-pixel jitter into scene textures (colour and world position).
@@ -228,6 +231,7 @@ Moving `baked` changes the atlas only inside the reach of the strokes it crosses
 - **Staging.** The tiles a move reaches are baked at the new boundary into a separate 2048² staging texture (1,024 tiles), N a frame. The room keeps reading the old atlas, which still matches the old `baked`, so every frame is exact.
 - **Flip.** The frame the last tile is done copies them all into the atlas (one `vkCmdCopyImage`, about 0.05 ms), and `baked` moves in that same frame. Each tile is baked once.
 - **Waiting.** Strokes that arrive meanwhile stay direct. The next move starts when this one lands.
+- **Catching up.** A large batch at a small budget can take hundreds of frames, and the direct window keeps growing behind it. Once more than 4 x `recent` strokes wait, the budget grows by one more budget for every `recent` further strokes, up to `--opt bakecatchup` times (default 4). Normal painting at the default 4 ms never reaches the threshold.
 - **Immediate moves.** Backward moves (undo, clear), B, start-up, and moves reaching more tiles than staging holds bake every tile at once, as before.
 - **Time budget.** A tile's cost depends on how many strokes its texels walk, and that varies about 15× across a scene. So each tile gets a weight: 4, plus the mean stroke-list length of the stroke-grid cells under it (one cell a tile at the defaults). Each frame stages tiles in order until their weight times the cost of a unit of weight would pass the budget, always staging at least one. The cost of a unit of weight comes from the GPU timestamps of frames that only staged tiles: the bake time over the weight staged. The estimate rises faster than it falls.
 - **Self-test.** `--opt bakecheck=1` runs the budgeted path and compares every mip level against a full bake with full mips.
@@ -243,7 +247,7 @@ Painting 94 segments over back-1000 in hybrid (6650 XT, 720p, `--opt paint=1`):
 | 8 ms | 0.28 ms | 9.1 ms | 8.9 ms | 15 |
 
 - **Where tiles are cheap.** Painting on an empty wall with the 4 ms budget, a move lands in 10 bake frames rather than 27 with 8 tiles, because the time budget stages more tiles a frame there.
-- **Batch size limits the time budget.** At 2 ms, the first move in this run is about 237 dense tiles: it also bakes 8 long strokes left over from loading. It takes most of the run, and up to 93 strokes wait as direct strokes behind it.
+- **Batch size limits the time budget.** At 2 ms, the first move in this run is about 237 dense tiles: it also bakes 8 long strokes left over from loading. Without catching up it takes most of the run, and up to 93 strokes wait as direct strokes behind it. With catching up (reaching 3.4x), at most 51 wait, 82 of the 94 segments reach the bake (median 36 frames after being painted, against 1 stroke after 205), and frame p99 goes from 4.4 to 6.2 ms.
 
 For `marble()` (`shaders/bake.glsl`, `strokes.glsl`):
 
@@ -266,7 +270,7 @@ Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r ext
 - **walk:** the scripted walk per method, still and while painting.
 - **scaling:** 10 / 100 / 1,000 strokes.
 - **motion:** quality at each keyframe after walking there, per run (accum and TAA included).
-- **converge:** quality over frames held still, and flicker, for accum (also with half-pixel cells) and TAA.
+- **converge:** quality over frames held still, and flicker, for accum (also with half-pixel cells, and refined) and TAA.
 - **repeat:** the still walk 5 times per run, for run-to-run spread.
 - **res1440:** the still walk at 2560x1440.
 - **`--tag name`:** results and figures for another GPU go to their own subfolders.
