@@ -76,6 +76,7 @@ add_library(imccore STATIC
   src/utils/utils.cpp
   src/utils/image.cpp
   src/utils/Mesh.cpp
+  src/utils/CubeSeams.cpp
   src/utils/Stroke.cpp
   src/utils/StrokeGrid.cpp
   src/utils/BakeAtlas.cpp

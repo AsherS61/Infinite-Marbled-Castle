@@ -82,6 +82,29 @@ vec3 heat(float t) {
                0.0, 1.0);
 }
 
+// Plain surfaces (--opt plain=, the floor and pedestal by default): dark stone blocks in a
+// running bond, each a little lighter or darker, with recessed joints. Not marbled, so the
+// marbled walls and the ink ball stand out. Joints fade out once they are under a pixel, so
+// they don't alias in the distance.
+const float PLAIN_BLOCK = 0.6;    // metres
+const float PLAIN_JOINT = 0.006;  // metres wide
+const vec3  PLAIN_STONE = vec3(0.090, 0.082, 0.072);  // linear: warm dark grey
+const vec3  PLAIN_GROUT = vec3(0.025, 0.023, 0.021);
+
+vec3 plainStone(vec2 uv, vec2 dx, vec2 dy) {
+  float pixel = max(length(dx), length(dy));
+  vec2  g     = uv / PLAIN_BLOCK;
+  g.x        += 0.5 * mod(floor(g.y), 2.0);  // every other row shifted half a block
+  float tone  = mwUnit(mwHash(ivec2(floor(g)) + ivec2(7919, 104729)));
+  vec3  stone = PLAIN_STONE * (0.8 + 0.4 * tone);
+  vec2  f     = fract(g);
+  float d     = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)) * PLAIN_BLOCK;  // metres to a joint
+  float w     = max(pixel, 1e-4);
+  float joint = 1.0 - smoothstep(0.5 * PLAIN_JOINT - 0.5 * w, 0.5 * PLAIN_JOINT + 0.5 * w, d);
+  joint      *= 1.0 - smoothstep(PLAIN_JOINT, 4.0 * PLAIN_JOINT, pixel);
+  return mix(stone, PLAIN_GROUT, joint);
+}
+
 void main() {
   vec2 dx = dFdx(inUV);
   vec2 dy = dFdy(inUV);
@@ -92,7 +115,8 @@ void main() {
     // Mode 0: the marbling, lit: the studio look (look.glsl), or simple diffuse light.
     // METHOD_BAKED reads the bake alone (strokes after bakedCount() are not shown); direct
     // and hybrid go through marble(), which decides for itself whether to use the bake.
-    vec3 albedo = renderMethod() == METHOD_BAKED && bakeCovers(inUV) ? sampleBake(inUV, dx, dy)
+    vec3 albedo = surfacePlain()                                       ? plainStone(inUV, dx, dy)
+                : renderMethod() == METHOD_BAKED && bakeCovers(inUV) ? sampleBake(inUV, dx, dy)
                                                                      : marble(inUV, dx, dy);
     if (u.look.x > 0.5) {
       col = encodeSrgb(studioShade(albedo, inWorld, n));

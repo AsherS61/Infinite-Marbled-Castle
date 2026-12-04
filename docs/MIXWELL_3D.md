@@ -43,7 +43,7 @@ Mixwell's flow is defined on a plane. So every surface gets a 2D parameterizatio
   - The equal-angle cube map keeps the stretch small and avoids the pinch at the poles that a latitude-longitude map would give.
   - Even so, a stroke's width on the sphere varies slightly across a face.
   - The net is laid out so that wherever two faces touch in the net, they also touch on the sphere. Strokes flow across those edges.
-  - The net's outer edges are **seams**. A stroke on one side has no effect on the other.
+  - The net's outer edges are **seams**. Cut, a stroke on one side has no effect on the other. By default they are glued (`--opt seams`, section 10).
 
 ## 2. Many trays in one image
 
@@ -128,6 +128,16 @@ The upstream demo marbles a single canvas over one paint texture. The room needs
 
 Evaluation pins `shading=plain`, so quality scores measure only the marbling.
 
+The *ink ball* (`--opt inkball=n`) goes one step further and moves the geometry itself. The sphere's vertices rise and sink with the ink's luminance, which `room.vert` finds the same way hybrid finds a pixel's: undo the recent strokes, then read the bake. Mixwell's flow only slides ink along the surface, so this bulge is an art choice layered on top, not part of the paper's model.
+
+The sphere's **seams are glued**. This was first made for the ink ball, whose stirring showed them as hard cut lines, and since 2026-12-04 it's the room's default (`--opt seams=glued`).
+- **The maps:** across each of the net's 7 outer edges, the two faces are joined by a rigid map of the tray, a quarter-turn multiple plus a shift (`CubeSeams.h`, `cube_seams.glsl`).
+- **Undo:** `mwUndo` keeps the point on a face, folding it over a seam when it drifts across one. It moves a stroke on a face beyond the point's seams into the point's frame.
+- **Grid and bake:** they list those moved copies, so binning and incremental baking stay exact.
+- **Ground:** drawn in 3D at the point on the sphere.
+- **Exactness:** a seam is then as good as an edge inside the net. Only the cube corners, where three faces meet, stay approximate.
+- **Scope:** `evaluate.py` pins `seams=cut`, so the evaluated room keeps its seams and its numbers.
+
 ## 11. Checking the port
 
 - `reference/mixwell_ref.py` ports the brush maths, the grounds and the tray in float64.
@@ -145,7 +155,7 @@ Evaluation pins `shading=plain`, so quality scores measure only the marbling.
 
 - **Strokes don't cross surfaces.** A stroke at the floor–wall corner stops at the edge; each surface's tray is independent.
 - **Seams:**
-  - The sphere net's outer edges and the cylinder u seam are hard seams.
+  - The cylinder u seam is a hard seam, and so are the sphere net's outer edges with `seams=cut` (the evaluation's setting). By default the sphere's are glued (section 10).
   - A stroke near a seam doesn't affect the other side.
   - The stone ground's cells are cut at the cylinder seam.
 - **The sphere isn't exact:** brush width varies slightly across a cube face. The design gives the sphere spirals instead of rakes, because rakes would break at the net's seams.

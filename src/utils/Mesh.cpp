@@ -1,4 +1,5 @@
 #include "utils/Mesh.h"
+#include "utils/CubeSeams.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -170,30 +171,26 @@ Mesh cylinder(float radius, float height, std::uint32_t segments) {
   return mesh;
 }
 
+// The tray uv of the point of the cube-sphere in direction `dir` (unit length, the sphere's own
+// frame, as cubeSphere() builds it): the same equal-angle map, on the face dir is closest to.
+// The mesh interpolates the map linearly across its triangles, so this is exact at vertices.
+glm::vec2 cubeSphereUV(float radius, glm::vec3 dir) {
+  const CubeFace* best = &CUBE_FACES[0];
+  for (const CubeFace& face : CUBE_FACES)
+    if (glm::dot(dir, face.normal) > glm::dot(dir, best->normal)) best = &face;
+  float n = glm::dot(dir, best->normal);
+  float a = std::atan2(glm::dot(dir, best->right), n);
+  float b = std::atan2(glm::dot(dir, best->up), n);
+  return best->cell * (radius * PI / 2.0f) + glm::vec2(a + PI / 4.0f, PI / 4.0f - b) * radius;
+}
+
 Mesh cubeSphere(float radius, std::uint32_t segments) {
   if (segments == 0) throw std::runtime_error("cubeSphere needs at least one segment");
-  // right and up are as seen from outside, so the pattern is not mirrored. Along the middle
-  // row each face's right edge is the next face's left edge; +Y's bottom edge and -Y's top
-  // edge are +Z's top and bottom edges.
-  struct Face {
-    glm::vec3 normal;
-    glm::vec3 right;
-    glm::vec3 up;
-    glm::vec2 cell;  // column, row in the net
-  };
-  static const std::array<Face, 6> FACES = {{
-    { { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 }, { 0, 1 } },
-    { { 0, 0,-1 }, {-1, 0,  0 }, { 0, 1, 0 }, { 1, 1 } },
-    { {-1, 0, 0 }, { 0, 0,  1 }, { 0, 1, 0 }, { 2, 1 } },
-    { { 0, 0, 1 }, { 1, 0,  0 }, { 0, 1, 0 }, { 3, 1 } },
-    { { 0, 1, 0 }, { 1, 0,  0 }, { 0, 0,-1 }, { 3, 0 } },
-    { { 0,-1, 0 }, { 1, 0,  0 }, { 0, 0, 1 }, { 3, 2 } },
-  }};
 
   Mesh          mesh{};
   float         side = radius * PI / 2.0f;
   std::uint32_t n    = segments + 1;
-  for (const Face& face : FACES) {
+  for (const CubeFace& face : CUBE_FACES) {
     std::uint32_t base = static_cast<std::uint32_t>(mesh.vertices.size());
     for (std::uint32_t j = 0; j < n; ++j)
       for (std::uint32_t i = 0; i < n; ++i) {

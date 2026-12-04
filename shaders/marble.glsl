@@ -16,11 +16,11 @@
 #include <mixwell_brush.glsl>
 #include <mixwell_paint.glsl>
 #include <mixwell_segment.glsl>
+#include <mixwell_undo.glsl>
 #include <accum.glsl>
 
 #define MARBLE_HAS_RANGE
 
-const int MW_COMB_PASSES = 4;     // nearby tines summed per point by rdNonpareil
 const int MW_DEFAULT_GRID = 2;    // samples per pixel = grid * grid
 const int MW_HYBRID_MAX_GRID = 4; // the hybrid keeps every sample's moved point, so cap it
 
@@ -31,31 +31,6 @@ int mwGrid() {
   if (u.knob != 0u) return int(min(u.knob, 16u));
 #endif
   return MW_DEFAULT_GRID;
-}
-
-// Adaptive step of the segment brush's integrator, as a fraction of max(r, R).
-float mwBrushStep() {
-#ifdef PARAMS_GLSL_INCLUDED
-  // --knobf x > 0 overrides it for experiments; larger is faster and less exact.
-  if (u.knobf > 0.0) return u.knobf;
-#endif
-  return MW_BRUSH_STEP;
-}
-
-// Reverse drift of one stroke at p. Line and comb strokes are infinite, through a along b - a.
-vec2 mwReverseDrift(Stroke s, vec2 p) {
-  if (s.brush == BRUSH_SEGMENT) return mwRdSegment(p, s.r, s.a, s.b, mwBrushStep());
-  if (s.brush == BRUSH_LINE) return rdLine(p - s.a, s.r, s.b - s.a);
-  return rdNonpareil(p - s.a, s.r, s.b - s.a, s.extra, MW_COMB_PASSES);
-}
-
-// Undoes strokes lowest <= k < below of the surface being drawn, newest first. The cursor
-// visits only those that can reach where p is now.
-vec2 mwUndo(vec2 p, uint lowest, uint below) {
-  StrokeCursor c = strokeCursorRange(lowest, below);
-  Stroke s;
-  while (nextStroke(c, p, s)) p += mwReverseDrift(s, p);
-  return p;
 }
 
 // Box filter over the footprint with a grid x grid of stratified samples, each undoing
@@ -168,13 +143,13 @@ vec3 mwHybrid(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
   vec2 warpX = vec2(0.0);
   vec2 warpY = vec2(0.0);
   if (n == 1) {
-    warpX = mwUndo(trayUV + dUVdx, baked, count) - moved[0];
-    warpY = mwUndo(trayUV + dUVdy, baked, count) - moved[0];
+    warpX = mwTrayDelta(mwUndo(trayUV + dUVdx, baked, count), moved[0]);
+    warpY = mwTrayDelta(mwUndo(trayUV + dUVdy, baked, count), moved[0]);
   } else {
     for (int j = 0; j < n; ++j) {
       for (int i = 0; i + 1 < n; ++i) {
-        warpX += moved[j * n + i + 1] - moved[j * n + i];
-        warpY += moved[(i + 1) * n + j] - moved[i * n + j];
+        warpX += mwTrayDelta(moved[j * n + i + 1], moved[j * n + i]);
+        warpY += mwTrayDelta(moved[(i + 1) * n + j], moved[i * n + j]);
       }
     }
     warpX /= float(n * (n - 1));
@@ -202,8 +177,8 @@ vec3 mwAccum(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
   uint baked = bakedCount();
   uint count = strokeCount();
   vec2 q     = mwUndo(trayUV, baked, count);
-  vec2 warpX = mwUndo(trayUV + dUVdx, baked, count) - q;
-  vec2 warpY = mwUndo(trayUV + dUVdy, baked, count) - q;
+  vec2 warpX = mwTrayDelta(mwUndo(trayUV + dUVdx, baked, count), q);
+  vec2 warpY = mwTrayDelta(mwUndo(trayUV + dUVdy, baked, count), q);
   int  level = acLevel(max(length(warpX), length(warpY)), bakeTexelMetres());
   if (level < 0) return mwHybrid(trayUV, dUVdx, dUVdy, grid);
   mwAccumFill(trayUV, dUVdx, dUVdy, uint(level), baked, count);

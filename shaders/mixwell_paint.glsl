@@ -36,6 +36,10 @@ uint mwHash(ivec2 c) {
   return mwHash(uint(c.x) + mwHash(uint(c.y)));
 }
 
+uint mwHash(ivec3 c) {
+  return mwHash(uint(c.x) + mwHash(uint(c.y) + mwHash(uint(c.z))));
+}
+
 // 24 random bits as a float in [0, 1); exact in float32.
 float mwUnit(uint h) {
   return float(h >> 8u) * (1.0 / 16777216.0);
@@ -60,6 +64,36 @@ vec3 mwDropsGround(vec2 p) {
         hit  = true;
         best = h;
         dist = d;
+      }
+    }
+  }
+  if (!hit) return MW_PAPER;
+
+  int ring = int(floor(dist / MW_RING_WIDTH));
+  int ink  = int((ring % 2 == 0 ? best : best >> 8u) % uint(MW_INK_COUNT));
+  return MW_INKS[ink];
+}
+
+// The same drops in 3D, for the sphere with glued seams: p is the point on the sphere.
+vec3 mwDropsGround3(vec3 p) {
+  ivec3 home = ivec3(floor(p / MW_DROP_CELL));
+  bool  hit  = false;
+  uint  best = 0u;
+  float dist = 0.0;
+  for (int k = -1; k <= 1; ++k) {
+    for (int j = -1; j <= 1; ++j) {
+      for (int i = -1; i <= 1; ++i) {
+        ivec3 c      = home + ivec3(i, j, k);
+        uint  h      = mwHash(c);
+        vec3  centre = (vec3(c) + 0.2 + 0.6 * vec3(mwUnit(mwHash(h)), mwUnit(mwHash(h + 1u)), mwUnit(mwHash(h + 6u)))) *
+                       MW_DROP_CELL;
+        float radius = (0.45 + 0.4 * mwUnit(mwHash(h + 2u))) * MW_DROP_CELL;
+        float d      = length(p - centre);
+        if (d < radius && (!hit || h > best)) {
+          hit  = true;
+          best = h;
+          dist = d;
+        }
       }
     }
   }
@@ -108,6 +142,8 @@ int mwStoneInk(uint h) {
 // |p - centre| - w is least, and the borders between drops curve (a weighted Voronoi). A
 // vein of the first-laid colour shows where two drops meet; some drops have a second, smaller
 // drop of another ink inside.
+vec3 mwStoneColour(float d1, float d2, float near1, float head1, uint h1, uint palette);
+
 vec3 mwStoneGround(vec2 p, uint palette) {
   ivec2 home  = ivec2(floor(p / MW_STONE_CELL));
   float d1    = 1e30, d2 = 1e30;  // least and second least |p - centre| - head
@@ -130,6 +166,12 @@ vec3 mwStoneGround(vec2 p, uint palette) {
       }
     }
   }
+  return mwStoneColour(d1, d2, near1, head1, h1, palette);
+}
+
+// The battal's colour at a point, given the drop that took it (spreading distance d1, distance
+// near1 from its centre, head start head1, hash h1) and the runner-up's spreading distance d2.
+vec3 mwStoneColour(float d1, float d2, float near1, float head1, uint h1, uint palette) {
   uint base = palette % uint(MW_PALETTE_COUNT);
   // Half the gap in spreading distance: about how far p is from the border.
   if (0.5 * (d2 - d1) < MW_STONE_VEIN) return MW_STONE_VEINS[base];
@@ -146,7 +188,48 @@ vec3 mwStoneGround(vec2 p, uint palette) {
   return MW_STONE_INKS[base * 4u + uint(ink)];
 }
 
+// The same battal in 3D, for the sphere with glued seams: p is the point on the sphere, so
+// the cells run on over the seams. The drops are spread through space; the sphere cuts them.
+vec3 mwStoneGround3(vec3 p, uint palette) {
+  ivec3 home  = ivec3(floor(p / MW_STONE_CELL));
+  float d1    = 1e30, d2 = 1e30;
+  float near1 = 0.0, head1 = 0.0;
+  uint  h1    = 0u;
+  for (int k = -1; k <= 1; ++k) {
+    for (int j = -1; j <= 1; ++j) {
+      for (int i = -1; i <= 1; ++i) {
+        ivec3 c      = home + ivec3(i, j, k);
+        uint  h      = mwHash(c);
+        vec3  centre = (vec3(c) + 0.15 + 0.7 * vec3(mwUnit(mwHash(h)), mwUnit(mwHash(h + 1u)), mwUnit(mwHash(h + 6u)))) *
+                       MW_STONE_CELL;
+        float head   = MW_STONE_HEAD * MW_STONE_CELL * mwUnit(mwHash(h + 2u));
+        float r      = length(p - centre);
+        float d      = r - head;
+        if (d < d1) {
+          d2 = d1;
+          d1 = d; near1 = r; head1 = head; h1 = h;
+        } else if (d < d2) {
+          d2 = d;
+        }
+      }
+    }
+  }
+  return mwStoneColour(d1, d2, near1, head1, h1, palette);
+}
+
+#if defined(PARAMS_GLSL_INCLUDED) && defined(STROKES_GLSL_INCLUDED)
+#include <cube_seams.glsl>
+#endif
+
 vec3 mwBasePaint(vec2 p) {
+#ifdef CUBE_SEAMS_GLSL_INCLUDED
+  // The glued sphere (--opt seams): the ground of the point on the sphere, so it has no seams either.
+  if (csOn()) {
+    vec3 q = csPoint(p);
+    if (baseGround() == MW_GROUND_STONE) return mwStoneGround3(q / groundScale(), drawSurface());
+    return mwDropsGround3(q);
+  }
+#endif
 #ifdef STROKES_GLSL_INCLUDED
   // Scaling the point down draws the cells, veins and inner drops that many times larger.
   if (baseGround() == MW_GROUND_STONE) return mwStoneGround(p / groundScale(), drawSurface());

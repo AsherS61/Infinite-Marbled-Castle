@@ -62,6 +62,21 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - **Accum fix:** cells are now sized from the footprint warped by the recent strokes (sphere 24.8 → 31.4 dB), and samples are stratified (R2).
   - **Raised ink:** `--opt relief` / `gloss`, studio only.
   - Eval re-run (walk, scaling, quality, motion, converge, ablate) after these changes; written up in `docs/LOG.md` on 2026-12-04, README numbers updated.
+- **Ink ball (2026-12-04):** `--opt inkball=n` / I: the sphere stirs itself (automatic painters) and bulges with its ink (`room.vert`, via `shaders/mixwell_undo.glsl`). Flag-gated; renders without it are byte-identical to before.
+  - **Seams glued (same day):** the sphere's 7 net seams are joined by rigid tray maps (`CubeSeams.*`, `cube_seams.glsl`).
+    - At first only with the flag. Now it's the room's default: `--opt seams=glued|cut`, cut for stroke-file scenes, and `evaluate.py` pins `cut`.
+    - A sphere close-up costs more glued: hybrid 2.4 vs 0.5 ms at 1080p.
+  - **What that covers:** `mwUndo` folds points over seams and moves strokes across them, the ground is 3D, and the grid and bake list the moved copies. bakecheck passes, and binned == unbinned.
+  - **Cost:** stirring frame p99 is about 8 ms, because the bake overruns its 4 ms budget on about 1 bake frame in 4.
+  - **Bolder defaults (same day):**
+    - bulge 0.2 m per unit of luminance;
+    - 4 stirrers for I, and with 3 or more the last one stirs the cap;
+    - runs of 1200 segments.
+  - **Cost of the bolder defaults:** 4 stirrers at 30 s give frame p99 about 10 ms; at 150 s, about 25 ms. The cost grows with the strokes on the ball, and `inkballr` is the lever.
+
+- **Plain floor and pedestal (2026-12-04):**
+  - `--opt plain=` (default `floor,pedestal` in the room, `none` with a stroke file) draws those surfaces as plain stone blocks, with no design and no painting.
+  - `evaluate.py` pins `plain=none`, and `plain=none` is byte-identical to before.
 
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 

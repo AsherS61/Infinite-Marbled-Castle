@@ -5,6 +5,7 @@
 #include "core/Timer.h"
 #include "utils/BakeAtlas.h"
 #include "utils/Color.h"
+#include "utils/CubeSeams.h"
 #include "utils/Design.h"
 #include "utils/Painter.h"
 #include "utils/Stroke.h"
@@ -52,6 +53,16 @@ static constexpr float         SEGMENT_LEN  = 0.03f;  // metres of drag per comm
 static constexpr float         PAINT_SPEED  = 0.015f; // headless --opt paint=1: metres of drag a frame
 static const glm::vec2         PAINT_SIZE(0.6f, 0.4f);  // headless --opt paint=1: Lissajous half-extent, metres
 static constexpr float         TIMELAPSE_SEC = 20.0f; // T in the window: seconds the time-lapse takes (--opt timelapsesec=)
+// The ink ball (--opt inkball=n, I in the window).
+static constexpr std::uint32_t INKBALL_STIRRERS        = 4;      // stirrers when I starts it without --opt inkball=
+static constexpr std::uint32_t INKBALL_MAX_STIRRERS    = 8;
+static constexpr float         INKBALL_TINE            = 0.05f;  // metres: a stirrer's tine radius (--opt inkballr=)
+static constexpr float         INKBALL_SEGMENT         = 0.06f;  // metres of stirring per committed segment
+static constexpr double        INKBALL_SPEED           = 0.5;    // rad/s around the ball (0.25 m/s at the equator)
+static constexpr std::uint32_t INKBALL_RUN             = 1200;   // segments a run stirs before it stops (--opt inkballmax=)
+static constexpr float         INKBALL_BULGE           = 0.2f;   // metres of bulge per unit of ink luminance (--opt inkbulge=)
+static constexpr std::uint32_t INKBALL_SPHERE_SEGMENTS = 64;     // per cube face, so the bulge has vertices to move
+static constexpr double        INKBALL_STEP_S          = 1.0 / 60.0;  // stirring advances in steps of at most this
 static constexpr float         DESIGN_SCALE = 3.0f;   // the gallery and stone ground, this many times the original size (--opt designscale=)
 static constexpr float         CELL_SIZE    = 0.25f; // metres: stroke grid cell edge (--opt cell=)
 
@@ -107,6 +118,7 @@ struct Room {
 static constexpr float     PEDESTAL_R = 0.3f;  // metres
 static constexpr float     PEDESTAL_H = 1.0f;
 static constexpr float     SPHERE_R   = 0.5f;
+static constexpr std::uint32_t SPHERE_SEGMENTS = 16;  // per cube face
 static constexpr float     PILLAR_R   = 0.35f;
 static const glm::vec3     PEDESTAL_AT(-1.6f, 0.0f, -1.2f);  // floor point under the sphere
 static const glm::vec3     PILLAR_AT(2.4f, 0.0f, -2.2f);
@@ -115,7 +127,7 @@ static const glm::vec3     PILLAR_AT(2.4f, 0.0f, -2.2f);
 // (with props) a cube-sphere on a cylinder pedestal and a floor-to-top cylinder pillar.
 // Every surface's uv is its unrolled tray position in metres. New surfaces go after the
 // walls, so stroke files keep their surface ids.
-static Room buildRoom(bool props) {
+static Room buildRoom(bool props, std::uint32_t sphereSegments) {
   // A quarter cylinder whose ends meet the back corners at (ROOM/2, +-ROOM/2) bulges out
   // to x = radius, so the floor is sized to reach under it.
   float radius = ROOM / 2.0f * std::sqrt(2.0f);
@@ -148,7 +160,7 @@ static Room buildRoom(bool props) {
   float     sink   = std::sqrt(SPHERE_R * SPHERE_R - (PEDESTAL_R + 0.02f) * (PEDESTAL_R + 0.02f));
   glm::mat4 ball   = glm::translate(glm::mat4(1.0f), PEDESTAL_AT + glm::vec3(0.0f, PEDESTAL_H + sink, 0.0f)) *
                      glm::rotate(glm::mat4(1.0f), PI, glm::vec3(0.0f, 1.0f, 0.0f));
-  add("sphere", transformed(cubeSphere(SPHERE_R, 16), ball));
+  add("sphere", transformed(cubeSphere(SPHERE_R, sphereSegments), ball));
   add("pedestal", transformed(cylinder(PEDESTAL_R, PEDESTAL_H, 32), glm::translate(glm::mat4(1.0f), PEDESTAL_AT)));
   add("pillar", transformed(cylinder(PILLAR_R, HEIGHT_M, 48), glm::translate(glm::mat4(1.0f), PILLAR_AT)));
 
@@ -263,6 +275,98 @@ static void addGallery(std::vector<Stroke>& out, const Room& room, float scale) 
   }
 }
 
+// The ink ball (--opt inkball=n, I in the window): n stirrers drag a tine around the sphere on
+// their own, the way a marbler stirs a tray, so the ball keeps mixing while you watch. They
+// paint through the same Painter as the player (chained segments plus a live tail), so the
+// ball is ordinary strokes on the sphere's tray: every method, the bake and undo treat them
+// like painted ones. With --opt inkball= the sphere is also finer and bulges with its ink
+// (room.vert).
+//
+// Each stirrer follows a path on the ball, in the sphere's own frame (cubeSphereUV maps it to
+// the tray): around the ball, neighbours in opposite directions so the ink between them
+// shears, while the latitude wanders between about -46 and +69 degrees. The ball sits in its
+// pedestal below about -50 degrees. With three or more, the last one stirs the cap instead,
+// looping round the pole between about 49 and 83 degrees, which the others rarely reach.
+struct InkBall {
+  std::uint32_t          surface = UINT32_MAX;  // the sphere's id; UINT32_MAX: no sphere
+  std::uint32_t          count   = 0;           // stirrers
+  PaintSettings          settings{};
+  std::vector<Painter>   stirrers;
+  std::vector<glm::vec3> lastDir;               // where each stirrer was at the last step
+  double                 t       = 0.0;         // seconds stirred
+  bool                   on      = false;       // stirring
+  std::uint32_t          made    = 0;           // segments this run
+  std::uint32_t          limit   = INKBALL_RUN; // a run stops after this many
+};
+
+static glm::vec3 stirDirection(std::uint32_t k, std::uint32_t n, double t) {
+  double sign = k % 2 == 0 ? 1.0 : -1.0;
+  double lon  = sign * INKBALL_SPEED * t + 2.0 * PI * k / n;
+  double lat  = 0.2 + 0.6 * std::sin(0.61 * t + 1.7 * k) + 0.4 * std::sin(0.23 * t + 0.9 * k);
+  if (n >= 3 && k == n - 1) {
+    // The cap stirrer: faster round, since a circle near the pole is short.
+    lon = sign * 2.4 * INKBALL_SPEED * t + 2.0 * PI * k / n;
+    lat = 1.15 + 0.3 * std::sin(0.37 * t + 1.1 * k);
+  }
+  return glm::vec3(std::cos(lat) * std::sin(lon), std::sin(lat), std::cos(lat) * std::cos(lon));
+}
+
+static void resetInk(InkBall& ink, std::uint32_t count) {
+  ink.count = count;
+  ink.stirrers.assign(count, Painter{});
+  ink.lastDir.resize(count);
+  for (std::uint32_t k = 0; k < count; ++k) ink.lastDir[k] = stirDirection(k, count, ink.t);
+}
+
+// On the sphere with glued seams (CubeSeams.h) a curve runs on over a seam instead of ending
+// there: its last point, and a comb's axis, move into the frame of the face beyond, so the
+// next segment starts over the seam and reaches back across it. False if this sample isn't
+// such a crossing (then a jump ends the curve, as on any other tray).
+static bool crossSeam(Painter& painter, BrushSample& brush) {
+  const SeamlessSphere& sphere = seamlessSphere();
+  if (!brush.jumped || !painter.active || sphere.surface == UINT32_MAX || brush.surface != sphere.surface ||
+      painter.surface != sphere.surface)
+    return false;
+  CubeSeam seam = cubeSeam(cubeNearestFace(brush.uv, sphere.side), cubeNearestFace(painter.last, sphere.side));
+  if (seam.turns < 0) return false;
+  painter.last = cubeSeamMap(seam, painter.last, sphere.side);
+  painter.axis = cubeSeamMap(CubeSeam{ seam.turns, glm::ivec2(0) }, painter.axis, 0.0f);
+  brush.jumped = false;
+  return true;
+}
+
+// Advances the stirrers by dt seconds, in steps of at most INKBALL_STEP_S so a slow frame
+// doesn't cut a straight chord across the ball. Returns the strokes committed (stirrers in
+// turn, oldest first) and the live tails of the last step. dt = 0 holds them still. A run
+// lifts the stirrers once it has made `limit` segments; each curve keeps its last piece.
+static PaintStep stirInk(InkBall& ink, double dt) {
+  PaintStep out{};
+  if (ink.surface == UINT32_MAX || ink.count == 0) return out;
+  int steps = std::clamp(static_cast<int>(std::ceil(dt / INKBALL_STEP_S - 1e-9)), 1, 30);
+  for (int i = 0; i < steps; ++i) {
+    if (ink.on && ink.made >= ink.limit) ink.on = false;
+    if (ink.on) ink.t += dt / steps;
+    for (std::uint32_t k = 0; k < ink.count; ++k) {
+      glm::vec3   dir = stirDirection(k, ink.count, ink.t);
+      BrushSample brush{};
+      brush.down    = ink.on;
+      brush.hit     = true;
+      brush.surface = ink.surface;
+      brush.uv      = cubeSphereUV(SPHERE_R, dir);
+      // A seam (an outer edge of the net) is a jump in uv much larger than the move on the ball.
+      glm::vec2 was = cubeSphereUV(SPHERE_R, ink.lastDir[k]);
+      brush.jumped  = glm::length(brush.uv - was) > 2.0f * SPHERE_R * glm::length(dir - ink.lastDir[k]) + 0.02f;
+      ink.lastDir[k] = dir;
+      crossSeam(ink.stirrers[k], brush);
+      PaintStep step = paint(ink.stirrers[k], brush, ink.settings);
+      ink.made += static_cast<std::uint32_t>(step.committed.size());
+      out.committed.insert(out.committed.end(), step.committed.begin(), step.committed.end());
+      if (i + 1 == steps) out.tails.insert(out.tails.end(), step.tails.begin(), step.tails.end());
+    }
+  }
+  return out;
+}
+
 int main(int argc, char** argv) {
   try {
     Args args = parseArgs(argc, argv);
@@ -318,7 +422,11 @@ int main(int argc, char** argv) {
                                        VertexLayout{}, overlay);
 
     bool    props    = !(args.options.count("props") && args.options.at("props") == "0");
-    Room    roomData = buildRoom(props);
+    // --opt inkball=n: the ink ball (see InkBall below) wants a finer sphere to bulge.
+    std::uint32_t inkStirrers = args.options.count("inkball") ? std::stoul(args.options.at("inkball")) : 0;
+    if (inkStirrers > INKBALL_MAX_STIRRERS) throw std::runtime_error("--opt inkball= wants 0..8 stirrers");
+    if (inkStirrers > 0 && !props) throw std::runtime_error("--opt inkball= needs the sphere (props)");
+    Room    roomData = buildRoom(props, inkStirrers > 0 ? INKBALL_SPHERE_SEGMENTS : SPHERE_SEGMENTS);
     // --opt solo=<surface>: the room has that one surface only (the topology ablation). The
     // others' triangles are made degenerate, so they are never drawn or picked while every
     // surface keeps its id, its index range and its atlas region.
@@ -387,6 +495,27 @@ int main(int argc, char** argv) {
       float gloss    = args.options.count("gloss") ? std::stof(args.options.at("gloss")) : LOOK_GLOSS;
       params.look2   = glm::vec4(relief / 1000.0f, gloss, 0.0f, 0.0f);
     }
+    // --opt seams=glued|cut: the sphere's cube-net seams glued (CubeSeams.h, cube_seams.glsl), so
+    // the marbling runs on over them, or cut as the evaluation was measured. Glued by default;
+    // cut by default for a stroke-file scene, like plain= and design=. The ink ball needs glued.
+    std::string seams = args.options.count("seams") ? args.options.at("seams")
+                      : (args.options.count("strokes") && inkStirrers == 0 ? "cut" : "glued");
+    if (seams != "glued" && seams != "cut") throw std::runtime_error("--opt seams= wants glued or cut");
+    if (seams == "cut" && inkStirrers > 0) throw std::runtime_error("--opt inkball= needs --opt seams=glued");
+    std::uint32_t seamSphere = UINT32_MAX;  // the glued sphere's id, if it is in the room
+    if (seams == "glued" && props)
+      for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
+        if (std::string(roomData.surfaces[s].name) == "sphere" && (solo == roomData.surfaces.size() || solo == s))
+          seamSphere = s;
+    // The sphere for the shaders (u.inkball): the ink ball's bulge in metres per unit of ink
+    // luminance (0: none; --opt inkbulge=m, 0 turns it off), the sphere's id, a cube face's edge
+    // on the tray (0: seams cut) and the segments across a face.
+    if (seamSphere != UINT32_MAX) {
+      float bulge = inkStirrers == 0 ? 0.0f
+                  : args.options.count("inkbulge") ? std::stof(args.options.at("inkbulge")) : INKBALL_BULGE;
+      params.inkball = glm::vec4(bulge, static_cast<float>(seamSphere), PI * SPHERE_R / 2.0f,
+                                 static_cast<float>(inkStirrers > 0 ? INKBALL_SPHERE_SEGMENTS : SPHERE_SEGMENTS));
+    }
     params.eye        = glm::vec4(cam.eye(), 1.0f);
     params.view       = cam.view();
     params.proj       = perspectiveReversedZ(glm::radians(FOV_DEG),
@@ -413,6 +542,32 @@ int main(int argc, char** argv) {
     // fine design, used by the 2026-11-30 numbers).
     float designScale = args.options.count("designscale") ? std::stof(args.options.at("designscale")) : DESIGN_SCALE;
     if (!(designScale > 0.0f)) throw std::runtime_error("--opt designscale= must be > 0");
+    // --opt plain=<surfaces>|none: surfaces drawn as plain stone instead of marbling (comma-separated,
+    // as --opt solo= names them). The room defaults to the floor and the pedestal, so the
+    // marbled walls and the ball stand out; a stroke-file scene, and plain=none, marble every
+    // surface as the evaluation was measured. A plain surface gets no design and can't be painted.
+    std::uint32_t plainMask = 0;
+    {
+      std::string want = args.options.count("plain") ? args.options.at("plain") : (fromFile ? "none" : "floor,pedestal");
+      std::stringstream list(want == "none" ? std::string() : want);
+      for (std::string item; std::getline(list, item, ',');) {
+        const SoloView* view = nullptr;
+        for (const SoloView& v : SOLO_VIEWS)
+          if (item == v.alias || item == v.surface) view = &v;
+        bool found = false;
+        for (std::uint32_t s = 0; view != nullptr && s < roomData.surfaces.size(); ++s)
+          if (roomData.surfaces[s].name == std::string(view->surface)) {
+            plainMask |= 1u << s;
+            found = true;
+          }
+        // The props' names are fine without props: there is just nothing to make plain.
+        if (view == nullptr || (!found && props))
+          throw std::runtime_error("--opt plain= wants none or a list of floor, back, left, curved, sphere, "
+                                   "pedestal, pillar");
+      }
+    }
+    auto isPlain = [&](std::uint32_t surface) { return surface < 32 && (plainMask >> surface & 1u) != 0u; };
+
     // The design goes under the file's strokes, as if the file were painted over it.
     std::vector<Stroke> designed;
     if (design == "gallery") {
@@ -423,6 +578,8 @@ int main(int argc, char** argv) {
     } else if (design != "none") {
       throw std::runtime_error("--opt design= wants gallery, none, chevron, nonpareil, feather or swirl");
     }
+    designed.erase(std::remove_if(designed.begin(), designed.end(), [&](const Stroke& st) { return isPlain(st.surface); }),
+                   designed.end());
     strokes.insert(strokes.begin(), designed.begin(), designed.end());
     // --opt savestrokes=FILE writes the strokes as loaded (design included), e.g. for the
     // Python reference.
@@ -439,6 +596,39 @@ int main(int argc, char** argv) {
     if (solo < roomData.surfaces.size())
       strokes.erase(std::remove_if(strokes.begin(), strokes.end(), [&](const Stroke& s) { return s.surface != solo; }),
                     strokes.end());
+
+    // The ink ball (InkBall above). --opt inkball=n starts it stirring with n stirrers, a finer
+    // sphere and the bulge; without it, I in the window still stirs (INKBALL_STIRRERS), with
+    // no bulge. --opt inkballmax=n: segments a run makes before it stops. --opt inkballr=m:
+    // the tine radius. --opt inkballpre=s: the ball starts already stirred for s seconds, as
+    // ordinary strokes laid at load (baked at start-up like the design).
+    InkBall ink{};
+    for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
+      if (std::string(roomData.surfaces[s].name) == "sphere" && (solo == roomData.surfaces.size() || solo == s)) ink.surface = s;
+    if (inkStirrers > 0 && ink.surface == UINT32_MAX)
+      throw std::runtime_error("--opt inkball= needs the sphere in view (no solo, or solo=sphere)");
+    ink.settings.radius    = args.options.count("inkballr") ? std::stof(args.options.at("inkballr")) : INKBALL_TINE;
+    if (!(ink.settings.radius > 0.0f)) throw std::runtime_error("--opt inkballr= must be > 0");
+    ink.settings.segment   = INKBALL_SEGMENT;
+    ink.settings.minStroke = MIN_STROKE;
+    ink.limit = args.options.count("inkballmax") ? std::stoul(args.options.at("inkballmax")) : INKBALL_RUN;
+    resetInk(ink, inkStirrers > 0 ? inkStirrers : INKBALL_STIRRERS);
+    ink.on = inkStirrers > 0;
+    // Glued seams (--opt seams) are set before any stroke is binned or marked for the bake;
+    // params.inkball.z > 0 tells the shaders.
+    if (seamSphere != UINT32_MAX) setSeamlessSphere(seamSphere, PI * SPHERE_R / 2.0f);
+    if (ink.on && args.options.count("inkballpre")) {
+      double        pre   = std::stod(args.options.at("inkballpre"));
+      std::uint32_t limit = ink.limit;
+      ink.limit           = UINT32_MAX;
+      for (double done = 0.0; done < pre; done += INKBALL_STEP_S) {
+        PaintStep step = stirInk(ink, INKBALL_STEP_S);
+        strokes.insert(strokes.end(), step.committed.begin(), step.committed.end());
+      }
+      ink.limit = limit;
+      ink.made  = 0;
+    }
+
     if (strokes.size() > MAX_STROKES)
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
@@ -655,6 +845,7 @@ int main(int argc, char** argv) {
       header.method    = method;
       header.ground    = ground;
       header.groundScale = designScale;
+      header.plain       = plainMask;
       header.atlasSize = glm::vec2(atlasLayout.width, atlasLayout.height);
       for (std::size_t s = 0; s < atlasLayout.regions.size(); ++s) {
         const BakeRegion& r    = atlasLayout.regions[s];
@@ -726,38 +917,55 @@ int main(int argc, char** argv) {
     // Where each painted curve starts in `strokes`, for undo: a comb's tines are interleaved,
     // so its curves can't be found by following chains back the way lastCurveStart does.
     std::vector<std::size_t> curveStarts;
-    auto applyPaint = [&](const BrushSample& brush) {
+    // `stirDt`: seconds the ink ball's stirrers advance this frame (0 holds them). Their
+    // strokes go in after the player's, and their tails after the player's tail.
+    auto applyPaint = [&](BrushSample brush, double stirDt) {
+      if (brush.hit && isPlain(brush.surface)) brush.hit = false;  // plain stone takes no paint
+      crossSeam(painter, brush);
       PaintStep   step    = paint(painter, brush, paintSettings);
+      PaintStep   stir    = stirInk(ink, stirDt);
       std::size_t before  = strokes.size();
-      for (const Stroke& s : step.committed) {
-        if (strokes.size() >= MAX_STROKES) {
-          if (!warnedFull) std::cout << label("paint") << "stroke buffer full (" << MAX_STROKES << "), dropping" << std::endl;
-          warnedFull = true;
-          break;
+      auto commit = [&](const std::vector<Stroke>& from) {
+        for (const Stroke& s : from) {
+          if (strokes.size() >= MAX_STROKES) {
+            if (!warnedFull) std::cout << label("paint") << "stroke buffer full (" << MAX_STROKES << "), dropping" << std::endl;
+            warnedFull = true;
+            break;
+          }
+          strokes.push_back(s);
         }
-        strokes.push_back(s);
-      }
-      bool changed = strokes.size() > before;
+      };
+      commit(step.committed);
       if (step.started) curveStarts.push_back(strokes.size());
+      commit(stir.committed);
+      bool changed = strokes.size() > before;
       if (changed) bakePolicy();
-      if (strokes.size() + step.tails.size() > MAX_STROKES) step.tails.clear();  // the tails need free slots too
-      bool tailMoved = step.tails.size() != lastTails.size();
-      for (std::size_t k = 0; !tailMoved && k < step.tails.size(); ++k)
-        tailMoved = step.tails[k].a != lastTails[k].a || step.tails[k].b != lastTails[k].b;
+      std::vector<Stroke> tails = step.tails;
+      tails.insert(tails.end(), stir.tails.begin(), stir.tails.end());
+      if (strokes.size() + tails.size() > MAX_STROKES) tails.clear();  // the tails need free slots too
+      bool tailMoved = tails.size() != lastTails.size();
+      for (std::size_t k = 0; !tailMoved && k < tails.size(); ++k)
+        tailMoved = tails[k].a != lastTails[k].a || tails[k].b != lastTails[k].b;
       if (changed || tailMoved) {
         // The old tails come off newest first, so each is the newest in its cells.
         for (std::size_t k = lastTails.size(); k-- > 0;)
           popLiveGrid(liveGrid, lastTails[k], static_cast<std::uint32_t>(before + k));
         for (std::size_t i = before; i < strokes.size(); ++i)
           pushLiveGrid(liveGrid, strokes[i], static_cast<std::uint32_t>(i));
-        for (std::size_t k = 0; k < step.tails.size(); ++k)
-          pushLiveGrid(liveGrid, step.tails[k], static_cast<std::uint32_t>(strokes.size() + k));
-        writeHeader(static_cast<std::uint32_t>(strokes.size() + step.tails.size()));
-        writeStrokes(before, &step.tails);
+        for (std::size_t k = 0; k < tails.size(); ++k)
+          pushLiveGrid(liveGrid, tails[k], static_cast<std::uint32_t>(strokes.size() + k));
+        writeHeader(static_cast<std::uint32_t>(strokes.size() + tails.size()));
+        writeStrokes(before, &tails);
         flushGrid();
       }
-      lastTails = step.tails;
+      lastTails = tails;
       return step;
+    };
+    // After strokes are taken away (undo, clear, the time-lapse), every curve, the player's
+    // and the stirrers', ends; one still held starts again next frame.
+    auto endCurves = [&] {
+      painter.active = false;
+      for (Painter& p : ink.stirrers) p.active = false;
     };
 
     // Time-lapse (T in the window, --opt timelapse=1 headless): the room's strokes are taken
@@ -790,7 +998,7 @@ int main(int argc, char** argv) {
       removing(0);
       strokes.clear();
       curveStarts.clear();
-      painter.active = false;
+      endCurves();
       method         = METHOD_DIRECT;
       uploadStrokes();
     };
@@ -1160,12 +1368,15 @@ int main(int argc, char** argv) {
     // at t after them, as a player arriving there would see it (accumulated history included).
     float walkEnd   = args.options.count("walkend") ? std::stof(args.options.at("walkend")) : 1.0f;
     if (paintBench && !walk && startAim.w < AIM_HIT) throw std::runtime_error("--opt paint=1: the crosshair is not on a surface");
+    if (paintBench && !walk && isPlain(static_cast<std::uint32_t>(startAim.z)))
+      throw std::runtime_error("--opt paint=1: the crosshair is on a plain surface (--opt plain=none marbles it)");
     // --opt timelapse=1: the timed frames replay the room's strokes from the bare ground (see
     // startReplay); --opt timelapseend=f stops the replay at that share, so --save shows it
     // part way.
     bool  timelapse    = args.options.count("timelapse") && args.options.at("timelapse") != "0";
     float timelapseEnd = args.options.count("timelapseend") ? std::stof(args.options.at("timelapseend")) : 1.0f;
     if (timelapse && paintBench) throw std::runtime_error("--opt timelapse=1 and --opt paint=1 don't mix");
+    if (timelapse && ink.on) throw std::runtime_error("--opt timelapse=1 and --opt inkball= don't mix");
     if (timelapse) startReplay();
     float               paintSpeed = args.options.count("paintspeed") ? std::stof(args.options.at("paintspeed")) : PAINT_SPEED;
     bool                linePath   = args.options.count("paintpath") && args.options.at("paintpath") == "line";
@@ -1222,7 +1433,7 @@ int main(int argc, char** argv) {
         walkAim   = aim;
         walkWorld = world;
         Stopwatch watch;
-        applyPaint(brush);
+        applyPaint(brush, INKBALL_STEP_S);
         update = watch.ms();
       } else if (paintBench) {
         // Advance by arc length in small steps, so the brush moves at a steady speed.
@@ -1241,7 +1452,12 @@ int main(int argc, char** argv) {
         brush.uv      = linePath ? glm::vec2(startAim) + glm::vec2(paintSpeed * (static_cast<float>(i) - 0.5f * timedFrames), 0.0f)
                                  : lissajous(lissT);
         Stopwatch watch;
-        applyPaint(brush);
+        applyPaint(brush, INKBALL_STEP_S);
+        update = watch.ms();
+      } else if (ink.on) {
+        // The ink ball alone: the stirrers advance a 60th of a second a frame.
+        Stopwatch watch;
+        applyPaint(BrushSample{}, INKBALL_STEP_S);
         update = watch.ms();
       }
       if (timelapse) stepReplay(timelapseEnd * static_cast<double>(i + 1) / timedFrames);
@@ -1314,6 +1530,12 @@ int main(int argc, char** argv) {
       std::vector<double> sorted = updateMs;
       std::sort(sorted.begin(), sorted.end());
       auto at = [&](double q) { return sorted.empty() ? 0.0 : sorted[std::min(sorted.size() - 1, std::size_t(q * sorted.size()))]; };
+      // The live grid also holds the tails still in flight (the ink ball's stirrers may be).
+      auto withTails = [&]() {
+        std::vector<Stroke> all = strokes;
+        all.insert(all.end(), lastTails.begin(), lastTails.end());
+        return all;
+      };
       std::cout << label("paint") << strokes.size() - paintFrom << " segments over " << timedFrames
                 << " frames (" << (walk ? std::string("brush at the crosshair along the walk")
                                          : std::to_string(paintSpeed * 100.0f) + " cm a frame")
@@ -1328,7 +1550,7 @@ int main(int argc, char** argv) {
                 << std::setprecision(2) << maxCatchup << "x while catching up\n" << std::setprecision(3)
                 << indent() << "latency: " << latencyText() << "\n"
                 << indent() << "grid check: in-place grid "
-                << (sameGridLists(liveGrid.words, buildStrokeGrid(strokes, traySizes, cellSize, binning))
+                << (sameGridLists(liveGrid.words, buildStrokeGrid(withTails(), traySizes, cellSize, binning))
                       ? "matches a full rebuild PASS" : "differs from a full rebuild FAIL")
                 << std::endl;
     }
@@ -1409,7 +1631,7 @@ int main(int argc, char** argv) {
           removing(static_cast<std::uint32_t>(from));
           std::size_t gone = strokes.size() - from;
           strokes.resize(from);
-          painter.active = false;
+          endCurves();
           bakePolicy();
           uploadStrokes();
           std::cout << label("undo") << gone << (gone == 1 ? " stroke, " : " segments, ") << strokes.size()
@@ -1418,7 +1640,7 @@ int main(int argc, char** argv) {
           removing(0);
           strokes.clear();
           curveStarts.clear();
-          painter.active = false;
+          endCurves();
           uploadStrokes();
           std::cout << label("cleared") << "all strokes" << std::endl;
         } else if (key == GLFW_KEY_R) {
@@ -1436,6 +1658,19 @@ int main(int argc, char** argv) {
           paintSettings.radius = std::clamp(paintSettings.radius * step, BRUSH_MIN, BRUSH_MAX);
           std::cout << label("brush") << std::setprecision(1) << paintSettings.radius * 100.0f << " cm radius"
                     << std::endl;
+        } else if (key == GLFW_KEY_I) {
+          // I: the ink ball stirs itself, or stops. A run stops by itself after inkballmax segments.
+          if (ink.surface == UINT32_MAX) {
+            std::cout << label("ink ball") << "needs the sphere (no props=0, solo only on the sphere)" << std::endl;
+          } else if (ink.on) {
+            ink.on = false;
+            std::cout << label("ink ball") << "stopped after " << ink.made << " segments" << std::endl;
+          } else {
+            ink.on   = true;
+            ink.made = 0;
+            std::cout << label("ink ball") << ink.count << " stirrers, up to " << ink.limit << " segments"
+                      << (params.inkball.x != 0.0f ? ", bulging" : " (--opt inkball=n for the bulge)") << std::endl;
+          }
         } else if (key == GLFW_KEY_F5) {
           std::string path = std::string(REPORT_DIR) + "/strokes.txt";
           saveStrokes(path, strokes);
@@ -1452,6 +1687,7 @@ int main(int argc, char** argv) {
       glm::vec4   prevAim(0.0f);
       glm::vec3   prevWorld(0.0f);
       Stopwatch   sinceTitle;
+      Stopwatch   sinceFrame;  // the ink ball stirs by real time
       hooks.onFrame = [&](Params& live) {
         // runWindow waits for each frame's submit, so last frame's timestamps are ready.
         readPassTimer(dev, timer);
@@ -1473,12 +1709,20 @@ int main(int argc, char** argv) {
         prevAim   = aim;
         prevWorld = world;
 
-        // The time-lapse lays the strokes back down; no painting until it's done.
+        // The time-lapse lays the strokes back down; no painting until it's done, and the ink
+        // ball holds still. A long frame stirs at most a quarter second.
+        double frameS = std::min(sinceFrame.ms() / 1000.0, 0.25);
+        sinceFrame.restart();
         if (replay.active) {
           stepReplay(sinceReplay.ms() / (1000.0 * timelapseSec));
           brush.down = false;
+          frameS     = 0.0;
         }
-        PaintStep step = applyPaint(brush);
+        bool      stirring = ink.on;
+        PaintStep step     = applyPaint(brush, frameS);
+        if (stirring && !ink.on)
+          std::cout << label("ink ball") << "run done: " << ink.made << " segments, " << strokes.size()
+                    << " strokes in all (I stirs again)" << std::endl;
         if (step.ended && wasActive) {
           std::size_t made = strokes.size() >= curveFrom ? strokes.size() - curveFrom : 0;
           if (made > 0)

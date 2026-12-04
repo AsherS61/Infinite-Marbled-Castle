@@ -1,4 +1,5 @@
 #include "utils/BakeAtlas.h"
+#include "utils/CubeSeams.h"
 
 #include <algorithm>
 #include <cmath>
@@ -174,6 +175,14 @@ void markStroke(const BakeAtlas& atlas, const Stroke& stroke, float reach, BakeT
   glm::dvec2        hi    = glm::max(glm::dvec2(stroke.a), glm::dvec2(stroke.b)) + pad;
   glm::dvec2        shift = glm::dvec2(r.origin) - glm::dvec2(r.trayMin) * tpm;
   markTexels(r, lo * tpm + shift, hi * tpm + shift, tiles);
+  // On the seamless sphere, also where its copies across the seams reach (CubeSeams.h).
+  std::vector<Stroke> images;
+  seamImages(stroke, reach, images);
+  for (const Stroke& image : images) {
+    glm::dvec2 ilo = glm::min(glm::dvec2(image.a), glm::dvec2(image.b)) - pad;
+    glm::dvec2 ihi = glm::max(glm::dvec2(image.a), glm::dvec2(image.b)) + pad;
+    markTexels(r, ilo * tpm + shift, ihi * tpm + shift, tiles);
+  }
 }
 
 std::vector<glm::uvec4> dirtyRects(const BakeAtlas& atlas, const BakeTiles& tiles,

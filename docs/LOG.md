@@ -13,6 +13,208 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-04: glued seams by default
+
+**What.** The user asked for the glued sphere seams in the main build, not just the ink ball. `--opt seams=glued|cut` now chooses them.
+- **Defaults:**
+  - `glued` is the default in the room.
+  - `cut` is the default for a stroke-file scene, like `plain` and `design`.
+  - `--opt inkball=` refuses `cut`.
+- **How the shaders tell:** `u.inkball` now describes the sphere whenever its seams are glued: x the ink ball's bulge (0 without the ink ball), y its id, z a face's edge on the tray, w segments a face. `csOn()` keys on `z > 0`, not on the ink ball's `w`.
+- **Setup:** `setSeamlessSphere` runs whenever the sphere is in the room and glued.
+- **Evaluation:** `evaluate.py` pins `seams=cut` (with `plain=none` and `shading=plain`). Its cached truth images were rendered with cut seams, and the logged numbers stay comparable.
+
+**Checks.**
+- **`--opt seams=cut --opt plain=none`:** byte-identical to the baselines for hybrid, direct, `solo=sphere`, accum and TAA.
+- **Default room:**
+  - `bakecheck` PASS, and with `solo=sphere` PASS.
+  - `--opt paint=1` grid check PASS.
+  - Direct and hybrid with `--opt binning=0` match the binned renders byte for byte (top view of the sphere).
+- **Errors:** `seams=foo` and `inkball` with `seams=cut` are refused.
+- **Validation:** the Debug build with sync validation, `--opt frames=60` alone, with `taa=1`, and with `inkball=2 inkballpre=10`, prints no validation messages.
+- **Renders:** the default room's sphere from the top and back, cut vs glued. The cap's pattern no longer stops at the net's edges.
+
+**Cost** (`--size 1920x1080`):
+
+| | Cut | Glued |
+| :- | :- | :- |
+| default view, room pass | 0.91 ms | 0.92 ms |
+| `solo=sphere`, hybrid | 0.49 ms | 2.42 ms |
+| `solo=sphere`, direct | 7.9 ms | 20.3 ms |
+| `solo=sphere`, baked | 0.15 ms | 0.16 ms |
+| `solo=sphere`, `--knob 1` | 0.34 ms | 1.79 ms |
+
+- **Why the close-up costs more:** the design's sphere spirals have a 9 cm tine (reach 0.9 m, more than a 0.785 m face), so glued, each also moves ink on the faces across its seams, and those pixels now do real undo work.
+- **Hybrid:** its 8 directly drawn strokes are the last spirals, on the bottom cap. Cut, they reach only the hidden cap and face 3; glued, they reach the visible faces too.
+- **Not the ground:** the ground type doesn't matter (drops also 2.42 ms).
+- **Not the grid:** unbinned is 2.15 ms.
+- **Budget:** still far inside the 16.6 ms budget.
+
+---
+
+## 2026-12-04: plain floor and pedestal
+
+**What.** The user asked to clean up the room: the floor and the pedestal under the ball don't need to be marbled. `--opt plain=<surfaces>|none` now draws the listed surfaces as plain stone blocks instead.
+- **Default:** `floor,pedestal` for the room, `none` for stroke-file scenes. The rule is the same as `design`'s default, so the reference scenes, `check_binning.py`, `compare_methods.py`, `bench_stroke_scaling.py` and `compare_view.py` are unchanged.
+- **Material** (`plainStone` in `room_body.glsl`): dark warm-grey 0.6 m blocks in a running bond, each ±20 % in tone, with 6 mm darker joints that fade once a pixel is wider than about 2.4 cm, so they don't alias. It goes through the same studio shading.
+- **Header:** the shader reads a per-surface bit from the stroke header's old `pad1` word (`StrokeHeader::plain` / `strokeBuffer.plain`, `surfacePlain()`), so no layout changed.
+- **Strokes and painting:**
+  - A plain surface gets no design strokes: the default room has 500 strokes instead of 526.
+  - `applyPaint` treats the brush on a plain surface as off any surface.
+  - `--opt paint=1` refuses a crosshair on one.
+  - Plain surfaces keep their atlas regions, so the packing and the other surfaces' bakes are unchanged.
+- **Evaluation:** `evaluate.py` pins `plain=none` with `shading=plain`, so every suite (topology `solo=floor` / `pedestal` included) keeps marbling them and stays comparable with the logged numbers.
+
+**Checks.**
+- **`plain=none`:** byte-identical to the pre-ink-ball baselines for hybrid, direct, `solo=sphere`, accum and TAA (`cmp`).
+- **New default room:** `bakecheck` PASS, and `--opt paint=1` grid check PASS.
+- **Ink ball:** `--opt inkball=4 --opt inkballpre=20 --opt bakecheck=1` PASS.
+- **Other cases:**
+  - `props=0` runs (413 strokes).
+  - A bad name (`plain=floor,bogus`) is rejected with the list.
+- **Validation:** the Debug build with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true --opt frames=60` prints no validation messages.
+
+---
+
+## 2026-12-04: the ink ball wobbles more and stirs more
+
+**What.** The user asked for more wobble on the ball and more marbling on it. Only flag-gated defaults changed (`src/imc.cpp`):
+- **Bulge:** `INKBALL_BULGE` 0.08 → 0.2 m per unit of luminance. Compared at 0.08, 0.14 and 0.2 (4 stirrers, 40 s, left view): 0.2 is clearly lumpy without folding over itself.
+- **Stirrers:** `INKBALL_STIRRERS` (I without the flag) 2 → 4.
+- **Paths:**
+  - The latitude now wanders over about -46 to +69 degrees (was -43 to +54).
+  - With 3 or more stirrers, the last one is a cap stirrer: it loops round the pole between about 49 and 83 degrees, at 2.4x the angular speed.
+  - With the band alone, 150 s of stirring left the top cap untouched; with the cap stirrer it swirls.
+- **Runs:** `INKBALL_RUN` 400 → 1200 segments, about 70 s with 4 stirrers.
+- Renders compared: `--opt inkball=4 --opt inkballpre=40` and `=150`, front, top and back views.
+
+**Checks.**
+- Without the flag, the hybrid, direct, `solo=sphere`, accum and TAA renders are byte-identical to the baselines.
+- `--opt inkball=4 --opt inkballpre=30 --opt bakecheck=1` PASSes.
+
+**Cost** (`--size 1920x1080`, default view, two runs each):
+
+| | Strokes | Frame median / p99 | Room median | Bake p99 |
+| :- | :- | :- | :- | :- |
+| `inkball=2 inkballpre=30` | 823 | 1.60–1.62 / 7.7–8.1 ms | 1.56–1.58 ms | 6.9–7.2 ms |
+| `inkball=4 inkballpre=30` | 1,115 | 1.96–2.30 / 9.4–10.4 ms | 1.84–1.85 ms | 7.5–8.0 ms |
+| `inkball=4 inkballpre=150` | 3,195 | 11.7–12.0 / 24–25 ms | 3.33–3.34 ms | 21–22 ms |
+
+- **What grows:** the cost follows the strokes on the ball. A re-baked texel undoes every stroke within reach, and a 5 cm tine reaches 0.5 m, most of a 0.785 m face.
+- **Past the target:** at 150 s the bake falls behind and catch-up grows its budget, which takes the frame past 16.6 ms.
+- **Inside it:** one default run stays near 10 ms p99.
+- **Lever:** `inkballr` (less reach) is the knob if longer stirring is wanted.
+
+**Open.**
+- Repeated runs (I again) keep adding about 1,200 strokes each, so the ball gets slower to draw. Nothing caps that yet.
+
+---
+
+## 2026-12-04: the ink ball's seams glued
+
+**What.** The user saw the ink ball's marbling "cut off". Renders from five sides (`--opt inkball=2 --opt inkballpre=40 --opt eye=… --opt look=-1.6,1.384,-1.2`) showed why: the cube net's 7 outer edges are seams. There, the stirrers' curves ended, strokes didn't reach across, and the stone ground's cells were cut by straight lines (the top cap was a different pattern from the sides). With `--opt inkball=n` the seams are now glued; without the flag nothing changes.
+- **Seam maps:**
+  - Across each seam the two faces are joined by a rigid map of the tray: a quarter-turn multiple and a shift in faces.
+  - The tables are in `src/utils/CubeSeams.cpp` and `shaders/cube_seams.glsl`. `checkCubeSeams()` derives them from `CUBE_FACES` at start-up (the corners of the shared edge land on themselves, and the far face lands beside the near one), and throws if they differ.
+  - `CUBE_FACES` moved there from `Mesh.cpp`.
+- **Evaluation** (`mwUndo` in `mixwell_undo.glsl`):
+  - A point on a face is kept on a face: one that drifts over a seam is folded onto the face beyond.
+  - Each segment stroke counts as on the face nearest its midpoint. If that face is across a seam from the point's face, the stroke is moved into the point's frame (`csStrokeInto`).
+  - Hybrid's and accum's warped-footprint differences go through `mwTrayDelta`, which moves the other point into the first's frame. These are the only edits to `marble.glsl`.
+- **Ground:** on the glued sphere `mwBasePaint` draws the battal or drops in 3D at the point on the sphere (`mwStoneGround3`, `mwDropsGround3`), so the ground has no seams either. `mwStoneGround`'s colour step was split out unchanged (`mwStoneColour`).
+- **Grid and bake:**
+  - `seamImages` makes a segment's copies across every seam of every face it reaches. `forEachReachedCell` bins them, each cell once, so the live grid's push and pop see the same cells, and `markStroke` re-bakes their tiles.
+  - Texels off the net (between faces, read by filtering at a seam) walk in the nearest face's frame within 25 cm of it (`CUBE_SEAM_BAND` / `CS_BAND`), and see no strokes farther out.
+  - The first version folded those texels onto a face too. Then their strokes came from two seams away, which no copy covered, and `bakecheck` failed: 42 kB over 11 levels, all in off-net tiles, located with a temporary per-tile dump.
+- **Painting:** a stirrer, or the player, crossing a seam on the glued sphere doesn't end the curve. `crossSeam` moves the painter's last point (and a comb's axis) into the new face's frame.
+- **Bulge** (`room.vert`):
+  - The 10 cm seam fade is gone.
+  - Gluing alone left hairline cracks along the seams (black pixels at the silhouette). A seam vertex is in the mesh once per face, and each copy read slightly different ink: other bake texels, other filtering.
+  - Now each copy reads at points on the sphere around it, in a tangent frame fixed by its direction alone. They're mapped by `csUV`, which breaks near-ties towards the lower face, so every copy gets the same height. Checked at 5x bulge (`--opt inkbulge=0.4 --opt solo=sphere`, five views): no seam lines.
+  - The height is the mean of 5 taps across the blur (centre counted twice), and the normal is the slope between the outer taps. With a single tap, a fresh tine trail (recent strokes, undone exactly per vertex) stood up as a ridge that showed as a notch at the silhouette.
+- **Grid check:** the paint benchmark's check now rebuilds over the strokes plus the tails in flight. While the ink ball stirs, the live grid holds the stirrers' tails, so the old check reported FAIL even though the grid was right.
+
+**Checks.**
+- **Without the flag, output is unchanged:** hybrid, direct, `solo=sphere`, accum and TAA renders are byte-identical to the baselines from before the ink ball (`cmp`).
+- **Bake:** `--opt inkball=2 --opt inkballpre=10 --opt bakecheck=1` and `inkballpre=40` both PASS (0 bytes over 13 levels).
+- **Grid:**
+  - With `--opt inkball=2 --opt inkballpre=40` from the top view, direct and hybrid renders with `--opt binning=0` match the binned ones byte for byte, so the grid lists every copy that can move a point.
+  - Accum with the ink ball isn't repeatable even with the same flags (the stirring and the time budgets vary run to run), so it can't be compared that way.
+  - Paint benchmark (`--opt inkball=2 --opt inkballpre=20 --opt solo=sphere --opt paint=1 --opt brushr=0.05`): grid check PASS. `--opt paint=1` alone also PASS.
+- **Validation:** the Debug build with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`, `--opt inkball=2 --opt inkballpre=10 --opt frames=60`, with and without `--opt taa=1`, prints no validation messages.
+
+**Cost** (1080p, `--size 1920x1080`, default view, `inkballpre=30`, two runs):
+
+| | Frame median / p99 | Room median | Bake p99 |
+| :- | :- | :- | :- |
+| no ink ball | 1.24 / 1.36–1.41 ms | 1.20 ms | |
+| stirring, no bulge | 1.43–1.45 / 8.0–8.4 ms | 1.39–1.40 ms | 6.0–6.3 ms |
+| stirring and bulging | 1.60 / 7.4–8.1 ms | 1.55 ms | |
+
+- **Baseline drift:** the no-flag row reads 1.24 ms today against 1.04 ms in the entry below, the same build path with nothing changed for it. So compare within this table.
+- **Bulge:** 5 taps a vertex cost about 0.17 ms. The first glued version took 15 taps (three heights for finite differences, 0.42 ms); taking the normal from the same 5 taps cut it.
+- **Bake:**
+  - The p99 rose from about 4.2 ms. A stirrer's 5 cm tine reaches 0.5 m (10 r), and a face is 0.785 m, so most strokes also re-bake copies across 2–4 seams.
+  - With `--opt csv`, 10 of 35 bake frames went over the 4 ms budget, up to 6.0 ms.
+  - Catch-up isn't the cause: with `--opt bakecatchup=1` the bake p99 is still 6.0 ms.
+  - Weighting the sphere's tiles 1.5–3x didn't help either: every tile baked here is a sphere tile, so the learned unit cost absorbs any constant. The overrun is tile-to-tile variance the stroke-count weight doesn't see. Left as is: about 8 ms is inside the 16.6 ms target.
+
+**Open.**
+- Cube corners: three faces meet there, the net has a gap, and the marbling is approximate.
+- I in the window without the flag still stirs a sphere whose seams cut.
+- The bake budget overruns on the glued sphere, as above.
+- The window (I key, real-time crossing) wasn't run, only headless.
+
+---
+
+## 2026-12-04: the ink ball (a self-stirring, bulging sphere)
+
+**What.** `--opt inkball=n`, and I in the window: the sphere stirs itself and bulges with its ink. Details are in the README under "Ink ball".
+- **Stirring:**
+  - n automatic painters drag a 5 cm tine around the ball on wandering paths, neighbours counter-rotating.
+  - They use the player's `Painter`, so their strokes are ordinary 6 cm chained segments plus live tails, merged into `applyPaint` after the player's.
+  - `cubeSphereUV()` (`Mesh.cpp`) maps a direction to the tray with the mesh's own face table.
+  - A run stops after `inkballmax` segments (400). `inkballpre=s` lays s seconds of stirring at load.
+- **Bulge** (`room.vert`):
+  - Per vertex, the height is hybrid's ink lookup: undo the recent strokes, then read the bake, blurred over 4 vertex spacings. Luminance is capped at 0.5 and centred on 0.15.
+  - Normals come from finite differences along the tangent frame.
+  - The height fades to 0 within 10 cm of the net's outer seams and low on the ball.
+  - The sphere has 64 segments a face only with the flag.
+- **Refactor:** `mwUndo` and `mwReverseDrift` moved unchanged from `marble.glsl` to `shaders/mixwell_undo.glsl`. The vertex shader can't include `marble.glsl`, because accum's fill uses `gl_FragCoord` and writes a buffer.
+- **`Params` grew** a `vec4 inkball` (400 → 416 bytes), mirrored in `params.glsl`.
+
+**Why.** It's a showcase of the "dynamic surface" case on the sphere, for the video. The user asked for both the self-mixing and the bulging versions. It's flag-gated, so nothing measured before changes.
+
+**Checks.**
+- **Without the flag, output is unchanged:** headless renders before and after are byte-identical for hybrid, direct, `solo=sphere`, accum and TAA (`--save` PNGs compared with `cmp`).
+- **Bake:** `--opt inkball=2 --opt inkballpre=10 --opt bakecheck=1` passes (0 bytes differ over 13 levels).
+- **Validation:** the Debug build with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` and `--opt inkball=2 --opt inkballpre=10 --opt frames=60`, and again with `--opt taa=1`, prints no validation messages.
+- **Tried and changed:**
+  - With the bake read at one vertex spacing and no luminance cap, ink edges stepped vertex to vertex (a sawtooth silhouette), and the pale veins stood up as 5 cm spikes. Blurring over 4 spacings and capping fixed both.
+  - Viewed from behind (`--opt eye=-1.6,2.3,-2.6 --opt look=-1.6,1.384,-1.2 --opt solo=sphere`), the seams show a soft crease and no cracks.
+
+**Cost** (default view, 1920x1080, hybrid, `--opt inkballpre=30`, stirring in the timed frames; `./build/imc --headless --size 1920x1080 [--opt inkball=2 --opt inkballpre=30 [--opt inkbulge=0]]`):
+
+| Run | Frame median / p99 | Room pass median | Bake p99 |
+| :- | :- | :- | :- |
+| no ink ball | 1.04 / 1.17 ms | 1.00 ms | |
+| stirring, `inkbulge=0` | 1.38 / 4.17 ms | 1.32 ms | 3.9 ms |
+| stirring and bulging | 1.41 / 4.24 ms | 1.36 ms | 3.8 ms |
+
+- The bulge costs about 0.04 ms of room pass, for three undos of the recent strokes at each of 25,624 vertices.
+- The rest is stirring:
+  - the finer sphere
+  - up to `recent` direct strokes
+  - re-bakes inside the 4 ms budget
+
+**Not checked.** The window itself (I key, real-time stirring) wasn't launched here; its path is the same `applyPaint` / `stirInk` as the headless frames.
+
+**Open.**
+- The colour on the sphere still shows hybrid's magnified-bake stair-steps at close range. `--opt method=accum` or `select` is sharper there.
+- The bulge's 0.15 mean is tuned to the sphere's night palette, so the drops ground or another palette shifts the ball's average size slightly.
+
+---
+
 ## 2026-12-04: the 2026-12-01 eval re-run, written up; README brought up to date
 
 **What.**

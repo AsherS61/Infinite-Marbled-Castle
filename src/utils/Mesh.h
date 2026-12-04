@@ -55,6 +55,7 @@ Mesh cylinder(float radius, float height, std::uint32_t segments);
 // so the tray is 4s x 3s. Wherever two faces touch in the net they also touch on the sphere
 // and their uv agrees along the edge; the only seams are the net's outer edges.
 Mesh cubeSphere(float radius, std::uint32_t segments);
+glm::vec2 cubeSphereUV(float radius, glm::vec3 dir);  // tray uv at a direction, as cubeSphere() maps it
 
 Mesh transformed(const Mesh& mesh, const glm::mat4& m);
 

@@ -56,7 +56,7 @@ struct StrokeHeader {
   std::uint32_t ground = 0;  // GROUND_*: the base paint before any stroke
   glm::vec2     atlasSize{1.0f};  // texels
   float         groundScale = 1.0f;  // the ground is drawn this many times larger (designscale)
-  float         pad1        = 0.0f;
+  std::uint32_t plain       = 0;     // bit s set: surface s is plain stone, not marbled (--opt plain=)
   BakeMap       bake[STROKE_MAX_SURFACES]{};
 };
 

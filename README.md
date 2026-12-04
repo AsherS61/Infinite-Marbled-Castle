@@ -60,6 +60,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt accumulate=N` | headless reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
 | `--opt eye=x,y,z` / `look=x,y,z` | camera position and the point it looks at, metres (default 0,1.6,3.5 looking at 0,1.4,-4) |
 | `--opt strokes=f.txt` | load strokes from a file (the format F5 writes). With a file the room starts with no design, on the drops ground |
+| `--opt seams=glued\|cut` | the sphere's cube-net seams: `glued` (default in the room) lets the marbling run on over them (see Glued seams under Ink ball); `cut` is the original net with hard seams (default with a stroke file). The ink ball needs `glued`. `evaluate.py` pins `cut` |
+| `--opt plain=list` | surfaces drawn as plain stone blocks instead of marbling, comma-separated as `solo` names them, or `none`. Default `floor,pedestal` in the room; `none` with a stroke file. A plain surface gets no design strokes and can't be painted. `evaluate.py` pins `plain=none`, so its numbers stay comparable with earlier runs |
 | `--opt design=d` | the strokes the room starts with: `gallery` (default with no stroke file), `none`, or one recipe on every surface: `chevron`, `nonpareil`, `feather`, `swirl`. See Design and ground |
 | `--opt ground=g` | base paint: `stone` (default with a design) or `drops` (default with `design=none`) |
 | `--opt designscale=k` | draw the design and the stone ground k times larger than the original fine version (default 3; 1 reproduces numbers from before 2026-12-01) |
@@ -74,6 +76,9 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt tines=n` / `tineshare=s` | live painting: a rigid comb of n tines across the brush (default 1) / each tine's radius as a share of the gap between tines (default 0.5). R cycles presets in the window |
 | `--opt paintpath=p` | with `paint=1`: `lissajous` (default, the benchmark's figure) or `line`, a straight pull through the aim point, the classic comb move |
 | `--opt timelapse=1` / `timelapseend=f` | headless: the timed frames replay the room's strokes from the bare ground (see Time-lapse) / stop at share f, so `--save` shows it part way |
+| `--opt inkball=n` | the ink ball (see below): n stirrers (1–8) stir the sphere from the start, which is finer (64 segments a face) and bulges with its ink. Headless, the timed frames stir 1/60 s each. Needs the sphere (not `props=0`; `solo` only on the sphere) |
+| `--opt inkballpre=s` / `inkballmax=n` / `inkballr=m` | ink ball: start already stirred for s seconds (laid at load, baked at start-up) / segments a run makes before it stops (default 1200) / the stirrers' tine radius (default 0.05) |
+| `--opt inkbulge=m` | ink ball: metres of bulge per unit of ink luminance (default 0.2; 0 turns the bulge off) |
 | `--opt timelapsesec=s` | window: seconds T's time-lapse takes (default 20) |
 | `--opt shading=s` | `studio` (default: key, fill and ambient light, ambient occlusion, a tone curve, a vignette) or `plain` (flat diffuse light; the evaluation and the Python comparisons use it) |
 | `--opt ao=a` / `vignette=v` | studio shading: ambient occlusion strength (default 1; 0 with `solo`) / darkening at the frame's corners (default 0.35) |
@@ -99,6 +104,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | [ / ] | brush radius down / up (x1.25, 0.5–25 cm; default 12 cm, `--opt brushr=m`). The ring around the crosshair shows the brush's size |
 | R | brush presets: one tine (24 cm), a 5-tine rake (50 cm), a 9-tine comb (50 cm) |
 | T | time-lapse: replay the room's strokes from the bare ground over 20 s; T again finishes it |
+| I | ink ball: the sphere stirs itself, or stops; a run stops by itself after `inkballmax` segments. The bulge needs `--opt inkball=n` at start-up |
 | Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: drag in progress (orange), recorded strokes (blue); the brush ring is always on in the window |
@@ -128,9 +134,11 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 | `src/imc.cpp` | the app: builds the room, sets up the pass, runs the frame loop |
 | `src/core/` | thin Vulkan wrapper (device, buffers, passes, pipelines, timer, window) |
 | `src/utils/` | meshes, cameras, args, image I/O, strokes, painting, designs (`Design.h`); `Params.h` mirrors `shaders/params.glsl` |
-| `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line |
+| `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line; `room.vert` also bulges the ink ball |
 | `shaders/crosshair.frag` | screen-centre crosshair overlay |
 | `shaders/marble.glsl` | **`vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)`**: the marbling hook |
+| `shaders/mixwell_undo.glsl` | `mwUndo()`: undoing strokes at a point, shared by `marble()` and `room.vert` (no fragment-only code) |
+| `shaders/cube_seams.glsl`, `src/utils/CubeSeams.*` | the ink ball's glued sphere: the cube net's seam maps, folding, and the stroke copies the grid and bake list |
 | `shaders/strokes.glsl` | the stroke buffer `marble()` reads; mirrors `src/utils/Stroke.h` |
 
 ### The `marble()` contract
@@ -141,7 +149,7 @@ Every surface carries a *tray UV*: its position on the unrolled surface, in metr
 - Flat walls use their plane coordinates.
 - Curved walls are unrolled by arc length (`arcWall()` in `src/utils/Mesh.cpp`).
 - Cylinders (the pedestal and the pillar) are unrolled the same way around their full circumference (`cylinder()`). The u seam faces -z.
-- The sphere is a cube-sphere (`cubeSphere()`): each face uses an equal-angle mapping, so the pattern doesn't pinch at the poles. The faces are laid out as a cross-shaped net of squares with side π·r/2. The four side faces form one row, and the caps sit above and below the last one. Wherever two faces touch in the net, they also touch on the sphere, so strokes flow across those edges. The net's outer edges are seams.
+- The sphere is a cube-sphere (`cubeSphere()`): each face uses an equal-angle mapping, so the pattern doesn't pinch at the poles. The faces are laid out as a cross-shaped net of squares with side π·r/2. The four side faces form one row, and the caps sit above and below the last one. Wherever two faces touch in the net, they also touch on the sphere, so strokes flow across those edges. The net's outer edges are seams. By default they are glued (`--opt seams=glued`, see Ink ball), so the marbling runs on over them; `seams=cut` leaves them hard.
 
 Surface ids: 0 floor, 1 back wall, 2 left wall, 3 curved wall, 4 sphere, 5 pedestal, 6 pillar. Ids 4–6 exist unless `--opt props=0`. The engine allows at most 8 surfaces (`STROKE_MAX_SURFACES`).
 
@@ -165,7 +173,7 @@ Stroke strokeAt(uint i);
 Holding the left button paints a curve that follows the crosshair (`src/utils/Painter.h`):
 - **Curves are chained segments.** Each segment starts exactly where the previous one ended. A segment brush already integrates its flow along a→b in small steps, so the chain is the same flow as one brush dragged along the polyline. Chaining adds no approximation.
 - **Committing.** Each time the brush is `--opt seglen` (3 cm) from the curve's last point, a segment is committed. The piece from that point to the brush is the live *tail*. It's uploaded as the newest stroke every frame the brush moves, so the paint follows the cursor with no lag. The tail is never in the stroke list, so it is never baked; hybrid and select treat it as recent.
-- **Ending a curve.** The curve ends on release (keeping a last piece of at least 1 cm), when the brush leaves its surface, or when it jumps a tray seam. A seam jump is a uv jump more than twice the world-space move plus 2 cm. While the button stays down, a new curve starts where the brush is.
+- **Ending a curve.** The curve ends on release (keeping a last piece of at least 1 cm), when the brush leaves its surface, or when it jumps a tray seam. A seam jump is a uv jump more than twice the world-space move plus 2 cm. While the button stays down, a new curve starts where the brush is. On the sphere with glued seams a seam doesn't end the curve: it runs on over it.
 - **Upload cost.** Strokes and the stroke grid are re-uploaded only on frames where something changed. Hybrid and select re-bake once more than `recent` segments are waiting, and only the tiles those segments reach.
 - **Undo.** Backspace removes the whole last curve. Strokes count as one curve when each starts exactly where the previous one ended, on the same surface. Stroke files keep full float precision, so curves survive F5 and `--opt strokes=`.
 
@@ -186,7 +194,47 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
   - A filmic tone curve (ACES fit) and a soft vignette.
   - Raised ink: the paint stands up in proportion to its luminance (`--opt relief`, 2 mm for the lightest ink). The normal is bumped with the surface gradient from screen-space derivatives (Mikkelsen 2010), so ink edges show as a thin embossed rim, clearest at close range, with a soft glint of the key light (`--opt gloss`). Inks are flat, so the relief lives at their edges.
   - All of it costs about 0.05 ms of room pass at 720p.
-  - `shading=plain` keeps the flat diffuse light, which `evaluate.py` and `compare_view.py` pin, so quality scores measure the marbling and stay comparable with earlier ones.
+  - `shading=plain` keeps the flat diffuse light, which `evaluate.py` and `compare_view.py` pin, so quality scores measure the marbling and stay comparable with earlier ones. (`--opt shading=plain` is the lighting; `--opt plain=` is which surfaces aren't marbled.)
+
+#### Ink ball
+
+`--opt inkball=n` (or I in the window) makes the sphere stir itself. It's a showcase of a surface that never stops being painted, on the hardest topology.
+- **Stirring:**
+  - n stirrers drag a 5 cm tine around the ball, neighbours in opposite directions so the ink between them shears. Their latitude wanders between about -46 and +69 degrees, above where the ball sits in its pedestal.
+  - With 3 or more, the last one stirs the cap instead, looping round the pole between about 49 and 83 degrees, where the others rarely reach. I without the flag starts 4.
+  - They paint through the player's `Painter` (6 cm chained segments plus a live tail), so the ball is ordinary strokes on the sphere's tray: every method, the bake, undo and F5 treat them like painted ones. Hybrid draws the recent ones directly and bakes the rest in the background.
+  - A path is mapped to the tray by `cubeSphereUV()` (`Mesh.h`), the same map the mesh is built with. At an outer edge of the net the curve runs on: its last point moves into the frame of the face beyond (see Seams below).
+  - A run stops after `inkballmax` segments (1,200 by default, about 70 s with 4 stirrers), so the ball's stroke count stays bounded. I starts another run, but each run adds about 1,200 strokes and makes the ball slower to draw (see Cost).
+- **Bulge** (`room.vert`, only with `--opt inkball=n`; the sphere then has 64 segments a face instead of 16):
+  - The sphere rises where its ink is light and sinks where it is dark, by `inkbulge` metres per unit of luminance, around the palette's mean so the ball keeps its size. Luminance is capped at the gold ink's, so the thin pale veins don't stand up as spikes.
+  - The ink at a vertex is found the way hybrid finds a pixel's: undo the recent strokes (the live tails too, so the bulge follows the stirrers with no lag), then read the bake where the point lands, blurred over 4 vertex spacings. Read at one spacing, ink edges stepped from vertex to vertex and the silhouette turned to a saw. The colour is still drawn per pixel, so it stays sharp.
+  - It's read at five taps across the blur, so a stirrer's fresh trail (recent strokes, undone exactly at a point) doesn't stand up as a sharp ridge. The normal comes from the same taps' slope, and the studio look's raised ink adds the fine edges on top.
+  - A vertex on a seam is in the mesh once per face. Each copy reads its ink at points on the sphere around it, in a frame set by its direction alone, mapped to the tray so that every copy lands on the same face (`csUV`). So the copies get the same height and the seams don't crack. The height fades to zero only on the low part of the ball, inside the pedestal.
+  - The bulge isn't seen by picking or by ambient occlusion, which still use the round sphere.
+- **Glued seams** (`--opt seams=glued`, the room's default since 2026-12-04, first made for the ink ball): the cube net's seven outer edges are glued, so the marbling runs on over them instead of stopping at a hard line.
+  - Across a seam the two faces are joined by a rigid map of the tray: a quarter-turn multiple and a shift (`CubeSeams.h`, checked against the faces at start-up). With it, a seam acts like an edge inside the net.
+  - `mwUndo` keeps the point on a face: a point that drifts over a seam comes out on the face beyond. A stroke on a face across a seam from the point's face is moved into that face's frame first (`cube_seams.glsl`). Hybrid's warped footprint takes its differences the same way.
+  - The ground is drawn from the point on the sphere (a 3D battal or drops), so it has no seams either.
+  - The stroke grid lists a stroke in the cells its moved copies reach too, and the bake re-bakes their tiles (`seamImages`). Binned and unbinned walks still match byte for byte, and `bakecheck` passes.
+  - Bake texels off the net, which filtering reads at a seam, use the nearest face's frame within 25 cm of it, and see no strokes farther out.
+  - Exact only along an edge: where three faces meet at a cube corner, the net has a gap, and the marbling there is approximate.
+  - `--opt seams=cut` (with `plain=none`) is byte-identical to the room before. Stroke-file scenes default to `cut`, and `evaluate.py` pins it, so its cached truths and logged numbers still hold.
+  - Cost: none in the default view (room pass 0.92 vs 0.91 ms at 1080p). In a sphere close-up (`solo=sphere`, 1080p) the room pass is 2.4 ms against 0.49 ms cut, and direct is 20.3 against 7.9 ms. The design's spirals have a 9 cm tine that reaches 0.9 m, so each now also moves ink on the faces across its seams. Hybrid feels it most because its 8 directly drawn strokes are the bottom cap's, which reach the visible faces only through the seams.
+- **Cost** (default view, 1080p, hybrid, stirring during the timed frames, measured 2026-12-04 on the glued sphere, two runs each):
+
+  | | Strokes in the room | Frame median / p99 | Room pass median | Bake pass p99 |
+  | :- | :- | :- | :- | :- |
+  | no ink ball | 78 | 1.24 / 1.36–1.41 ms | 1.20 ms | |
+  | 2 stirrers, 30 s pre-stirred, no bulge | 823 | 1.43–1.45 / 8.0–8.4 ms | 1.39–1.40 ms | 6.0–6.3 ms |
+  | 2 stirrers, 30 s pre-stirred | 823 | 1.60–1.62 / 7.7–8.1 ms | 1.56–1.58 ms | 6.9–7.2 ms |
+  | 4 stirrers, 30 s pre-stirred | 1,115 | 1.96–2.30 / 9.4–10.4 ms | 1.84–1.85 ms | 7.5–8.0 ms |
+  | 4 stirrers, 150 s pre-stirred | 3,195 | 11.7–12.0 / 24–25 ms | 3.33–3.34 ms | 21–22 ms |
+
+  - The bulge costs about 0.17 ms: five taps a vertex.
+  - The p99 comes from the bake pass. A stirrer's 5 cm tine reaches 0.5 m, so most strokes also re-bake their copies across the seams. The bake goes over its 4 ms budget on some frames, and once it falls behind, catch-up grows the budget.
+  - The cost grows with the strokes on the ball: each re-baked texel undoes every stroke within reach, and here that is most of a face. One run (1,200 segments) stays near 10 ms p99; 150 s of stirring is past the 16.6 ms target. A thinner tine (`inkballr`) reaches less and costs less, but marks the ball less.
+  - Before the seams were glued, the frame p99 was about 4.2 ms with 2 stirrers.
+- **Try it:** `./build/imc --opt inkball=4` in the window, or headless `./build/imc --headless --opt inkball=4 --opt inkballpre=40 --opt solo=sphere --save report/inkball.png`.
 
 #### Design and ground
 
@@ -200,7 +248,7 @@ With no stroke file, the room starts already marbled, the way a marbler works a 
   - `nonpareil` adds a fine comb (tines 4 cm apart).
   - `feather` adds a light rake back across the comb.
   - `swirl` skips the second rake and winds the bands into spirals of segment strokes (r = 10 cm, about one per 2.5 m²).
-- **Gallery** (the default): floor chevron, back wall nonpareil, left wall feather, curved wall swirl, pedestal chevron, pillar nonpareil. The sphere gets one spiral per cube face instead, because rakes would break at the net's seams.
+- **Gallery** (the default): back wall nonpareil, left wall feather, curved wall swirl, pillar nonpareil. The floor (chevron) and pedestal (chevron) are drawn as plain stone by default (`--opt plain=`); `plain=none` brings their designs back. The sphere gets one spiral per cube face instead, because rakes would break at the net's seams.
 
 **Cost.** Rakes and combs are closed form per point. The swirls are chains of segment strokes, which cost more per pixel, so the gallery starts in `hybrid`: the design is baked at start-up (well under a second), and only new paint is evaluated directly. At the default scale the gallery is 526 strokes (1,647 at k = 1).
 

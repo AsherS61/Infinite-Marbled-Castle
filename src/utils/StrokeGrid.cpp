@@ -1,4 +1,5 @@
 #include "utils/StrokeGrid.h"
+#include "utils/CubeSeams.h"
 
 #include <algorithm>
 #include <bit>
@@ -53,7 +54,7 @@ static double segmentBox(dvec2 a, dvec2 b, dvec2 lo, dvec2 hi) {
 // Calls fn(cell) for every cell of a dimX x dimY grid (cell edge h, cells numbered from 0)
 // whose list must hold the stroke: segments by their capsule, other brushes everywhere.
 template <typename Fn>
-static void forEachReachedCell(const Stroke& st, std::uint32_t dimX, std::uint32_t dimY, double h, Fn&& fn) {
+static void forEachCapsuleCell(const Stroke& st, std::uint32_t dimX, std::uint32_t dimY, double h, Fn&& fn) {
   if (st.brush != BRUSH_SEGMENT) {
     for (std::uint32_t c = 0; c < dimX * dimY; ++c) fn(c);
     return;
@@ -85,6 +86,25 @@ static void forEachReachedCell(const Stroke& st, std::uint32_t dimX, std::uint32
       if (y == dimY - 1) hi.y = FAR_AWAY;
       if (segmentBox(a, b, lo, hi) <= reach) fn(y * dimX + x);
     }
+}
+
+// The capsule's cells, and on the seamless sphere those of its copies across the seams
+// (CubeSeams.h), each cell once: a stroke listed twice in a cell would be undone twice.
+template <typename Fn>
+static void forEachReachedCell(const Stroke& st, std::uint32_t dimX, std::uint32_t dimY, double h, Fn&& fn) {
+  std::vector<Stroke> images;
+  seamImages(st, MIXWELL_MASK_R_FACTOR * st.r + GRID_PAD, images);
+  if (images.empty()) {
+    forEachCapsuleCell(st, dimX, dimY, h, fn);
+    return;
+  }
+  std::vector<std::uint32_t> cells;
+  forEachCapsuleCell(st, dimX, dimY, h, [&](std::uint32_t c) { cells.push_back(c); });
+  for (const Stroke& image : images)
+    forEachCapsuleCell(image, dimX, dimY, h, [&](std::uint32_t c) { cells.push_back(c); });
+  std::sort(cells.begin(), cells.end());
+  cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+  for (std::uint32_t c : cells) fn(c);
 }
 
 std::vector<std::uint32_t> buildStrokeGrid(const std::vector<Stroke>& strokes,
