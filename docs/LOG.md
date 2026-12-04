@@ -13,6 +13,33 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-04: the ball bulges by default
+
+**What.** The user asked for the ink ball's bulge in the default room, not only with `--opt inkball`.
+- **Default:** the ball bulges wherever its seams are glued: in the room, with or without stirring. Unstirred, it holds the design's spirals in relief.
+- **Off:** `--opt inkbulge=0` gives a round ball. `seams=cut` (stroke-file scenes, `evaluate.py`) stays round and 16 segments a face; `inkbulge` with `seams=cut` is refused.
+- **Mesh:** the sphere is built with 64 segments a face whenever it bulges (before, only with the ink ball).
+- **Black rims fixed** (`look.glsl`): the studio look flipped any normal facing away from the camera, taking it for the back of a two-sided mesh. On the bulges the smooth normal leans past the outline, so the rim was lit from inside the ball, black. The side is now decided by the triangle (`cross(dFdx(p), dFdy(p))`), and a smooth normal leaning away is leaned back to just facing the camera. Plain shading (which `evaluate.py` uses) didn't have the problem.
+
+**Checks.**
+- **`--opt seams=cut --opt plain=none`:** no longer byte-identical with studio shading, only because of the rim fix: 14 pixels differ in the default view (hybrid, direct, accum), 137 in `solo=sphere`, 273 faint ones under TAA. The old pixels were black (luminance 0–30) at the sphere's and pillar's outline.
+- **Default room:** `bakecheck` PASS. A stroke-file scene still builds the round 2008-vertex room.
+- **Ink ball:** `--opt inkball=4 --opt inkballpre=20 --opt bakecheck=1` PASS.
+- **Validation:** the Debug build with sync validation, `frames=60` alone, with `taa=1`, and with `inkball=2 inkballpre=10`, prints no validation messages.
+
+**Cost** (`--size 1920x1080`, hybrid, frame and room pass median / p99):
+
+| | Round (`inkbulge=0`) | Bulging |
+| :- | :- | :- |
+| default view, frame | 0.98 / 1.17 ms | 1.19 / 2.43 ms |
+| default view, room pass | 0.93 / 1.04 ms | 1.15 / 2.32 ms |
+| `solo=sphere`, room pass | 2.42 / 2.52 ms | 6.79 / 7.64 ms |
+
+- **CPU:** picking a point on the 64-segment sphere costs about 0.27 ms a raycast instead of 0.01 ms (timed with a small test program over `raycast()`). Live painting's CPU stroke update is unchanged (0.008 ms median).
+- **Still open:** picking and ambient occlusion use the round sphere, so a brush lands on the round surface up to about 7 cm from the bulged one.
+
+---
+
 ## 2026-12-04: glued seams by default
 
 **What.** The user asked for the glued sphere seams in the main build, not just the ink ball. `--opt seams=glued|cut` now chooses them.

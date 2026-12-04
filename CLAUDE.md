@@ -62,7 +62,9 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - **Accum fix:** cells are now sized from the footprint warped by the recent strokes (sphere 24.8 → 31.4 dB), and samples are stratified (R2).
   - **Raised ink:** `--opt relief` / `gloss`, studio only.
   - Eval re-run (walk, scaling, quality, motion, converge, ablate) after these changes; written up in `docs/LOG.md` on 2026-12-04, README numbers updated.
-- **Ink ball (2026-12-04):** `--opt inkball=n` / I: the sphere stirs itself (automatic painters) and bulges with its ink (`room.vert`, via `shaders/mixwell_undo.glsl`). Flag-gated; renders without it are byte-identical to before.
+- **Ink ball (2026-12-04):** `--opt inkball=n` / I: the sphere stirs itself (automatic painters) and bulges with its ink (`room.vert`, via `shaders/mixwell_undo.glsl`).
+  - The bulge is now the room's default too (`--opt inkbulge`, 0.2; needs glued seams), so the unstirred ball holds the design in relief. Sphere close-up hybrid at 1080p: 6.8 vs 2.4 ms round.
+  - Studio shading now picks the lit side from the triangle (`look.glsl`), which fixed black outline rims.
   - **Seams glued (same day):** the sphere's 7 net seams are joined by rigid tray maps (`CubeSeams.*`, `cube_seams.glsl`).
     - At first only with the flag. Now it's the room's default: `--opt seams=glued|cut`, cut for stroke-file scenes, and `evaluate.py` pins `cut`.
     - A sphere close-up costs more glued: hybrid 2.4 vs 0.5 ms at 1080p.

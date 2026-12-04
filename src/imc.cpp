@@ -426,7 +426,22 @@ int main(int argc, char** argv) {
     std::uint32_t inkStirrers = args.options.count("inkball") ? std::stoul(args.options.at("inkball")) : 0;
     if (inkStirrers > INKBALL_MAX_STIRRERS) throw std::runtime_error("--opt inkball= wants 0..8 stirrers");
     if (inkStirrers > 0 && !props) throw std::runtime_error("--opt inkball= needs the sphere (props)");
-    Room    roomData = buildRoom(props, inkStirrers > 0 ? INKBALL_SPHERE_SEGMENTS : SPHERE_SEGMENTS);
+    // --opt seams=glued|cut: the sphere's cube-net seams glued (CubeSeams.h, cube_seams.glsl), so
+    // the marbling runs on over them, or cut as the evaluation was measured. Glued by default;
+    // cut by default for a stroke-file scene, like plain= and design=. The ink ball needs glued.
+    std::string seams = args.options.count("seams") ? args.options.at("seams")
+                      : (args.options.count("strokes") && inkStirrers == 0 ? "cut" : "glued");
+    if (seams != "glued" && seams != "cut") throw std::runtime_error("--opt seams= wants glued or cut");
+    if (seams == "cut" && inkStirrers > 0) throw std::runtime_error("--opt inkball= needs --opt seams=glued");
+    // The ball bulges with its ink (room.vert) wherever its seams are glued, so by default in
+    // the room: --opt inkbulge=m metres per unit of ink luminance, 0 for a round ball. The
+    // bulge needs the glued seams (cut, the two sides of a seam would part) and a finer sphere.
+    float bulge = seams == "cut" ? 0.0f
+                : args.options.count("inkbulge") ? std::stof(args.options.at("inkbulge")) : INKBALL_BULGE;
+    if (seams == "cut" && args.options.count("inkbulge") && std::stof(args.options.at("inkbulge")) != 0.0f)
+      throw std::runtime_error("--opt inkbulge= needs --opt seams=glued");
+    std::uint32_t sphereSegments = bulge != 0.0f ? INKBALL_SPHERE_SEGMENTS : SPHERE_SEGMENTS;
+    Room    roomData = buildRoom(props, sphereSegments);
     // --opt solo=<surface>: the room has that one surface only (the topology ablation). The
     // others' triangles are made degenerate, so they are never drawn or picked while every
     // surface keeps its id, its index range and its atlas region.
@@ -495,27 +510,16 @@ int main(int argc, char** argv) {
       float gloss    = args.options.count("gloss") ? std::stof(args.options.at("gloss")) : LOOK_GLOSS;
       params.look2   = glm::vec4(relief / 1000.0f, gloss, 0.0f, 0.0f);
     }
-    // --opt seams=glued|cut: the sphere's cube-net seams glued (CubeSeams.h, cube_seams.glsl), so
-    // the marbling runs on over them, or cut as the evaluation was measured. Glued by default;
-    // cut by default for a stroke-file scene, like plain= and design=. The ink ball needs glued.
-    std::string seams = args.options.count("seams") ? args.options.at("seams")
-                      : (args.options.count("strokes") && inkStirrers == 0 ? "cut" : "glued");
-    if (seams != "glued" && seams != "cut") throw std::runtime_error("--opt seams= wants glued or cut");
-    if (seams == "cut" && inkStirrers > 0) throw std::runtime_error("--opt inkball= needs --opt seams=glued");
     std::uint32_t seamSphere = UINT32_MAX;  // the glued sphere's id, if it is in the room
     if (seams == "glued" && props)
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
         if (std::string(roomData.surfaces[s].name) == "sphere" && (solo == roomData.surfaces.size() || solo == s))
           seamSphere = s;
-    // The sphere for the shaders (u.inkball): the ink ball's bulge in metres per unit of ink
-    // luminance (0: none; --opt inkbulge=m, 0 turns it off), the sphere's id, a cube face's edge
-    // on the tray (0: seams cut) and the segments across a face.
-    if (seamSphere != UINT32_MAX) {
-      float bulge = inkStirrers == 0 ? 0.0f
-                  : args.options.count("inkbulge") ? std::stof(args.options.at("inkbulge")) : INKBALL_BULGE;
+    // The sphere for the shaders (u.inkball): its bulge in metres per unit of ink luminance (0:
+    // round), its id, a cube face's edge on the tray (0: seams cut) and the segments across a face.
+    if (seamSphere != UINT32_MAX)
       params.inkball = glm::vec4(bulge, static_cast<float>(seamSphere), PI * SPHERE_R / 2.0f,
-                                 static_cast<float>(inkStirrers > 0 ? INKBALL_SPHERE_SEGMENTS : SPHERE_SEGMENTS));
-    }
+                                 static_cast<float>(sphereSegments));
     params.eye        = glm::vec4(cam.eye(), 1.0f);
     params.view       = cam.view();
     params.proj       = perspectiveReversedZ(glm::radians(FOV_DEG),
@@ -1669,7 +1673,7 @@ int main(int argc, char** argv) {
             ink.on   = true;
             ink.made = 0;
             std::cout << label("ink ball") << ink.count << " stirrers, up to " << ink.limit << " segments"
-                      << (params.inkball.x != 0.0f ? ", bulging" : " (--opt inkball=n for the bulge)") << std::endl;
+                      << (params.inkball.x != 0.0f ? ", bulging" : " (round: --opt inkbulge=0 or seams=cut)") << std::endl;
           }
         } else if (key == GLFW_KEY_F5) {
           std::string path = std::string(REPORT_DIR) + "/strokes.txt";

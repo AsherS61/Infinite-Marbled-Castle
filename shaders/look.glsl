@@ -71,7 +71,15 @@ vec3 lkRelief(vec3 n, vec3 p, vec3 albedo) {
 // Linear albedo at world point p with normal n -> linear colour, before the sRGB encode.
 vec3 studioShade(vec3 albedo, vec3 p, vec3 n) {
   vec3 v = normalize(u.eye.xyz - p);
-  if (dot(n, v) < 0.0) n = -n;  // meshes are two-sided: light the side we see
+  // Meshes are two-sided: light the side we see. Which side that is comes from the triangle
+  // itself; a smooth normal can lean past the outline on the side we see (the ink ball's
+  // bulges), and flipped it would light that rim from inside the ball, black. Leaned back
+  // instead, to just facing us.
+  vec3 g = cross(dFdx(p), dFdy(p));
+  if (dot(g, v) < 0.0) g = -g;
+  if (dot(n, g) < 0.0) n = -n;
+  float nv = dot(n, v);
+  if (nv < 0.0) n = normalize(n - 1.01 * nv * v);
   vec3 nGeom = n;
   n = lkRelief(n, p, albedo);
 
