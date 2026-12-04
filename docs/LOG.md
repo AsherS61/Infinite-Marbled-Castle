@@ -13,6 +13,86 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-04: the 2026-12-01 eval re-run, written up; README brought up to date
+
+**What.**
+- **The re-run:** walk, scaling, quality, motion, converge and ablate were re-run on 2026-12-01 between 14:39 and 14:55, after `4d65bba`. Their CSVs sat uncommitted and unlogged; this entry writes them up.
+  - The exact command wasn't recorded. The CSVs match `evaluate.py walk scaling quality motion converge ablate`.
+  - `res1440` and `repeat` were not re-run (their CSVs are from 2026-11-30). `topology` has never been run.
+- **Figures:** redrawn from these CSVs with `evaluate.py plots` (CSV only, 3 s).
+- **README:**
+  - Status headline numbers updated, and the accum cost line.
+  - The M key row now includes accum.
+  - The reproduce command includes `topology`.
+  - The minor `evaluate.py` options are listed.
+
+**Why.** The atlas packing, design scale 3 and the accum fixes (level gap, warped-footprint cells, R2 samples) all landed on 2026-12-01 and change the numbers.
+
+**What moved and why.**
+- **back1000 quality is unchanged** (PSNR and FLIP identical to the decimal). Its strokes come from a file on the drops ground, which `designscale` doesn't touch. This confirms the atlas repacking changed nothing in the image.
+- **The gallery is now design scale 3,** so its fine detail is broader and every method gains about 2.5–3 dB. It's a different scene from the k = 1 gallery, not a better method.
+
+  | gallery, quality at walk keyframes | PSNR mean / min (dB) | FLIP | before (k = 1) |
+  | :- | :- | :- | :- |
+  | direct 4 spp | 27.7 / 25.5 | 0.037 | 24.4 / 22.6 |
+  | baked | 27.4 / 24.5 | 0.047 | 25.1 / 22.5 |
+  | hybrid | 28.8 / 24.4 | 0.043 | 26.3 / 22.4 |
+  | select | 30.3 / 29.2 | 0.035 | 27.7 / 26.8 |
+
+- **Accum held still (720p, 256 frames)** gains from the level fix and warped-footprint cells:
+
+  | View | accum PSNR / FLIP | before | TAA PSNR / FLIP | FLIP lower than TAA |
+  | :- | :- | :- | :- | :- |
+  | gallery back wall | 32.6 / 0.026 | 30.1 / 0.041 | 26.6 / 0.081 | 68% |
+  | gallery left wall | 33.6 / 0.025 | 26.4 / 0.059 | 27.6 / 0.085 | 71% |
+  | back1000 back wall | 29.0 / 0.053 | 29.1 / 0.053 | 29.2 / 0.095 | 44% |
+  | back1000 left wall | 42.2 / 0.012 | 35.7 / 0.024 | 39.7 / 0.021 | 43% |
+
+  - Converged flicker is 0.001–0.002 levels a pixel (was 0.0002–0.0003), against TAA's 0.8–1.1.
+  - Refined cells (`accumrefine`) add at most 0.2 dB, and cost 4.5 ms of room pass against about 1 ms. They stay off.
+- **Accum while walking** now gains more over hybrid: +1.0 dB on the gallery (29.2 vs 28.2) and +0.8 on back1000 (34.3 vs 33.5), against +0.4 / +0.3 before. Its FLIP is 73% / 62% lower than TAA's.
+- **Accum costs more.** On the 1080p walk its frame median is 2.9 ms on both scenes (was 1.4 / 1.2), and its p99 is 5.2 / 7.1 ms still (was 4.1 / 6.1) and 5.7 / 10.3 ms painting (was 4.2 / 8.9).
+  - It's now active on more pixels (the level gap) and takes two extra undos a pixel for the warped footprint.
+  - Which of the two dominates wasn't isolated.
+  - It still meets the stretch targets (8.3 ms still, 11 ms painting).
+- **Hybrid and scaling** are unchanged within noise.
+  - Walk p99 is 1.75 / 1.61 ms still and 3.22 / 5.62 ms painting.
+  - With 1,000 vs 10 strokes, hybrid's median ratio is 1.00x and direct's is 33.8x.
+- **Binning on the gallery** now saves 2.5x on the median (16.1 vs 40.7 ms unbinned; was 7.7x). At k = 3 the gallery has 526 larger strokes instead of 1,647 small ones, so each cell lists a larger share of them. back1000 is unchanged at 1.8x.
+- **Bake catch-up shows in the 2 ms budget ablation:**
+
+  | | Before | Now |
+  | :- | :- | :- |
+  | Most strokes waiting direct | 176 | 57 |
+  | p95 frames to reach the bake | 186 | 42 |
+  | Frame p99 | 5.0 ms | 7.5 ms |
+
+**Success criteria** (1080p unless stated):
+- **Met:**
+  - Walk p99 (stretch).
+  - Painting p99 (stretch).
+  - 1,000 vs 10 strokes (stretch).
+  - FLIP vs TAA (stretch, every case ≥ 43% lower).
+  - Stroke → sharp: hybrid's bake latency is a median of 5–7 frames, and the stroke is drawn direct at once.
+- **PSNR ≥ 30 dB is still only partly met.**
+  - Hybrid scores 34.1 dB on back1000 and 28.8 on the gallery.
+  - Select is the only method past 30 on the gallery (30.3), but it costs 318 ms p99 at back1000 close-ups.
+  - Held still, accum passes 30 everywhere except the back1000 back wall (29.0).
+
+**Open.**
+- `res1440`, `repeat` and `topology` (GPU, long; not run).
+- The Intel Arc numbers.
+
+---
+
+## 2026-12-04: Mixwell-to-3D summary (docs only)
+
+**What.** `docs/MIXWELL_3D.md` gathers in one place what we had to add to Mixwell's single flat canvas so that it works on a 3D room. It covers the trays and their mappings, surface ids, picking and seams, the pixel footprint, the cost machinery (grid, bake, hybrid/select, budget), the warped-footprint bake read, the tray-space accum, the grounds, the step parameter, the shading and the Python check, and it ends with what is still unhandled.
+
+**Why.** These points were scattered across the README and this log, and the report's method section needs them as one list. No code changed and no numbers are new. Every figure is quoted from the README.
+
+---
+
 ## 2026-12-01: solo surfaces and the topology suite, accum fix, raised ink
 
 **Why.**

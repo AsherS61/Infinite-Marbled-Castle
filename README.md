@@ -4,7 +4,7 @@ Real-time Mixwell marbling painted onto 3D surfaces (flat, curved and spherical 
 
 Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (James & James, SIGGRAPH 2026, TOG 45(4)).
 
-**Status** (2026-11-30; see [docs/LOG.md](docs/LOG.md) for every step and its measurements):
+**Status** (2026-12-04; see [docs/LOG.md](docs/LOG.md) for every step and its measurements):
 - **The room:** a first-person room with flat, curved, cylindrical and spherical surfaces, marbled by Mixwell strokes on a stone ground (a gallery of classic recipes). Hold the left button to paint live curves.
 - **Five ways to draw it:**
   - `direct`: every stroke per pixel
@@ -15,8 +15,9 @@ Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based 
 - **Comparison baseline:** a "1 sample + TAA" baseline.
 - **Evaluation:** a scripted walk and a runner (`reference/evaluate.py`) for timing, scaling, quality (PSNR / FLIP against 256 spp and a Python reference), motion, convergence and ablations.
 - **Headline results** (RX 6650 XT, 1080p):
-  - Hybrid walk p99 is 1.5 ms, 3.3–5.6 ms while painting, and the same with 10 or 1,000 strokes.
-  - At close-ups held still, accum reaches 30.1 dB with FLIP 0.041, against TAA's 24.3 dB and 0.136.
+  - Hybrid walk p99 is 1.6–1.8 ms, 3.2–5.6 ms while painting, and the same with 10 or 1,000 strokes (1.00x).
+  - At close-ups held still (720p, 256 frames), accum reaches 32.6 dB with FLIP 0.026, against TAA's 26.6 dB and 0.081.
+  - These are from the 2026-12-01 re-run of walk, scaling, quality, motion, converge and ablate. `res1440` and `repeat` are from 2026-11-30, and `topology` hasn't been run yet.
 
 ## Build and run
 
@@ -101,7 +102,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: drag in progress (orange), recorded strokes (blue); the brush ring is always on in the window |
-| M / B | cycle direct / baked / hybrid / select / bake every stroke now |
+| M / B | cycle direct / baked / hybrid / select / accum / bake every stroke now |
 | Tab | free / recapture the mouse |
 | 0 | marble |
 | 1 | tray UV (1 colour cycle per metre) |
@@ -133,6 +134,8 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 | `shaders/strokes.glsl` | the stroke buffer `marble()` reads; mirrors `src/utils/Stroke.h` |
 
 ### The `marble()` contract
+
+[docs/MIXWELL_3D.md](docs/MIXWELL_3D.md) summarizes everything we added to take Mixwell from a flat 2D canvas to the room's 3D surfaces.
 
 Every surface carries a *tray UV*: its position on the unrolled surface, in metres.
 - Flat walls use their plane coordinates.
@@ -248,7 +251,7 @@ Moving `baked` changes the atlas only inside the reach of the strokes it crosses
 - **Display:** recent strokes are undone exactly, then the cells are read with a count-weighted bilinear blend, with the bake counting as `accumprior` samples. A view starts at the bake and sharpens with no pops.
 - **Cell size from the warped footprint:** cells are sized to the pixel's footprint where it lands once the recent strokes are undone, not on screen. Recent strokes can stretch it a lot: a rake compresses paint into fine lines. Sized on screen, a sphere close-up under the feather recipe's last rakes aliased and scored 24.8 dB against hybrid's 29.0. Sized after the warp it scores 31.4.
 - **Stratified samples:** a cell's n-th sample goes to the n-th point of an R2 sequence with a per-cell random offset (+0.3 dB on a wall close-up).
-- **Cost:** once converged, about 1 ms over the hybrid.
+- **Cost:** on the 1080p walk, about 2 ms of frame time over the hybrid (median 2.9 against 0.9 ms; p99 5.2–7.1 ms still, 5.7–10.3 ms painting). Before the 2026-12-01 fixes it was 0.3–0.5 ms. At 720p it is about 0.6 ms over.
 - **Locality:** cells are hashed in 4 x 4 blocks to adjacent slots, so a bilinear read touches one or two cache lines.
 - **Invalidation:** the baked marbling changes only where the atlas is re-baked. The CPU bumps a per-tile epoch for those tiles and their neighbours, and a slot with an old epoch counts as empty, so painting never ghosts.
 - **Eviction:** slots unused for 600 frames can be reclaimed.
@@ -308,6 +311,7 @@ Stroke files are plain text, one stroke a line: `surface brush ax ay bx by r ext
 - **repeat:** the still walk 5 times per run, for run-to-run spread.
 - **res1440:** the still walk at 2560x1440.
 - **`--tag name`:** results and figures for another GPU go to their own subfolders.
+- **Other options:** `--reps n` (repeat suite runs per configuration, default 5), `--quality-size WxH` (quality runs, default 1280x720; truth is 256 spp), `--quality-frames n` (timed frames per quality render, default 20), `--timeout s` (seconds per engine run, default 900), `--imc path` (the engine binary, default `build/imc`).
 - **quality:** PSNR and FLIP against a 256-spp reference at the walk's keyframes, plus a samples-per-pixel ablation.
 - **ablate:** the hybrid recent window, the bake budget, and binning.
 - **plots:** draws the figures.
@@ -352,10 +356,10 @@ Toolchain used: GCC 16.2, CMake 4.5, glslc (shaderc 2026.4), Python 3.14 with nu
 
    ```sh
    python3 -m venv --system-site-packages .venv && .venv/bin/pip install flip-evaluator
-   .venv/bin/python reference/evaluate.py walk scaling quality motion converge ablate repeat res1440 plots
+   .venv/bin/python reference/evaluate.py walk scaling quality motion converge ablate repeat res1440 topology plots
    ```
 
-   This takes about 45 min on the 6650 XT. CSVs go to `reference/results/eval/`, figures to `docs/figures/`, and the interpretation is in `docs/LOG.md`.
+   Without `topology` this takes about 45 min on the 6650 XT. `topology` has not been timed yet. CSVs go to `reference/results/eval/`, figures to `docs/figures/`, and the interpretation is in `docs/LOG.md`.
 
 4. **GPU vs the Python reference:** `reference/compare_view.py`; see its docstring for the commands.
 

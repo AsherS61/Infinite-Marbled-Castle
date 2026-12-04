@@ -61,7 +61,7 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - **Topology:** `--opt solo=<surface>` and `evaluate.py topology` (the topology ablation).
   - **Accum fix:** cells are now sized from the footprint warped by the recent strokes (sphere 24.8 → 31.4 dB), and samples are stratified (R2).
   - **Raised ink:** `--opt relief` / `gloss`, studio only.
-  - The eval suites have not been re-run since.
+  - Eval re-run (walk, scaling, quality, motion, converge, ablate) after these changes; written up in `docs/LOG.md` on 2026-12-04, README numbers updated.
 
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 
@@ -79,10 +79,10 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 - **1 m close-up:** the bake is magnified and loses about 8 dB to direct. That's why the select method exists.
 
 **Next:**
-- Re-run the evaluation suites, including `topology`. The atlas, design scale 3 and the accum fixes all change the numbers. Then refresh the README status and figures.
+- Run `res1440`, `repeat` and `topology` (the rest were re-run on 2026-12-01).
 - Accum: converge faster while walking.
 - Intel Arc numbers: run on the second machine (README, "Another GPU").
-- Merge PR #8 and tag `v1.0` (D3).
+- Tag `v1.0` (D3). PR #8 is already merged.
 
 **Caution:** a 64-spp single-frame close-up render of 1,000 strokes caused amdgpu ring timeouts. Keep each frame at ≤16 spp; use `--opt accumulate` for references.
 
