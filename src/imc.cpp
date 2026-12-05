@@ -62,8 +62,18 @@ static constexpr float         INKBALL_SEGMENT         = 0.06f;  // metres of st
 static constexpr double        INKBALL_SPEED           = 0.5;    // rad/s around the ball (0.25 m/s at the equator)
 static constexpr std::uint32_t INKBALL_RUN             = 1200;   // segments a run stirs before it stops (--opt inkballmax=)
 static constexpr float         INKBALL_BULGE           = 0.2f;   // metres of bulge per unit of ink luminance (--opt inkbulge=)
-static constexpr std::uint32_t INKBALL_SPHERE_SEGMENTS = 64;     // per cube face, so the bulge has vertices to move
+static constexpr std::uint32_t INKBALL_SPHERE_SEGMENTS = 32;     // per cube face, so the bulge has vertices to move (--opt ballsegments=); 64 tripled the room pass while mixing
 static constexpr double        INKBALL_STEP_S          = 1.0 / 60.0;  // stirring advances in steps of at most this
+// The ball mixer (J, --opt mixballs=1): a comb spinning over both balls (BallMixer below).
+static constexpr std::uint32_t MIX_TINES   = 10;     // two arms of five
+static constexpr float         MIX_INNER   = 0.2f;   // metres from the spin axis to an arm's first tine
+static constexpr float         MIX_GAP     = 0.2f;   // metres between an arm's tines
+static constexpr float         MIX_SLIDE   = 0.12f;  // metres the comb slides in and out along its arms
+static constexpr double        MIX_SLIDE_S = 5.0;    // seconds the slide takes, in and out
+static constexpr double        MIX_TURN_S  = 8.0;    // seconds a turn takes
+static constexpr double        MIX_RUN_S   = 16.0;   // seconds a run lasts (J again stops it sooner)
+static constexpr float         MIX_TINE    = 0.08f;  // metres: a tine's radius (--opt mixtine=); thinner barely marks the room-scale design
+static constexpr float         MIX_DROP    = 0.05f;  // metres: the radius of the drop a tine lays from the other ball (--opt mixdrop=)
 // Sculpting the ball (src/utils/Sculpt.h): right-drag in the window, --opt pulls= headless.
 static constexpr float         SCULPT_MIN_R   = 0.06f;  // metres: the grab radius is the brush's, at least this (--opt sculptr= fixes it)
 static constexpr float         SCULPT_SCROLL  = 0.05f;  // metres the grip comes nearer per notch of the wheel
@@ -96,6 +106,8 @@ static constexpr std::uint32_t BAKE_MAX_SIDE = 8192;    // atlas width limit, te
 static constexpr std::uint32_t HYBRID_RECENT = 8;       // hybrid: strokes kept direct (--opt recent=)
 static constexpr float         BAKE_MS       = 4.0f;    // ms of bake pass a frame when the boundary moves (--opt bakems=)
 static constexpr float         BAKE_CATCHUP  = 4.0f;    // most the bake budget grows by while catching up (--opt bakecatchup=)
+static constexpr float         AUTO_CATCHUP  = 1.5f;    // the catch-up's most while the stirrers or the mixer run (--opt autocatchup=)
+static constexpr float         SETTLE_S      = 0.5f;    // walls / balls: still this long, the recent strokes are baked too (--opt settle=)
 static constexpr double        TILE_BASE     = 4.0;    // a bake tile's weight with no strokes, in strokes walked
 static constexpr double        UNIT_MS_GUESS = 0.015;   // ms per unit of tile weight until one is measured
 static constexpr std::uint32_t STAGING_SIDE  = 2048;    // texels: the budgeted bake's staging texture (1024 tiles)
@@ -149,6 +161,10 @@ static const glm::vec3     PILLAR_AT(2.4f, 0.0f, -2.2f);
 // --opt balls=2 (the room's default): a second ball on its own pedestal, this far along x
 // from the first, so the two stand 20 cm apart (look.glsl's LK_BALL2).
 static constexpr float     BALL2_SHIFT = -1.2f;
+// The scenes (--opt scene=, params.scene.x).
+static constexpr std::uint32_t SCENE_ROOM  = 0;  // everything together, the balls on pedestals
+static constexpr std::uint32_t SCENE_WALLS = 1;  // the floor and the three walls
+static constexpr std::uint32_t SCENE_BALLS = 2;  // the two balls, floating in a dark void
 
 // A test room: floor, a flat back wall, a flat left wall and a curved right wall, then
 // (with props) a cube-sphere on a cylinder pedestal and a floor-to-top cylinder pillar, and with
@@ -412,6 +428,129 @@ struct Ball {
 };
 static bool isBallName(const std::string& name) { return name == "sphere" || name == "sphere2"; }
 
+// The ball mixer (J in the window, --opt mixballs=1 headless): a comb held above the two balls,
+// its tines pointing down, spins about the vertical line midway between them, one turn every
+// MIX_TURN_S, while it slides in and out along its two arms, so each turn takes a new path.
+// Each tine paints where it comes down on a ball, through the same Painter as the player and
+// the ink ball's stirrers (chained segments plus a live tail), so its strokes are ordinary
+// strokes on that ball's tray. A tine carries paint from one ball to the other: leaving a
+// ball it takes up the ink where it was (the bake's colour there), and going into the other
+// it lays a drop of it (BRUSH_DROP) and drags it in. A run lasts MIX_RUN_S.
+struct BallMixer {
+  bool                   on      = false;
+  double                 t       = 0.0;  // seconds mixed
+  double                 runEnd  = 0.0;  // the run stops when t gets here
+  PaintSettings          settings{};
+  std::vector<Painter>   tines;
+  std::vector<int>       onBall;         // per tine: the ball it is on (-1: none)
+  std::vector<glm::vec2> lastUV;         //   its last tray point on it, and the world point
+  std::vector<glm::vec3> lastAt;
+  std::vector<int>       carryFrom;      //   the ball whose ink it carries (-1: none), and the ink (dropInk)
+  std::vector<float>     carry;
+  std::uint32_t          made    = 0;    // segments this run
+  std::uint32_t          drops   = 0;    // drops carried over this run
+  float                  dropR   = MIX_DROP;
+};
+
+static void resetMixer(BallMixer& mix) {
+  mix.tines.assign(MIX_TINES, Painter{});
+  mix.onBall.assign(MIX_TINES, -1);
+  mix.lastUV.assign(MIX_TINES, glm::vec2(0.0f));
+  mix.lastAt.assign(MIX_TINES, glm::vec3(0.0f));
+  mix.carryFrom.assign(MIX_TINES, -1);
+  mix.carry.assign(MIX_TINES, 0.0f);
+}
+
+// Where a tine held above (x, z), pointing down, comes down on a ball: which (-1: none), its
+// tray point and the world point. A round ball is its sphere; a sculpted one its mesh.
+static int tineHit(const std::vector<Ball>& balls, const Mesh& mesh, glm::vec2 xz, glm::vec2& uv, glm::vec3& at) {
+  int   hit = -1;
+  float top = -1e30f;
+  for (std::size_t k = 0; k < balls.size(); ++k) {
+    const Ball& b = balls[k];
+    glm::vec3   p(0.0f);
+    glm::vec2   q(0.0f);
+    if (!b.sculpt.shaped) {
+      glm::vec2 d  = xz - glm::vec2(b.centre.x, b.centre.z);
+      float     h2 = SPHERE_R * SPHERE_R - glm::dot(d, d);
+      if (!(h2 > 0.0f)) continue;
+      p           = glm::vec3(xz.x, b.centre.y + std::sqrt(h2), xz.y);
+      glm::vec3 w = (p - b.centre) / SPHERE_R;
+      q           = cubeSphereUV(SPHERE_R, glm::vec3(-w.x, w.y, -w.z));  // buildRoom turns the balls half a turn about y
+    } else {
+      Grip      grip{};
+      float     t    = 0.0f;
+      glm::vec3 from(xz.x, b.centre.y + 2.0f, xz.y);
+      if (!gripAt(b.sculpt, mesh, from, glm::vec3(0.0f, -1.0f, 0.0f), grip, t)) continue;
+      p = from - glm::vec3(0.0f, t, 0.0f);
+      for (int i = 0; i < 3; ++i) q += grip.weights[i] * mesh.vertices[b.sculpt.first + b.sculpt.triangles[3 * grip.triangle + i]].uv;
+    }
+    if (p.y > top) {
+      top = p.y;
+      hit = static_cast<int>(k);
+      uv  = q;
+      at  = p;
+    }
+  }
+  return hit;
+}
+
+// Advances the mixer by dt seconds, in steps of at most INKBALL_STEP_S. Returns the strokes
+// committed (each tine's carried drop before its segments) and the live tails of the last
+// step. inkAt(surface, tray point) is the ink there, as a drop's (dropInk). Once the run is
+// over (or off), the tines lift: each curve keeps its last piece.
+static PaintStep mixBalls(BallMixer& mix, double dt, const std::vector<Ball>& balls, const Mesh& mesh,
+                          const std::function<float(std::uint32_t, glm::vec2)>& inkAt) {
+  PaintStep out{};
+  if (balls.size() != 2 || mix.tines.empty()) return out;
+  glm::vec2 axis  = 0.5f * glm::vec2(balls[0].centre.x + balls[1].centre.x, balls[0].centre.z + balls[1].centre.z);
+  int       steps = std::clamp(static_cast<int>(std::ceil(dt / INKBALL_STEP_S - 1e-9)), 1, 30);
+  for (int i = 0; i < steps; ++i) {
+    if (mix.on && mix.t >= mix.runEnd) mix.on = false;
+    if (mix.on) mix.t += dt / steps;
+    float     turn  = static_cast<float>(2.0 * PI * mix.t / MIX_TURN_S);
+    float     slide = MIX_SLIDE * static_cast<float>(std::sin(2.0 * PI * mix.t / MIX_SLIDE_S));
+    glm::vec2 arm(std::cos(turn), std::sin(turn));
+    for (std::uint32_t k = 0; k < mix.tines.size(); ++k) {
+      float     r  = MIX_INNER + static_cast<float>(k / 2) * MIX_GAP + slide;
+      glm::vec2 xz = axis + (k % 2 == 0 ? r : -r) * arm;
+      glm::vec2 uv(0.0f);
+      glm::vec3 at(0.0f);
+      int       on   = mix.on ? tineHit(balls, mesh, xz, uv, at) : -1;
+      int       was  = mix.onBall[k];
+      if (mix.on && was >= 0 && on != was) {
+        // Off a ball: the tine takes its ink with it.
+        mix.carry[k]     = inkAt(balls[static_cast<std::size_t>(was)].surface, mix.lastUV[k]);
+        mix.carryFrom[k] = was;
+      }
+      if (on >= 0 && on != was && mix.carryFrom[k] >= 0 && mix.carryFrom[k] != on) {
+        // Into the other ball: a drop of what it carries, which it then drags in.
+        out.committed.push_back(dropStroke(balls[static_cast<std::size_t>(on)].surface, uv, mix.dropR, mix.carry[k]));
+        mix.carryFrom[k] = -1;
+        ++mix.drops;
+      }
+      BrushSample brush{};
+      brush.down    = mix.on;
+      brush.hit     = on >= 0;
+      brush.surface = on >= 0 ? balls[static_cast<std::size_t>(on)].surface : 0u;
+      brush.uv      = uv;
+      // A seam (an outer edge of the net) is a jump in uv much larger than the move on the ball.
+      brush.jumped  = on >= 0 && on == was && glm::length(uv - mix.lastUV[k]) > 2.0f * glm::length(at - mix.lastAt[k]) + 0.02f;
+      crossSeam(mix.tines[k], brush);
+      PaintStep step = paint(mix.tines[k], brush, mix.settings);
+      mix.made += static_cast<std::uint32_t>(step.committed.size());
+      out.committed.insert(out.committed.end(), step.committed.begin(), step.committed.end());
+      if (i + 1 == steps) out.tails.insert(out.tails.end(), step.tails.begin(), step.tails.end());
+      mix.onBall[k] = on;
+      if (on >= 0) {
+        mix.lastUV[k] = uv;
+        mix.lastAt[k] = at;
+      }
+    }
+  }
+  return out;
+}
+
 int main(int argc, char** argv) {
   try {
     Args args = parseArgs(argc, argv);
@@ -465,8 +604,34 @@ int main(int argc, char** argv) {
     overlay.blend[0]   = BlendMode::Over;
     Program crossProg  = createProgram(dev, pass, layout, "fullscreen.vert", "crosshair.frag",
                                        VertexLayout{}, overlay);
+    // The balls scene's dark void (backdrop.frag), drawn first in the room pass, without depth.
+    Program backdropProg = createProgram(dev, pass, layout, "fullscreen.vert", "backdrop.frag", VertexLayout{},
+                                         PipelineState{});
 
     bool    props    = !(args.options.count("props") && args.options.at("props") == "0");
+    // --opt scene=walls|balls|room (README, Scenes). walls: the floor and the three walls.
+    // balls: the two ink balls floating in a dark studio void, held by nothing. room: all of it
+    // together, the balls on pedestals, as everything was measured. Every scene has the whole
+    // room's mesh, each surface with its id, and draws (and picks) only its own, so N swaps
+    // walls and balls live and the strokes on each stay. Default: the room wherever its old
+    // setups are asked for (a stroke file, props=0, solo, balls=1, seams=cut), so those and
+    // evaluate.py reproduce; the balls for the ink ball, the mixer and the scripted pulls;
+    // else the walls.
+    auto optIs = [&](const char* name, const char* value) { return args.options.count(name) && args.options.at(name) == value; };
+    bool legacyRoom = args.options.count("strokes") || !props || args.options.count("solo") || optIs("balls", "1") || optIs("seams", "cut");
+    bool ballWork   = args.options.count("inkball") || args.options.count("mixballs") || args.options.count("pulledge") ||
+                      args.options.count("pulls");
+    std::uint32_t scene = legacyRoom ? SCENE_ROOM : ballWork ? SCENE_BALLS : SCENE_WALLS;
+    if (args.options.count("scene")) {
+      const std::string& want = args.options.at("scene");
+      scene = want == "room" ? SCENE_ROOM : want == "walls" ? SCENE_WALLS : want == "balls" ? SCENE_BALLS : UINT32_MAX;
+      if (scene == UINT32_MAX) throw std::runtime_error("--opt scene= wants walls, balls or room");
+      if (scene != SCENE_ROOM && legacyRoom)
+        throw std::runtime_error("--opt scene=walls|balls doesn't mix with a stroke file, props=0, solo, balls=1 or seams=cut "
+                                 "(those are --opt scene=room)");
+      if (scene == SCENE_WALLS && ballWork)
+        throw std::runtime_error("the ink ball, the mixer and the pulls are in --opt scene=balls (or room)");
+    }
     // --opt inkball=n: the ink ball (see InkBall below) wants a finer sphere to bulge.
     std::uint32_t inkStirrers = args.options.count("inkball") ? std::stoul(args.options.at("inkball")) : 0;
     if (inkStirrers > INKBALL_MAX_STIRRERS) throw std::runtime_error("--opt inkball= wants 0..8 stirrers");
@@ -486,6 +651,8 @@ int main(int argc, char** argv) {
     if (seams == "cut" && args.options.count("inkbulge") && std::stof(args.options.at("inkbulge")) != 0.0f)
       throw std::runtime_error("--opt inkbulge= needs --opt seams=glued");
     std::uint32_t sphereSegments = bulge != 0.0f ? INKBALL_SPHERE_SEGMENTS : SPHERE_SEGMENTS;
+    if (args.options.count("ballsegments")) sphereSegments = std::stoul(args.options.at("ballsegments"));
+    if (sphereSegments < 4 || sphereSegments > 256) throw std::runtime_error("--opt ballsegments= wants 4..256");
     // --opt balls=1|2: a second ball beside the first (surface 7), to pull into the first and
     // trade ink with it (see Contact below). Two by default where the seams are glued and no
     // stroke file is loaded, so the reference scenes and evaluate.py (seams=cut) keep one.
@@ -528,6 +695,26 @@ int main(int argc, char** argv) {
       ball.centre /= static_cast<float>(ball.sculpt.rest.size());
       ballList.push_back(std::move(ball));
     }
+    // The scene's surfaces: the others' triangles are made degenerate in the CPU mesh (as solo
+    // does), so the crosshair never finds them, and the room pass skips them. fullIndices keeps
+    // them for N. After the balls' sculpts are made, which read their triangles.
+    const std::vector<std::uint32_t> fullIndices = roomData.mesh.indices;
+    std::vector<bool>                shown(roomData.surfaces.size(), true);
+    auto showScene = [&] {
+      roomData.mesh.indices = fullIndices;
+      for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
+        std::string name = roomData.surfaces[s].name;
+        bool        wall = name == "floor" || name == "back wall" || name == "left wall" || name == "curved wall";
+        shown[s]         = scene == SCENE_ROOM || (scene == SCENE_WALLS ? wall : isBallName(name));
+        if (!shown[s])
+          std::fill_n(roomData.mesh.indices.begin() + roomData.surfaces[s].firstIndex, roomData.surfaces[s].indexCount, 0u);
+      }
+    };
+    showScene();
+    // Floating, nothing holds a ball: it is free all round (Sculpt::freedom), and it bulges
+    // all round (room.vert).
+    if (scene != SCENE_ROOM)
+      for (Ball& b : ballList) b.sculpt.freedom.assign(b.sculpt.rest.size(), 1.0f);
     std::uint32_t sculptSurface = ballList.empty() ? UINT32_MAX : ballList[0].surface;  // the scripted pulls' ball
     glm::vec3     ballCentre    = ballList.empty() ? glm::vec3(0.0f) : ballList[0].centre;
     std::uint32_t pulls = args.options.count("pulls") ? std::stoul(args.options.at("pulls")) : 0;
@@ -615,8 +802,15 @@ int main(int argc, char** argv) {
     };
     // Solo: a view framed on the surface, about as far from it as the default view is from
     // the back wall's centre area, unless eye / look are given.
-    glm::vec3 eye  = vec3Option("eye", soloView ? soloView->eye : glm::vec3(0.0f, 1.6f, 3.5f));
-    glm::vec3 look = vec3Option("look", soloView ? soloView->look : glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
+    // Each scene's own view, which N returns to: the walls (and the room) from the open side,
+    // the balls from 1.5 m in front of the point between them.
+    glm::vec3 ballsMid(0.0f);
+    for (const Ball& b : ballList) ballsMid += b.centre / static_cast<float>(ballList.size());
+    FlyCamera sceneCams[3] = { FlyCamera::looking(glm::vec3(0.0f, 1.6f, 3.5f), glm::vec3(0.0f, 1.4f, -ROOM / 2.0f)),
+                               FlyCamera::looking(glm::vec3(0.0f, 1.6f, 3.5f), glm::vec3(0.0f, 1.4f, -ROOM / 2.0f)),
+                               FlyCamera::looking(ballsMid + glm::vec3(0.0f, 0.35f, 1.5f), ballsMid) };
+    glm::vec3 eye  = vec3Option("eye", soloView ? soloView->eye : sceneCams[scene].eye());
+    glm::vec3 look = vec3Option("look", soloView ? soloView->look : scene == SCENE_BALLS ? ballsMid : glm::vec3(0.0f, 1.4f, -ROOM / 2.0f));
     // --opt walkat=t: the scripted walk's pose at time t in [0, 1), e.g. for a reference image
     // of one of the walk's views.
     if (args.options.count("walkat")) {
@@ -628,6 +822,7 @@ int main(int argc, char** argv) {
     FlyCamera cam = FlyCamera::looking(eye, look);
 
     Params params{};
+    params.scene      = glm::vec4(static_cast<float>(scene), 0.0f, 0.0f, 0.0f);
     params.resolution = glm::vec2(width, height);
     params.time       = args.time;
     params.mode       = args.mode;
@@ -643,7 +838,7 @@ int main(int argc, char** argv) {
       // Solo: no occlusion by default, since the room it would come from isn't drawn.
       float ao       = args.options.count("ao") ? std::stof(args.options.at("ao")) : (soloView ? 0.0f : LOOK_AO);
       float vignette = args.options.count("vignette") ? std::stof(args.options.at("vignette")) : LOOK_VIGNETTE;
-      params.look    = glm::vec4(look == "studio" ? 1.0f : 0.0f, props ? 1.0f : 0.0f, ao, vignette);
+      params.look    = glm::vec4(look == "studio" ? 1.0f : 0.0f, props && scene == SCENE_ROOM ? 1.0f : 0.0f, ao, vignette);
       // --opt relief=mm: how far the lightest ink stands proud of the surface (0 turns it off).
       float relief   = args.options.count("relief") ? std::stof(args.options.at("relief")) : LOOK_RELIEF_MM;
       float gloss    = args.options.count("gloss") ? std::stof(args.options.at("gloss")) : LOOK_GLOSS;
@@ -783,6 +978,20 @@ int main(int argc, char** argv) {
       ink.made  = 0;
     }
 
+    // The ball mixer (BallMixer above): J in the window, --opt mixballs=1 starts a run at once.
+    BallMixer mixer{};
+    resetMixer(mixer);
+    mixer.settings.radius    = args.options.count("mixtine") ? std::stof(args.options.at("mixtine")) : MIX_TINE;
+    mixer.dropR              = args.options.count("mixdrop") ? std::stof(args.options.at("mixdrop")) : MIX_DROP;
+    if (!(mixer.settings.radius > 0.0f && mixer.dropR > 0.0f)) throw std::runtime_error("--opt mixtine= and mixdrop= must be > 0");
+    mixer.settings.segment   = INKBALL_SEGMENT;
+    mixer.settings.minStroke = MIN_STROKE;
+    if (args.options.count("mixballs") && args.options.at("mixballs") != "0") {
+      if (ballList.size() != 2) throw std::runtime_error("--opt mixballs=1 needs the two balls (--opt balls=2, seams glued)");
+      mixer.on     = true;
+      mixer.runEnd = MIX_RUN_S;
+    }
+
     if (strokes.size() > MAX_STROKES)
       throw std::runtime_error("more than " + std::to_string(MAX_STROKES) + " strokes");
     Buffer strokeBuffer = createBuffer(dev, sizeof(StrokeHeader) + MAX_STROKES * sizeof(Stroke),
@@ -899,6 +1108,18 @@ int main(int argc, char** argv) {
     // --opt bakecatchup=X: how far the budget may grow while a long direct window waits (1: never).
     float         bakeCatchup = args.options.count("bakecatchup") ? std::stof(args.options.at("bakecatchup")) : BAKE_CATCHUP;
     if (!(bakeCatchup >= 1.0f)) throw std::runtime_error("--opt bakecatchup= must be >= 1");
+    // While the stirrers or the mixer run, strokes come every frame for seconds on end, and a
+    // grown budget, which the cost model also underestimates there, makes the long frames:
+    // the catch-up is capped at --opt autocatchup= (mix run at 1080p: frame p99 26.8 -> 20.0 ms).
+    float autoCatchup = args.options.count("autocatchup") ? std::stof(args.options.at("autocatchup"))
+                                                          : std::min(AUTO_CATCHUP, bakeCatchup);
+    if (!(autoCatchup >= 1.0f)) throw std::runtime_error("--opt autocatchup= must be >= 1");
+    // Settling (walls and balls scenes): hybrid keeps the `recent` strokes direct so painting
+    // doesn't re-bake on every segment, but once nothing has changed for --opt settle= seconds
+    // they are baked too, and a still scene costs what the bake does. 0 turns it off; the room
+    // scene (the evaluation) keeps them direct, as measured.
+    float settleS = args.options.count("settle") ? std::stof(args.options.at("settle")) : (scene == SCENE_ROOM ? 0.0f : SETTLE_S);
+    if (!(settleS >= 0.0f)) throw std::runtime_error("--opt settle= must be >= 0");
     double        maxCatchup  = 1.0;  // the largest catch-up factor used
     // A tile's cost is predicted by its weight: TILE_BASE plus the strokes a texel there walks
     // (the mean list length of the stroke-grid cells under it). The bake time of frames that
@@ -985,7 +1206,7 @@ int main(int argc, char** argv) {
     // At start-up the bake is made whole at once.
     if (method == METHOD_BAKED) setBaked(static_cast<std::uint32_t>(strokes.size()));
     if (usesRecent())
-      setBaked(static_cast<std::uint32_t>(strokes.size()) - std::min<std::uint32_t>(recent, strokes.size()));
+      setBaked(static_cast<std::uint32_t>(strokes.size()) - (settleS > 0.0f ? 0u : std::min<std::uint32_t>(recent, strokes.size())));
 
     // Frames are submitted and waited for one at a time, so neither buffer is in use here.
     // Both are host-mapped: the writes below land straight in them.
@@ -1037,6 +1258,7 @@ int main(int argc, char** argv) {
     };
     // The grid and the buffer hold these live tails at indices strokes.size() and on.
     std::vector<Stroke> lastTails;
+    double              stillS = 0.0;  // seconds since the strokes or the live tails last changed (settle)
     // Everything again: every stroke, and the grid rebuilt (and compacted) from them. That
     // drops the live tails, so painting sends them again next frame.
     auto uploadStrokes = [&] {
@@ -1072,13 +1294,23 @@ int main(int argc, char** argv) {
     // so its curves can't be found by following chains back the way lastCurveStart does.
     std::vector<std::size_t> curveStarts;
     std::vector<Stroke>      contactDrops;  // ink drops the balls' touches lay (sculptFrame), committed with the paint
-    // `stirDt`: seconds the ink ball's stirrers advance this frame (0 holds them). Their
+    // The bake's ink at tray point `tray` of a surface, as a drop's ink (Stroke.h dropInk): the
+    // atlas is sRGB, so its bytes are the code. Strokes past the bake boundary aren't in it.
+    auto bakedInk = [&](std::uint32_t surface, glm::vec2 tray) {
+      const BakeRegion& r = atlasLayout.regions[surface];
+      glm::vec2 t = glm::vec2(r.origin) + (tray - r.trayMin) * atlasLayout.texelsPerMetre;
+      t           = glm::clamp(t, glm::vec2(r.origin), glm::vec2(r.origin + r.size) - 1.0f);
+      std::vector<std::uint8_t> rgba = readTexelBytes(dev, atlas, 0, static_cast<std::uint32_t>(t.x), static_cast<std::uint32_t>(t.y));
+      return dropInk(rgba[0], rgba[1], rgba[2]);
+    };
+    // `stirDt`: seconds the ink ball's stirrers (and the ball mixer) advance this frame (0 holds them). Their
     // strokes go in after the player's, and their tails after the player's tail.
     auto applyPaint = [&](BrushSample brush, double stirDt) {
       if (brush.hit && isPlain(brush.surface)) brush.hit = false;  // plain stone takes no paint
       crossSeam(painter, brush);
       PaintStep   step    = paint(painter, brush, paintSettings);
       PaintStep   stir    = stirInk(ink, stirDt);
+      PaintStep   mix     = mixBalls(mixer, stirDt, ballList, roomData.mesh, bakedInk);
       std::size_t before  = strokes.size();
       auto commit = [&](const std::vector<Stroke>& from) {
         for (const Stroke& s : from) {
@@ -1093,12 +1325,14 @@ int main(int argc, char** argv) {
       commit(step.committed);
       if (step.started) curveStarts.push_back(strokes.size());
       commit(stir.committed);
+      commit(mix.committed);
       commit(contactDrops);  // the balls' touches (sculptFrame)
       contactDrops.clear();
       bool changed = strokes.size() > before;
       if (changed) bakePolicy();
       std::vector<Stroke> tails = step.tails;
       tails.insert(tails.end(), stir.tails.begin(), stir.tails.end());
+      tails.insert(tails.end(), mix.tails.begin(), mix.tails.end());
       if (strokes.size() + tails.size() > MAX_STROKES) tails.clear();  // the tails need free slots too
       bool tailMoved = tails.size() != lastTails.size();
       for (std::size_t k = 0; !tailMoved && k < tails.size(); ++k)
@@ -1116,13 +1350,21 @@ int main(int argc, char** argv) {
         flushGrid();
       }
       lastTails = tails;
+      if (changed || tailMoved) stillS = 0.0;
       return step;
+    };
+    // Settling (settleS above): call once a frame, dt seconds on.
+    auto settleBake = [&](double dt) {
+      stillS += dt;
+      auto count = static_cast<std::uint32_t>(strokes.size());
+      if (settleS > 0.0f && stillS >= settleS && usesRecent() && lastTails.empty() && bakeTarget < count) aimBake(count);
     };
     // After strokes are taken away (undo, clear, the time-lapse), every curve, the player's
     // and the stirrers', ends; one still held starts again next frame.
     auto endCurves = [&] {
       painter.active = false;
       for (Painter& p : ink.stirrers) p.active = false;
+      for (Painter& p : mixer.tines) p.active = false;
     };
 
     // Sculpting by hand (Sculpt.h), shared by the window and the headless --opt pulledge=1:
@@ -1165,15 +1407,6 @@ int main(int argc, char** argv) {
     int                 touches      = 0;  // drop pairs laid
     float contactDropR = args.options.count("contactdrop") ? std::stof(args.options.at("contactdrop")) : CONTACT_DROP_R;
     if (!(contactDropR > 0.0f)) throw std::runtime_error("--opt contactdrop= must be > 0");
-    // The bake's ink at tray point `tray` of a surface, as a drop's ink (Stroke.h dropInk): the
-    // atlas is sRGB, so its bytes are the code. Strokes past the bake boundary aren't in it.
-    auto bakedInk = [&](std::uint32_t surface, glm::vec2 tray) {
-      const BakeRegion& r = atlasLayout.regions[surface];
-      glm::vec2 t = glm::vec2(r.origin) + (tray - r.trayMin) * atlasLayout.texelsPerMetre;
-      t           = glm::clamp(t, glm::vec2(r.origin), glm::vec2(r.origin + r.size) - 1.0f);
-      std::vector<std::uint8_t> rgba = readTexelBytes(dev, atlas, 0, static_cast<std::uint32_t>(t.x), static_cast<std::uint32_t>(t.y));
-      return dropInk(rgba[0], rgba[1], rgba[2]);
-    };
     // Ball k's arm touched ball `other` (contact c, from pushOut) while gripped: lays the pair
     // of drops, at the touch's start, then every CONTACT_EVERY seconds or when it slides
     // further than a drop's radius.
@@ -1502,7 +1735,8 @@ int main(int argc, char** argv) {
         // `recent` further strokes, up to bakeCatchup x.
         double catchup = 1.0;
         if (recent > 0 && strokes.size() > baked + 4 * recent)
-          catchup = std::min<double>(bakeCatchup, 1.0 + double(strokes.size() - baked - 4 * recent) / recent);
+          catchup = std::min<double>(ink.on || mixer.on ? autoCatchup : bakeCatchup,
+                                     1.0 + double(strokes.size() - baked - 4 * recent) / recent);
         catchup     = std::max(catchup, 1.0);
         maxCatchup  = std::max(maxCatchup, catchup);
         std::size_t upTo   = batch.tiles.size();
@@ -1599,8 +1833,13 @@ int main(int argc, char** argv) {
 
       beginPass(cmd, taa ? scenePass : pass);
       t = beginTimed(cmd, timer, "room");
+      if (live.scene.x == static_cast<float>(SCENE_BALLS) && !taa) {
+        bindProgram(cmd, backdropProg, descs.set);
+        drawFullscreen(cmd);
+      }
       bindProgram(cmd, taa ? roomTaaProg : roomProg, descs.set);
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
+        if (!shown[s]) continue;
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(s), &s);
         drawMeshRange(cmd, room, roomData.surfaces[s].firstIndex, roomData.surfaces[s].indexCount);
@@ -1841,8 +2080,8 @@ int main(int argc, char** argv) {
         applyPaint(brush, INKBALL_STEP_S);
         update = watch.ms();
         updateMs.push_back(update);
-      } else if (ink.on) {
-        // The ink ball alone: the stirrers advance a 60th of a second a frame.
+      } else if (ink.on || mixer.on) {
+        // The ink ball or the ball mixer alone: they advance a 60th of a second a frame.
         Stopwatch watch;
         applyPaint(BrushSample{}, INKBALL_STEP_S);
         update = watch.ms();
@@ -1853,6 +2092,7 @@ int main(int argc, char** argv) {
         maxDirect = std::max<std::size_t>(maxDirect, strokes.size() - baked);
         commitFrame.resize(strokes.size(), static_cast<int>(i));
       }
+      settleBake(INKBALL_STEP_S);
       timePass(dev, 0, 1, [&](VkCommandBuffer cmd) { record(cmd, params); }, 1);
       readPassTimer(dev, timer);
       for (; latNext < std::min<std::size_t>(baked, commitFrame.size()); ++latNext)
@@ -1863,6 +2103,9 @@ int main(int argc, char** argv) {
         csv << ',' << update << ',' << strokes.size() << ',' << baked << ',' << strokes.size() - baked << '\n';
       }
     }
+    if (args.options.count("mixballs") && args.options.at("mixballs") != "0")
+      std::cout << label("mix") << std::fixed << std::setprecision(1) << mixer.t << " s of mixing, " << mixer.made
+                << " segments, " << mixer.drops << " drops carried over, " << strokes.size() << " strokes in all" << std::endl;
     // After the timed frames: the painted result, what the accum cache or TAA has converged
     // to, or the walk's end pose.
     if (walk) {
@@ -1901,7 +2144,9 @@ int main(int argc, char** argv) {
       params.eye  = glm::vec4(cam.eye(), 1.0f);
       params.view = cam.view();
     }
-    if (walk || paintBench || timelapse || pullEdge != 0.0f || method == METHOD_ACCUM || taa) rgba = renderOnce(dev, target, uniform, params, record);
+    bool mixRan = args.options.count("mixballs") && args.options.at("mixballs") != "0";
+    if (walk || paintBench || timelapse || pullEdge != 0.0f || mixRan || method == METHOD_ACCUM || taa)
+      rgba = renderOnce(dev, target, uniform, params, record);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
@@ -1997,7 +2242,7 @@ int main(int argc, char** argv) {
       FrameHooks hooks{};
       hooks.record    = record;
       hooks.shaders   = { "room.vert", "room.frag", "room_taa.frag", "crosshair.frag", "bake.vert", "bake.frag",
-                          "taa.frag", "present.frag" };
+                          "taa.frag", "present.frag", "backdrop.frag" };
       hooks.savePath  = std::string(REPORT_DIR) + "/room.png";
       hooks.fly       = &cam;
       hooks.extraKeys = "mode 0 marble, 1 tray uv, 2 pixel footprint, 3 normals\n"
@@ -2010,13 +2255,16 @@ int main(int argc, char** argv) {
                         "T replays the room's strokes from the bare ground (a time-lapse)\n"
                         "paint across the ball and off its edge: the curve pulls the ball out after it;\n"
                         "right-drag the ball: pulls it without painting (walk or scroll to pull further / push in),\n"
-                        "hold X: the ball eases back to round";
+                        "hold X: the ball eases back to round\n"
+                        "J: a comb spins over both balls and mixes their paints (J again stops it)\n"
+                        "N: swaps the walls and the two floating balls (each keeps its strokes and its view)";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, roomTaaProg);
         reloadProgram(dev, taaProg);
         reloadProgram(dev, presentProg);
         reloadProgram(dev, crossProg);
+        reloadProgram(dev, backdropProg);
         reloadProgram(dev, bakeProg);
         reloadProgram(dev, stageProg);
         // The marbling code may have changed: bake everything again, and drop a batch staged
@@ -2092,6 +2340,28 @@ int main(int argc, char** argv) {
           paintSettings.radius = std::clamp(paintSettings.radius * step, BRUSH_MIN, BRUSH_MAX);
           std::cout << label("brush") << std::setprecision(1) << paintSettings.radius * 100.0f << " cm radius"
                     << std::endl;
+        } else if (key == GLFW_KEY_N) {
+          // N: the walls scene and the balls scene swap; the room scene (everything, from
+          // --opt scene=room or its old setups) goes to the balls. The strokes and the bake stay;
+          // a curve in progress ends; each scene keeps its own view; ink and mixing stop.
+          std::uint32_t next = scene == SCENE_BALLS ? SCENE_WALLS : SCENE_BALLS;
+          sceneCams[scene] = cam;
+          scene            = next;
+          cam              = sceneCams[scene];
+          showScene();
+          std::memcpy(room.indices.mapped, roomData.mesh.indices.data(), roomData.mesh.indices.size() * sizeof(std::uint32_t));
+          if (scene != SCENE_ROOM)
+            for (Ball& b : ballList) b.sculpt.freedom.assign(b.sculpt.rest.size(), 1.0f);
+          params.scene  = glm::vec4(static_cast<float>(scene), 0.0f, 0.0f, 0.0f);
+          params.look.y = 0.0f;
+          endCurves();
+          if (scene == SCENE_WALLS) {
+            ink.on   = false;
+            mixer.on = false;
+          }
+          std::cout << label("scene") << (scene == SCENE_BALLS ? "the two balls" : "the walls") << " (N swaps)" << std::endl;
+        } else if (scene == SCENE_WALLS && (key == GLFW_KEY_I || key == GLFW_KEY_J)) {
+          std::cout << label(key == GLFW_KEY_I ? "ink ball" : "mix") << "the balls are in the other scene: press N" << std::endl;
         } else if (key == GLFW_KEY_I) {
           // I: the ink ball stirs itself, or stops. A run stops by itself after inkballmax segments.
           if (ink.surface == UINT32_MAX) {
@@ -2104,6 +2374,21 @@ int main(int argc, char** argv) {
             ink.made = 0;
             std::cout << label("ink ball") << ink.count << " stirrers, up to " << ink.limit << " segments"
                       << (params.inkball.x != 0.0f ? ", bulging" : " (round: --opt inkbulge=0 or seams=cut)") << std::endl;
+          }
+        } else if (key == GLFW_KEY_J) {
+          // J: the ball mixer starts a run over both balls, or stops.
+          if (ballList.size() != 2) {
+            std::cout << label("mix") << "needs the two balls (--opt balls=2, seams glued)" << std::endl;
+          } else if (mixer.on) {
+            mixer.on = false;
+            std::cout << label("mix") << "stopped: " << mixer.made << " segments, " << mixer.drops << " drops carried over"
+                      << std::endl;
+          } else {
+            mixer.on     = true;
+            mixer.runEnd = mixer.t + MIX_RUN_S;
+            mixer.made   = 0;
+            mixer.drops  = 0;
+            std::cout << label("mix") << "a comb spins over both balls for " << MIX_RUN_S << " s (J stops it)" << std::endl;
           }
         } else if (key == GLFW_KEY_F5) {
           std::string path = std::string(REPORT_DIR) + "/strokes.txt";
@@ -2165,7 +2450,12 @@ int main(int argc, char** argv) {
           frameS     = 0.0;
         }
         bool      stirring = ink.on;
+        bool      mixing   = mixer.on;
         PaintStep step     = applyPaint(brush, frameS);
+        settleBake(frameS);
+        if (mixing && !mixer.on)
+          std::cout << label("mix") << "run done: " << mixer.made << " segments, " << mixer.drops << " drops carried over, "
+                    << strokes.size() << " strokes in all (J mixes again)" << std::endl;
         if (stirring && !ink.on)
           std::cout << label("ink ball") << "run done: " << ink.made << " segments, " << strokes.size()
                     << " strokes in all (I stirs again)" << std::endl;
@@ -2218,6 +2508,7 @@ int main(int argc, char** argv) {
     destroyPassTimer(dev, timer);
     destroyMesh(dev, room);
     destroyProgram(dev, crossProg);
+    destroyProgram(dev, backdropProg);
     destroyProgram(dev, roomProg);
     vkDestroyPipelineLayout(dev.device, layout, nullptr);
     destroyDescriptors(dev, descs);

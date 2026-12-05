@@ -20,6 +20,7 @@ layout(set = 0, binding = 0) uniform Params {
   vec4  look;          // mode 0 shading: x studio look on, y props in the room (AO), z AO strength, w vignette
   vec4  look2;         // studio look: x raised-ink height, metres per unit of ink luminance, y gloss, z the shaped balls' surface ids as a mask (bit s: surface s), w balls in the room
   vec4  inkball;       // the spheres: x ink-ball bulge, metres per unit of ink luminance (0 off), y their surface ids as a mask (bit s: surface s), z a cube face's edge on the tray (0: seams cut), w segments a face
+  vec4  scene;         // x the scene: 0 the room, 1 the walls, 2 the balls (floating, in a dark void; --opt scene=)
 } u;
 
 layout(set = 0, binding = 1) uniform sampler2D tex0;

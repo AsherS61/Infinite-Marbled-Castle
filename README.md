@@ -29,6 +29,8 @@ make imc ARGS="--headless --save report/room.png"
 
 On Windows: `make.bat imc [args]`.
 
+**Scenes.** `./build/imc` opens the **walls**: the floor and the three marbled walls. N swaps to the **balls**: the two ink balls floating in a dark studio void, with no pedestal, so they bulge and sculpt all round. Each scene keeps its strokes and its own view. `--opt scene=walls|balls|room` picks one at start-up. The **room**, everything together with the balls on pedestals, is the scene the evaluation was measured in. It is the default wherever its old setups are asked for (a stroke file, `props=0`, `solo`, `balls=1`, `seams=cut`), so `evaluate.py` and those numbers reproduce. Without one of those, add `--opt scene=room` to reproduce an earlier room-wide number. The ink ball, the mixer and the pulls (`inkball=`, `mixballs=`, `pulledge=`, `pulls=`) start in the balls.
+
 Validation: Debug builds turn on `VK_LAYER_KHRONOS_validation`. For synchronization validation as well, run with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`.
 
 Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMake downloads the two stb headers into `external/stb` at a pinned commit and checks their SHA-256. Debug builds need `VK_LAYER_KHRONOS_validation`. Arch: `vulkan-validation-layers`.
@@ -50,6 +52,9 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt taa=1` | screen-space TAA over any method (the "1 sample + TAA" baseline is `--knob 1 --opt method=direct --opt taa=1`) |
 | `--opt taaalpha=a` / `taaclamp=0` | TAA: the new frame's weight (default 0.1) / turn off the 3 x 3 neighbourhood clamp |
 | `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
+| `--opt ballsegments=n` | the balls' mesh: segments across a cube face (default 32 where they bulge, 16 round; 64 was the default until 2026-12-05 and tripled a mix run's room pass with its tiny triangles). The bulge's footprint is 4.9 cm whatever n |
+| `--opt autocatchup=X` | the most the bake budget grows by while the stirrers or the mixer run (default 1.5, at most `bakecatchup`) |
+| `--opt settle=s` | walls and balls scenes: once the strokes have been still for s seconds, the `recent` ones are baked too (default 0.5; 0 off; always off in the room scene, as the evaluation measured). Two idle balls at 1080p: room pass 3.6 → 1.3 ms |
 | `--opt bakeres=t` | bake texels per metre (default 256) |
 | `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
 | `--opt bakems=X` | bake budget: ms of bake pass a frame when the bake boundary moves forward (default 4; 0 bakes every tile in one frame) |
@@ -80,6 +85,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt pulledge=m` | the left-button pull, scripted: the crosshair starts on the ball's centre and sweeps sideways m metres over the timed frames with the button held (let go on the last), so it paints across the ball, runs off its edge and pulls it out. `--save` then looks back at the ball. A negative m sweeps the other way, towards the second ball, so with `--opt eye=-2.2,1.5,1.3` (square in front of the pair) the arm presses on it and they trade ink |
 | `--opt balls=1\|2` | a second ball on its own pedestal ("sphere2", surface 7), 20 cm from the first (default 2 in the room with glued seams, 1 with a stroke file or `seams=cut`). Pull an arm from one into the other and each touch drops the other's ink on both (see Two balls) |
 | `--opt contactdrop=m` | the radius of the ink drops a touch lays (default 0.06) |
+| `--opt mixballs=1` / `mixtine=m` / `mixdrop=m` | the ball mixer (J): start a run at once (the timed frames advance it; `frames=960` is a whole run), the picture taken after it / the comb's tine radius (default 0.08) / the radius of the drops its tines carry over (default 0.05). Needs the two balls |
 | `--opt neck=m` | the neck between the two balls: the widest gap it closes, in metres (default 0.10, at most 0.12; 0 turns it off) |
 | `--opt afterframes=n` / `endeye=x,y,z` / `endlook=x,y,z` | with `pulledge`: n more 60ths of a second with the button up before the picture (so the tension and the neck settle), and where the picture is taken from and looks at |
 | `--opt sculptstretch=k` / `tension=r` | sculpting: how far a triangle may stretch, in times its rest size (default 6) / surface tension, the share of the way each vertex's offset from round moves to its neighbours' mean every 60th of a second (default 0.1; 0 turns it off) |
@@ -93,6 +99,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt solo=s` | one surface alone: `floor`, `back`, `left`, `curved`, `sphere`, `pedestal` or `pillar`. The others aren't drawn or picked, only that surface's strokes are kept, and the camera frames it (unless `eye`/`look`/`walkat` are given). For the topology ablation |
 | `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
 | `--opt paintspeed=m` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) |
+| `--opt scene=walls\|balls\|room` | the scene (see Scenes above). Default: room with a stroke file, `props=0`, `solo`, `balls=1` or `seams=cut`; balls with `inkball`, `mixballs`, `pulledge` or `pulls`; else walls. walls and balls refuse the room's old setups, and walls refuses the ball options |
 | `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room, for earlier measurements) |
 | `--size WxH` | render size, e.g. `1920x1080` (default 1280x720) |
 | `--opt binning=0` | walk every stroke instead of the stroke grid (a reference: renders are bit-identical) |
@@ -114,6 +121,8 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | I | ink ball: the sphere stirs itself, or stops; a run stops by itself after `inkballmax` segments. The ball bulges with or without stirring (`--opt inkbulge=0` for a round one) |
 | Right button held on a ball | sculpt without painting: the gripped point follows the crosshair at the distance it was gripped from, so turning, walking and the wheel pull the ball out into arms or push it in (see Sculpting the ball). The grab radius is the brush's ([ / ], at least 6 cm) |
 | X held | the ball eases back to round (time constant 0.4 s); let go to keep it part way |
+| N | swap the walls and the two floating balls (each scene keeps its strokes and its own view; the ink ball and the mixer stop in the walls) |
+| J | mix the two balls: a comb spins over both for 16 s and carries their paints from one to the other (see Mixing the two balls); J again stops it |
 | Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: drag in progress (orange), recorded strokes (blue); the brush ring is always on in the window |
@@ -272,7 +281,15 @@ The ball can be pulled into shape: arms, horns, dents, in any direction (`src/ut
   - **Trading ink:** while a gripped arm presses on the other ball, each touch lays an ink drop (radius 6 cm, `contactdrop`) on both balls where they touch: on this one in the other's ink, on the other in this one's. That's at the touch's start, then every 0.25 s or whenever it slides further than a drop's radius. The ink is the bake's colour at that point (one texel read back from the atlas), so strokes past the bake boundary aren't in it yet.
   - **The drop brush:** a drop is a new Mixwell brush (`BRUSH_DROP`, `strokes.glsl`). Ink of radius R lands at a point and pushes the ink already there outwards: a point at distance r outside it came from sqrt(r² − R² w(r)), with w fading from 1 at R to 0 at 3R, so area is kept near the drop and nothing moves beyond 3R. A point inside it is the drop's ink, whatever was there before. So repeated touches nest in sharp rings, and painting or stirring afterwards drags the two balls' inks into each other like any marbling. The ink rides in the stroke's `extra` as sRGB bytes. Drops work on every surface, in every method, in the bake, across glued seams and in the Python reference (GPU vs Python on the back wall, matched 4 spp: 50.5 dB).
   - **Not modelled:** the ink bulge is drawn on the GPU only, so the collision is against the shape without it: bulged ink can look a few cm into the other ball, or short of it (except at the neck, where the bulge is calmed).
-  - **Cost:** while the balls are joined, the CPU frame update is about 9.3 ms median (720p headless, Release), every frame. That's both balls' contact lookups (about 2 ms, in a grid of 4 cm cells, each cell knowing how far the nearest vertex is so far ones are skipped), the grids' rebuilds (2 ms), normals (1.6 ms), tension (1.5 ms) and the neck (1 ms). While pressing, the median is about 1.1 ms, with spikes to 22–29 ms on frames that meet the limit.
+  - **Cost:** while the balls are joined, the CPU frame update is about 1.6 ms median (32-segment balls; it was 9.3 ms at 64 segments, 720p headless, Release), every frame. At 64 segments that was both balls' contact lookups (about 2 ms, in a grid of 4 cm cells, each cell knowing how far the nearest vertex is so far ones are skipped), the grids' rebuilds (2 ms), normals (1.6 ms), tension (1.5 ms) and the neck (1 ms). While pressing, the median is about 1.1 ms, with spikes to 22–29 ms on frames that meet the limit.
+- **Mixing the two balls (J, `--opt mixballs=1`):** a comb held above both balls, its tines pointing down, spins about the vertical line midway between them, one turn every 8 s, while it slides 12 cm in and out along its arms, so each turn takes a new path. It has two arms of five tines, 20 cm apart, from 20 cm to 1 m out.
+  - **Where it paints:** each tine paints where it comes down on a ball. On a round ball that's its sphere; on a sculpted one, a ray down its mesh (brute force over its triangles, so a pulled ball costs more). It paints through the same painter as the ink ball's stirrers, so its strokes are ordinary chained segments with live tails, and they cross glued seams.
+  - **Carrying paint:** leaving a ball, a tine takes up the ink where it was (one texel of the bake read back, as the touch drops are). Going into the other ball, it lays a 5 cm drop of that ink and drags it in. So pink streaks run through the yellow ball and yellow and navy through the pink one.
+  - **A run:** 16 s, two turns, about 720 segments and 38 carried drops at the defaults. J starts one and J again stops it early.
+  - **Tine size:** the tines are 8 cm. At 4 cm they barely mark the room-scale design.
+  - **Cost:** at 1080p a run's GPU frame is 10.0 ms median and 20.6 ms p99: the room pass 6.7 / 12.2 ms (the strokes not yet baked, drawn direct) and the bake 4.1 / 11.5 ms (its catch-up capped at 1.5x, `autocatchup`). See docs/LOG.md, 2026-12-05.
+  - **Unchanged without it:** with no run, everything renders byte-identical to before.
+  - **Try it:** `./build/imc` and press J, or headless `./build/imc --headless --opt mixballs=1 --opt frames=960 --opt eye=-2.2,3.2,0.6 --opt look=-2.2,1.3,-1.2 --save report/mixed.png`.
 - **Try the two balls:** `./build/imc --headless --opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9 --opt afterframes=600 --opt endeye=-2.2,2.5,0.3 --opt endlook=-2.2,1.4,-1.2 --save report/fused.png`.
 - **Try it:** `./build/imc` and paint across the ball and off its edge, or headless `./build/imc --headless --opt eye=-1.6,1.5,0.8 --opt pulledge=1.4 --opt frames=120 --opt brushr=0.12 --save report/pulledge.png`, or `./build/imc --headless --opt pulls=4 --opt sculptr=0.18 --opt pulllen=0.45 --opt eye=-3.2,1.9,0.3 --opt look=-1.6,1.4,-1.2 --save report/sculpt.png`.
 

@@ -23,6 +23,17 @@ const uint  LK_BALL_ID    = 4u;                     // the balls' surface ids in
 const uint  LK_BALL2_ID   = 7u;
 
 float lkRoomDistance(vec3 p) {
+  // The balls scene (u.scene.x = 2): the two balls float in a void, so only they occlude.
+  if (u.scene.x > 1.5) {
+    float d = 1e9;
+    for (int k = 0; k < 2; ++k) {
+      vec3 at = k == 0 ? vec3(0.0) : vec3(LK_BALL2, 0.0, 0.0);
+      uint id = k == 0 ? LK_BALL_ID : LK_BALL2_ID;
+      if (!(drawSurface() == id && ((uint(u.look2.z + 0.5) >> id) & 1u) != 0u))
+        d = min(d, length(p - LK_SPHERE - at) - LK_SPHERE_R);
+    }
+    return d;
+  }
   float d = p.y;                                  // floor
   d = min(d, p.z + 0.5 * LK_ROOM);                // back wall
   d = min(d, p.x + 0.5 * LK_ROOM);                // left wall

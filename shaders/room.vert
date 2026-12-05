@@ -36,8 +36,11 @@ layout(location = 2) out vec2 outUV;
 // Through the glued seams (cube_seams.glsl) the ink runs on over them like anywhere else. The
 // height fades to zero only on the low part of the ball that sits in the pedestal.
 const float INK_LUMA_MEAN = 0.15;  // about the night palette's mean (mixwell_paint.glsl): mostly midnight, a quarter gold
-const float INK_BLUR      = 4.0;   // the height's footprint, in vertex spacings
 const float INK_LUMA_CAP  = 0.5;   // about the gold ink's luminance
+// The footprint is INK_BLUR spacings of a 64-segment face (4.9 cm) whatever the mesh
+// (--opt ballsegments=, default 32), so a coarser ball keeps the same bulge.
+const float INK_BLUR      = 4.0;
+const float INK_BLUR_CUTS = 64.0;
 
 // Ink luminance at tray point uv, the bake read over a footprint `blur` metres wide.
 float inkLuma(vec2 uv, float blur) {
@@ -57,9 +60,9 @@ float inkLumaAt(vec3 d, vec3 t, vec3 b, float x, float y, float r, float blur) {
 // bake is blurred by its mips, but the recent strokes (a stirrer's fresh trail) are undone
 // exactly at a point, so their sharp edges would step from vertex to vertex as a ridge; five
 // taps across the footprint soften those too, and the four outer ones give the slope.
-vec3 inkHeight(vec3 d, vec3 t, vec3 b, float spacing) {
+vec3 inkHeight(vec3 d, vec3 t, vec3 b) {
   float r    = csSide() * 2.0 / CS_PI;
-  float blur = INK_BLUR * spacing;
+  float blur = INK_BLUR * (csSide() / INK_BLUR_CUTS);
   float c    = inkLumaAt(d, t, b, 0.0, 0.0, r, blur);
   float xp   = inkLumaAt(d, t, b, blur, 0.0, r, blur);
   float xm   = inkLumaAt(d, t, b, -blur, 0.0, r, blur);
@@ -73,7 +76,6 @@ void main() {
   vec3 pos    = inPos;
   vec3 normal = inNormal;
   if (u.inkball.x != 0.0 && ((uint(u.inkball.y) >> drawSurface()) & 1u) != 0u) {
-    float spacing = u.inkball.z / u.inkball.w;
     vec3  n       = normalize(inNormal);
     vec3  t       = normalize(inTangent.xyz - n * dot(n, inTangent.xyz));  // along u
     vec3  b       = -cross(n, t);                                          // along v (down the face)
@@ -91,10 +93,11 @@ void main() {
     vec3  bc      = cross(d, tc);
     // Faded by where the vertex is on the round ball (the ball is only turned about y, so its
     // own frame's y is the world's), not by its normal, which a sculpted ball (Sculpt.h) turns.
-    float foot    = smoothstep(-0.75, -0.45, d.y);
+    // Floating (the balls scene), nothing holds it: the whole ball bulges.
+    float foot    = u.scene.x > 1.5 ? 1.0 : smoothstep(-0.75, -0.45, d.y);
     // inTangent.w: the share of the bulge the vertex takes (1; less in the neck between two
     // balls, Sculpt.h updateNeck, where the two bulges would part the join).
-    vec3  h       = foot * clamp(inTangent.w, 0.0, 1.0) * inkHeight(d, tc, bc, spacing);  // height, slope along tc, bc
+    vec3  h       = foot * clamp(inTangent.w, 0.0, 1.0) * inkHeight(d, tc, bc);  // height, slope along tc, bc
     pos    += n * h.x;
     // A height field's normal: tilted against the slope along tc and bc, then turned from the
     // sphere's frame to the world's through the vertex's own (d, tl, bl) -> (n, t, b).

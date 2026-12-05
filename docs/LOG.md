@@ -13,6 +13,224 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-05: the balls' mesh, and the bake's catch-up while mixing (uncommitted)
+
+**The cost of a mix run's room pass.** After settling, a mix run at 1080p was still 13.7 / 32.9 ms frame (median / p99), with the room pass 9.9 / 15.6 ms, and 2.6 ms with `inkbulge=0`.
+
+**1. A bulge height cache: built, measured, removed.** The guess was the bulge's five traces per vertex. I built `--opt bulgecache=N` (`ink_height.frag`):
+- **How:** the ink luminance was computed once a frame on a corner-aligned cube map of each ball's directions (33 x 33 a face, R32F, edge samples shared between faces so the seams stay crack-free), and each vertex read it bilinearly.
+- **Result:** the mix room pass went 8.9 → 8.4 ms and the idle room pass 1.36 → 1.30 ms. It looked the same (2.2% of pixels moved by more than 16/255, no cracks).
+- **Removed:** at the final 32-segment mesh it was a wash: mix room pass 5.4 vs 5.0 ms median, 9.0 vs 10.2 ms p99, and the ink ball 1.48 vs 1.69 ms. It wasn't worth a pass, a texture and two shaders.
+
+**2. The mesh: the cause.** `inkbulge=0` also drops the balls from 64 to 16 segments a face.
+
+| Mix run, 1080p | Room pass (ms) |
+| :- | :- |
+| `inkbulge=0.0001` (64 segments, no visible bulge) | 7.3 / 11.1 |
+| `inkbulge=0` (16 segments) | 2.6 / 4.9 |
+
+So it's the mesh, not the bulge. At 64 segments a ball's triangles are a few pixels each, and `room.frag` runs in 2x2 quads. While many strokes are direct it is expensive, and partly covered quads pay for helper pixels.
+
+New `--opt ballsegments=n`, room pass in a mix run (ms):
+
+| Segments | 64 | 48 | 32 | 24 | 16 |
+| :- | :- | :- | :- | :- | :- |
+| Room pass, median | 8.4 | 7.2 | 4.85 | 3.3 | 2.6 |
+
+- **Footprint:** the bulge's footprint was 4 vertex spacings, so coarser meshes also blurred it. It is now fixed at 4 spacings of a 64-segment face (4.9 cm, `INK_BLUR_CUTS`).
+- **Look:** with that, 32 keeps the 64-segment relief in close-ups. 24 shows facets on the silhouette.
+- **Default:** 32 segments for bulging balls (`INKBALL_SPHERE_SEGMENTS`).
+- **Sculpting:** on the CPU it got cheaper too: a scripted pull's update median 2.4 → 0.6 ms, and joined balls after letting go 9.6 → 1.6 ms. The arms and neck still look right.
+
+**3. The bake's spikes while mixing.** The per-frame CSV and a temporary debug print showed:
+- 40 bake frames over 8 ms, none with unbudgeted dirty tiles;
+- the catch-up had raised the budget 1.25–2.25x, to a predicted 5–9 ms;
+- the cost model then underestimated by 1.4–1.8x, so those frames took 8–13 ms.
+
+Mix runs, ms, median / p99:
+
+| Setting | Frame | Room pass | Bake |
+| :- | :- | :- | :- |
+| as was (`bakecatchup` 4) | 9.4 / 26.8 | 5.9 / 10.4 | 4.0 / 17.0 |
+| `bakecatchup=1.5` | 9.9 / 20.0 | 6.8 / 12.1 | 4.0 / 11.1 |
+| `bakecatchup=1` | 12.4 / 20.6 | 9.2 / 16.3 | 3.1 / 8.4 |
+| `bakems=3` | 10.1 / 26.0 | 6.8 / 11.6 | 3.3 / 16.4 |
+
+A cap of 1.5x is the trade-off. Changing `bakecatchup` everywhere would change the evaluation's painting numbers, so the new `--opt autocatchup=` (default 1.5) applies only while the stirrers or the mixer run.
+- **Mix run:** frame p99 27.8 → 20.6 ms (with `autocatchup=4` vs the default).
+- **Ink ball:** 30 s run unchanged (frame p99 8.7 vs 9.3 ms; its catch-up rarely engages).
+
+**Results at 1080p, before today → now (ms, median / p99):**
+
+| Run | Before | Now |
+| :- | :- | :- |
+| walls walk, frame | 0.89 / 1.19 | 0.90 / 1.21 |
+| balls idle, room pass | 3.57 / 3.95 | **0.84 / 0.98** |
+| mix run, frame | 13.7 / 32.9 | **10.0 / 20.6** |
+| mix run, room pass | 9.9 / 15.6 | 6.7 / 12.2 |
+| mix run, bake | 4.4 / 17.3 | 4.1 / 11.5 |
+| joined balls, CPU update (median) | 9.6 | **1.6** |
+
+- **Unchanged otherwise:** the eight-scenario proof with `--opt scene=room --opt ballsegments=64` is byte-identical to the base, so the only change to the default look is the coarser mesh.
+- **Validation:** the debug build gives no messages while mixing or while pulling the balls together.
+
+```
+./build/imc --headless --opt mixballs=1 --opt frames=960 --size 1920x1080 --save x.png
+./build/imc --headless --opt mixballs=1 --opt frames=960 --size 1920x1080 --opt ballsegments=64 --opt autocatchup=4 --save x.png   # as before
+./build/imc --headless --opt mixballs=1 --opt frames=960 --opt csv=mix.csv --save x.png   # per-frame passes
+```
+
+**Open.**
+- **Spikes:** the bake's cost model underestimates on mixing frames by up to 1.8x. Spikes remain to 11.5 ms p99.
+- **Long runs:** the bake still traces every stroke behind a tile, so long runs get slower. Folding a ball's history into its bake every K strokes is the fix, not built.
+
+---
+
+## 2026-12-05: profiling the two scenes, and settling the bake (uncommitted)
+
+**Why.** The user asked what could be optimized now, so I profiled the two scenes at 1080p, headless, Release, GPU ms (median / p99):
+
+| Run | Frame | Room pass | Bake |
+| :- | :- | :- | :- |
+| walls, scripted walk (`walk=1 frames=600`) | 0.89 / 1.19 | 0.86 / 1.10 | none |
+| balls, idle (`scene=balls frames=300`) | 3.64 / 4.04 | 3.57 / 3.95 | none |
+| balls, 16 s mix run (`mixballs=1 frames=960`) | 13.7 / 32.9 | 9.9 / 15.6 | 4.4 / 17.3 |
+| balls, ink ball 15 s (`inkball=4 frames=900`) | 2.3 / 9.7 | 2.2 / 3.8 | 3.1 / 7.1 |
+
+**Why two idle balls cost 4x all the walls.** Room pass of the idle balls, one thing off at a time (1080p, ms, median / p99):
+
+| Run | Room pass |
+| :- | :- |
+| as is | 3.57 / 4.00 |
+| `method=baked` | **0.58 / 0.70** |
+| `inkbulge=0` | 1.20 / 1.23 |
+| `relief=0` | 3.56 / 3.97 |
+| `shading=plain` | 3.45 / 3.81 |
+| `ao=0` | 3.58 / 3.93 |
+| baked + no bulge + plain | 0.17 / 0.20 |
+
+The cost is hybrid's 8 direct strokes, the last of the design, which are on the balls. The bulge traces them at every vertex, five taps each (`room.vert`), across the glued seams. The pixels trace them too.
+
+**Change: settling.** `--opt settle=s` (default 0.5 s in the walls and balls scenes, off in the room). Once the strokes and live tails have been still for s seconds, hybrid (and select and accum) bake the `recent` strokes too (`settleBake`, called once a frame in both loops). At start-up the whole bake is made at once.
+- Painting again keeps the next `recent` strokes direct, as before.
+- The room scene, and so `evaluate.py`, still keeps them direct, as measured.
+
+**Results (1080p, ms, median / p99).**
+
+| Run | Before | Settled |
+| :- | :- | :- |
+| balls idle, room pass | 3.60 / 3.98 | **1.34 / 1.61** |
+| walls walk, room pass | 0.86 / 1.10 | 0.85 / 1.10 |
+
+- **Image:** the settled balls differ from before in 8,626 of 2.07 M pixels, a hairline along ink edges (the bake's texels instead of the exact trace). Side by side they look the same.
+- **Unchanged in the room:** the eight-scenario proof with `--opt scene=room` is byte-identical.
+- **Validation:** the debug build gives no messages.
+
+**Tried and dropped: capping the catch-up while the stirrers or the mixer run.** Mix run, ms, median / p99:
+
+| Cap | Room pass | Bake | Frame |
+| :- | :- | :- | :- |
+| 4 (as is) | 9.9 / 15.2 | 4.1 / 15.4 | 13.5 / 29.5 |
+| 2 | 9.1 / 16.3 | 4.4 / 15.3 | 12.9 / 29.9 |
+| 1 | 15.6 / 25.9 | 3.1 / 7.9 | 19.0 / 29.3 |
+
+The bake's spikes aren't the catch-up, and a slower bake leaves more strokes direct, which the room pass then pays for. Removed.
+
+**Found: in a mix run, the room pass is the bulge.** With `inkbulge=0` a mix run's room pass is 2.6 / 4.8 ms instead of 9.9 / 15.2. That's every ball vertex tracing its five taps through the strokes not yet baked and the ten live tails, every frame.
+
+**Next:** a per-ball height cache. Heights would be computed once per frame on a coarse cube map (the bulge is blurred over 4 vertex spacings anyway), and each vertex would read it, instead of 5 traces per vertex.
+
+```
+./build/imc --headless --opt scene=balls --opt frames=300 --size 1920x1080 --save x.png
+./build/imc --headless --opt scene=balls --opt frames=300 --opt settle=0 --size 1920x1080 --save x.png   # as before
+./build/imc --headless --opt mixballs=1 --opt frames=960 --opt inkbulge=0 --size 1920x1080 --save x.png
+```
+
+---
+
+## 2026-12-05: two scenes, the walls and the floating balls (uncommitted)
+
+**What.** The user asked to separate the walls from the balls: one scene with the three walls, another with just the two ink balls floating. They chose a flag plus a key, a dark studio void and balls free all round.
+- **`--opt scene=walls|balls|room`:**
+  - walls: the floor and the three walls.
+  - balls: the two balls in a dark gradient void (`shaders/backdrop.frag`, drawn first in the room pass, not under TAA), without the pedestal or the pillar.
+  - room: everything together, as before.
+- **N** swaps walls and balls in the window, each scene with its own camera.
+- **How:** every scene has the whole room's mesh and surface ids, so the strokes, the stroke grid and the bake atlas don't change between scenes. The hidden surfaces' indices are made degenerate (as `solo` does) and re-copied into the mapped index buffer on N, so picking never finds them. The room pass also skips them.
+- **Floating balls:**
+  - sculpt freedom is 1 everywhere, so nothing is held at the pedestal line;
+  - the ink bulge isn't faded at the foot (`room.vert`, `u.scene.x`);
+  - the studio AO counts only the two balls (`look.glsl`).
+- **Defaults:**
+  - room wherever its old setups are asked for (a stroke file, `props=0`, `solo`, `balls=1`, `seams=cut`). `evaluate.py` always pins `balls=1` and `seams=cut`, so it still measures the room.
+  - balls for `inkball`, `mixballs`, `pulledge` and `pulls`;
+  - else walls.
+- **Params:** `Params` grew a `scene` vec4 (416 → 432 bytes, in step with `params.glsl`).
+
+**Results.**
+- **Unchanged as the room:** the eight-scenario sculpt proof with `--opt scene=room` is byte-identical to the base.
+- **Validation:** the debug build gives no messages in the walls or in the balls (with a mix run).
+- **Cost:** the balls scene's room pass is 5.4 ms vs 3.5 ms in the room for `inkball=4 inkballpre=600`, because the balls are bigger in view. The bake dominates both: frame p99 is about 110 ms, as before.
+- **Mixer:** a whole mix run in the balls scene gives frame p99 23.0 ms, as in the room.
+
+```
+./build/imc --headless --save walls.png
+./build/imc --headless --opt scene=balls --save balls.png
+./build/imc --headless --opt mixballs=1 --opt frames=960 --save mixed.png
+```
+
+**Open.**
+- **The N key:** not pressed by hand yet.
+- **Under the balls:** nothing paints their undersides (the mixer comes from above, and the stirrers' latitudes were chosen for a ball on a pedestal).
+- **Earlier numbers:** a run without the room's old setups now opens the walls. Add `--opt scene=room` to reproduce the earlier room-wide numbers.
+
+---
+
+## 2026-12-05: a key that mixes the two balls, and the tool models removed (uncommitted)
+
+**Tools, removed.** I first drew the marbler's tools (`--opt tools=`):
+- a stylus on each ink-ball stirrer;
+- the brush as a stylus or comb at the crosshair, placed from the strokes' tray points on the mesh and riding the bulge.
+
+The user didn't like the stirrer models ("the old invisible one was fine"), so all of it was taken out. The patch was kept in the session scratchpad, not in the repo.
+
+**What.** J (`--opt mixballs=1` headless) starts the ball mixer, as the user described it: spinning combs from above, facing down, going in and out of both spheres in a bigger circle, mixing both their paints.
+- **The comb:** two arms of five tines (20 cm to 1 m out, 20 cm apart), held above the balls. It spins about the vertical line midway between them (8 s a turn) and slides 12 cm in and out along its arms.
+- **Painting:** each tine paints where it comes down on a ball, through the same `Painter` as the stirrers. On a round ball that point comes from its sphere; on a sculpted one, from `gripAt` straight down.
+- **Carrying paint:** leaving a ball, a tine reads the bake's ink there (`bakedInk`, now defined before `applyPaint`). Entering the other ball, it lays a `BRUSH_DROP` of that ink and drags it in.
+- **Runs and flags:** a run is 16 s; J again stops it. `mixtine` and `mixdrop` set the sizes.
+
+**Two things found on the way.**
+- **Headless saved the wrong picture.** An ink-only run saves the picture rendered before its timed frames. That's why the README's ink-ball example uses `inkballpre`. My first mix renders were therefore byte-identical to the unmixed room. A mix run now renders again at the end. The ink ball's own headless output is unchanged.
+- **Thin tines barely show.** At 4 cm the tines barely mark the room-scale design. 8 cm reads as the two paints mixing.
+
+**Results.** All with `--opt mixballs=1 --opt frames=960` (one whole run), 720p headless, Release:
+
+| Tines | GPU frame p99 | Look |
+| :- | :- | :- |
+| 4 cm | 12.3 ms | combed lines, a few carried drops |
+| 8 cm (default) | 23.0 ms | pink through the yellow ball, yellow and navy through the pink |
+| 12 cm | 26.0 ms | stronger still |
+
+- **A run:** 722 segments and 38 carried drops. The p99 is the bake catching up on thick strokes.
+- **With sculpting:** `pulledge=-1.2` with the mixer running at once: the balls are joined and mixed, CPU update median 9.6 ms, GPU frame p99 31.8 ms.
+- **Unchanged without it:** the eight-scenario proof is byte-identical.
+- **Validation:** the debug build gives no messages during a run.
+- **One ball:** `balls=1` with the mixer is refused with a message.
+
+```
+./build/imc --headless --opt mixballs=1 --opt frames=960 --opt eye=-2.2,3.2,0.6 --opt look=-2.2,1.3,-1.2 --save x.png
+./build/imc --headless --opt mixballs=1 --opt mixtine=0.04 ...   # the thinner comb, for comparison
+```
+
+**Open.**
+- **Window:** J hasn't been pressed by hand.
+- **Cost:** a run's p99 is over the 16.6 ms target while the bake catches up.
+- **Sculpted balls:** finding a tine's hit on one is brute force over its triangles.
+- **Under the comb:** a tine comes down vertically, so it only paints what's visible from above. A ball's sides and underside, and anything under an arm, don't get mixed.
+
+---
+
 ## 2026-12-05: sculpt code cleanup (uncommitted, refactor only)
 
 **What.** A behaviour-preserving cleanup of the sculpting and two-ball code, after `2911e1c`.

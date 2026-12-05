@@ -25,6 +25,7 @@ struct Params {
   glm::vec4     look{0.0f};          // mode 0 shading: x studio look on, y props in the room (AO), z AO strength, w vignette
   glm::vec4     look2{0.0f};         // studio look: x raised-ink height, metres per unit of ink luminance, y gloss, z the shaped balls' surface ids as a mask (bit s: surface s), w balls in the room
   glm::vec4     inkball{0.0f};       // the spheres: x ink-ball bulge, metres per unit of ink luminance (0 off), y their surface ids as a mask (bit s: surface s), z a cube face's edge on the tray (0: seams cut), w segments a face
+  glm::vec4     scene{0.0f};         // x the scene: 0 the room, 1 the walls, 2 the balls (floating, in a dark void; --opt scene=)
 };
 
 // aim.w is a sum of these flags.
@@ -33,7 +34,7 @@ inline constexpr float AIM_HELD = 2.0f;  // a drag is in progress
 inline constexpr float AIM_SHOW = 4.0f;  // the F3 overlay is on
 inline constexpr float AIM_RING = 8.0f;  // draw the brush ring (dragFrom.w: its radius, metres)
 
-static_assert(sizeof(Params) == 416,               "Params must match the std140 block in params.glsl");
+static_assert(sizeof(Params) == 432,               "Params must match the std140 block in params.glsl");
 static_assert(offsetof(Params, resolution) ==   0, "resolution must start at byte 0");
 static_assert(offsetof(Params, time)       ==   8, "time must start at byte 8");
 static_assert(offsetof(Params, mode)       ==  12, "mode must start at byte 12");
@@ -52,5 +53,6 @@ static_assert(offsetof(Params, taa)        == 352, "taa must start at byte 352")
 static_assert(offsetof(Params, look)       == 368, "look must start at byte 368");
 static_assert(offsetof(Params, look2)      == 384, "look2 must start at byte 384");
 static_assert(offsetof(Params, inkball)    == 400, "inkball must start at byte 400");
+static_assert(offsetof(Params, scene)      == 416, "scene must start at byte 416");
 
 #endif
