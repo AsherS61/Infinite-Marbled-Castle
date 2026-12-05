@@ -71,85 +71,126 @@ struct Near {
   float         d;
   glm::vec3     n;
 };
-constexpr float NEAR_CELL = 0.04f;  // metres: the grid's cells
-constexpr float NEAR_MAX  = 0.12f;  // metres: the furthest nearSurface() looks (three rings of cells)
+constexpr float NEAR_CELL  = 0.04f;  // metres: the grid's cells
+constexpr float NEAR_MAX   = 0.12f;  // metres: the furthest nearSurface() looks
+constexpr int   NEAR_RINGS = static_cast<int>(NEAR_MAX / NEAR_CELL + 0.5f);  // the most rings of cells a lookup scans
+
+std::size_t cellIndex(const NearGrid& g, glm::ivec3 c) {
+  return (static_cast<std::size_t>(c.z) * g.dims.y + c.y) * g.dims.x + c.x;
+}
+
+// b's grid (Sculpt::grid, NearGrid) from its positions vb: its vertices by cell (a counting
+// sort), and per cell the ring of the nearest occupied cell, by NEAR_RINGS dilations of one
+// cell, each three passes along the axes.
+void buildGrid(const Sculpt& b, const Vertex* vb) {
+  NearGrid& g = b.grid;
+  g.lo = glm::vec3(1e30f);
+  g.hi = glm::vec3(-1e30f);
+  for (std::uint32_t j = 0; j < b.rest.size(); ++j) {
+    g.lo = glm::min(g.lo, vb[j].pos);
+    g.hi = glm::max(g.hi, vb[j].pos);
+  }
+  g.dims            = glm::ivec3(glm::floor((g.hi - g.lo) / NEAR_CELL)) + 1;
+  std::size_t cells = static_cast<std::size_t>(g.dims.x) * g.dims.y * g.dims.z;
+  std::vector<std::uint32_t> where(b.rest.size(), UINT32_MAX);  // each welded vertex's cell
+  g.start.assign(cells + 1, 0u);
+  for (std::uint32_t j = 0; j < b.rest.size(); ++j)
+    if (b.weld[j] == j) {
+      glm::ivec3 c = glm::clamp(glm::ivec3(glm::floor((vb[j].pos - g.lo) / NEAR_CELL)), glm::ivec3(0), g.dims - 1);
+      ++g.start[(where[j] = static_cast<std::uint32_t>(cellIndex(g, c))) + 1];
+    }
+  for (std::size_t c = 0; c < cells; ++c) g.start[c + 1] += g.start[c];
+  g.items.resize(g.start[cells]);
+  std::vector<std::uint32_t> fill(g.start.begin(), g.start.end() - 1);
+  for (std::uint32_t j = 0; j < b.rest.size(); ++j)
+    if (where[j] != UINT32_MAX) g.items[fill[where[j]]++] = j;
+
+  std::vector<std::uint8_t> cur(cells), tmp(cells);
+  g.ring.assign(cells, 255);
+  for (std::size_t c = 0; c < cells; ++c)
+    if (g.start[c + 1] > g.start[c]) {
+      cur[c]    = 1;
+      g.ring[c] = 0;
+    }
+  const int         nx = g.dims.x, ny = g.dims.y, nz = g.dims.z;
+  const std::size_t sx = 1, sy = static_cast<std::size_t>(nx), sz = static_cast<std::size_t>(nx) * ny;
+  for (int step = 1; step <= NEAR_RINGS; ++step) {
+    for (int axis = 0; axis < 3; ++axis) {
+      std::size_t st = axis == 0 ? sx : axis == 1 ? sy : sz;
+      int         n  = axis == 0 ? nx : axis == 1 ? ny : nz;
+      for (int z = 0; z < nz; ++z)
+        for (int y = 0; y < ny; ++y)
+          for (int x = 0; x < nx; ++x) {
+            std::size_t c = z * sz + y * sy + x;
+            int         k = axis == 0 ? x : axis == 1 ? y : z;
+            tmp[c] = cur[c] | (k > 0 ? cur[c - st] : 0) | (k + 1 < n ? cur[c + st] : 0);
+          }
+      cur.swap(tmp);
+    }
+    for (std::size_t c = 0; c < cells; ++c)
+      if (cur[c] && g.ring[c] == 255) g.ring[c] = static_cast<std::uint8_t>(step);
+  }
+  g.version = b.version;
+}
+
+// b's vertex nearest to p, from its grid, or -1 if none can be within `range`.
+std::int64_t nearestInGrid(const Sculpt& b, const Vertex* vb, glm::vec3 p, float range) {
+  const NearGrid& g  = b.grid;
+  glm::ivec3      c  = glm::ivec3(glm::floor((p - g.lo) / NEAR_CELL));
+  glm::ivec3      cc = glm::clamp(c, glm::ivec3(0), g.dims - 1);  // outside: no nearer to b than this
+  // The nearest of b's vertices is at least (ring - 1) cells away (clamping c onto the grid
+  // only brings it nearer to every occupied cell).
+  int first = g.ring[cellIndex(g, cc)];
+  if (first == 255 || (first - 1) * NEAR_CELL > range) return -1;
+  first = std::max(first, 1);
+  float        best  = 1e30f;
+  std::int64_t found = -1;
+  // The cells within `ring` of c, minus those within `inner` (already looked at).
+  auto scan = [&](int ring, int inner) {
+    glm::ivec3 from = glm::max(c - ring, glm::ivec3(0)), to = glm::min(c + ring, g.dims - 1);
+    for (int z = from.z; z <= to.z; ++z)
+      for (int y = from.y; y <= to.y; ++y)
+        for (int x = from.x; x <= to.x; ++x) {
+          if (std::abs(x - c.x) <= inner && std::abs(y - c.y) <= inner && std::abs(z - c.z) <= inner) continue;
+          std::size_t cell = cellIndex(g, glm::ivec3(x, y, z));
+          for (std::uint32_t k = g.start[cell]; k < g.start[cell + 1]; ++k) {
+            std::uint32_t j  = g.items[k];
+            float         dd = glm::dot(vb[j].pos - p, vb[j].pos - p);
+            if (dd < best) {
+              best  = dd;
+              found = j;
+            }
+          }
+        }
+  };
+  // Anything outside the block of `ring` cells around c is over `ring` cells away, so a
+  // vertex found within that is the nearest; otherwise, while the range reaches further,
+  // the next ring too.
+  scan(first, -1);
+  for (int ring = first + 1;
+       ring <= NEAR_RINGS && best > (ring - 1) * (ring - 1) * NEAR_CELL * NEAR_CELL && range > (ring - 1) * NEAR_CELL;
+       ++ring)
+    scan(ring, ring - 1);
+  return found;
+}
 
 // a's free vertices within `range` (<= NEAR_MAX) of b's surface. While b is round its surface
 // is its sphere (exact); once shaped, it is its vertices, each with its normal (a point is
-// inside where it is behind the nearest one), found in a grid of them.
+// inside where it is behind the nearest one), found in its grid.
 std::vector<Near> nearSurface(const Sculpt& a, const Vertex* va, const Sculpt& b, const Vertex* vb,
                               glm::vec3 bCentre, float bRadius, float range) {
-  std::vector<Near> out;
-  constexpr int RINGS = static_cast<int>(NEAR_MAX / NEAR_CELL + 0.5f);  // the most rings a lookup scans
-  // b's vertices in a dense grid of NEAR_CELL cells over its bounds (counting sort), and which
-  // cells are within RINGS of any of them (a separable dilation), so a vertex of a that is
-  // nowhere near b is passed over at once. Rebuilt only when b has moved.
-  auto build = [&] {
-    glm::vec3 blo(1e30f), bhi(-1e30f);
-    for (std::uint32_t j = 0; j < b.rest.size(); ++j) {
-      blo = glm::min(blo, vb[j].pos);
-      bhi = glm::max(bhi, vb[j].pos);
-    }
-    b.nearLo   = blo;
-    b.nearHi   = bhi;
-    b.nearDims = glm::ivec3(glm::floor((bhi - blo) / NEAR_CELL)) + 1;
-    std::size_t cells = static_cast<std::size_t>(b.nearDims.x) * b.nearDims.y * b.nearDims.z;
-    auto index = [&](glm::vec3 q) {
-      glm::ivec3 c = glm::clamp(glm::ivec3(glm::floor((q - b.nearLo) / NEAR_CELL)), glm::ivec3(0), b.nearDims - 1);
-      return (static_cast<std::size_t>(c.z) * b.nearDims.y + c.y) * b.nearDims.x + c.x;
-    };
-    std::vector<std::uint32_t>& start = b.nearStart;
-    std::vector<std::uint32_t>& items = b.nearItems;
-    std::vector<std::uint32_t>  where(b.rest.size(), UINT32_MAX);  // each welded vertex's cell
-    start.assign(cells + 1, 0u);
-    for (std::uint32_t j = 0; j < b.rest.size(); ++j)
-      if (b.weld[j] == j) ++start[(where[j] = static_cast<std::uint32_t>(index(vb[j].pos))) + 1];
-    for (std::size_t c = 0; c < cells; ++c) start[c + 1] += start[c];
-    items.resize(start[cells]);
-    std::vector<std::uint32_t> fill(start.begin(), start.end() - 1);
-    for (std::uint32_t j = 0; j < b.rest.size(); ++j)
-      if (where[j] != UINT32_MAX) items[fill[where[j]]++] = j;
-    // Per cell, the ring of the nearest occupied cell (0: its own; 255: further than RINGS),
-    // by RINGS dilations of one cell, each three passes along the axes.
-    std::vector<std::uint8_t>& ring = b.nearMask;
-    std::vector<std::uint8_t>  cur(cells), tmp(cells);
-    ring.assign(cells, 255);
-    for (std::size_t c = 0; c < cells; ++c)
-      if (start[c + 1] > start[c]) {
-        cur[c]  = 1;
-        ring[c] = 0;
-      }
-    const int nx = b.nearDims.x, ny = b.nearDims.y, nz = b.nearDims.z;
-    const std::size_t sx = 1, sy = static_cast<std::size_t>(nx), sz = static_cast<std::size_t>(nx) * ny;
-    for (int step = 1; step <= RINGS; ++step) {
-      for (int axis = 0; axis < 3; ++axis) {
-        std::size_t st = axis == 0 ? sx : axis == 1 ? sy : sz;
-        int         n  = axis == 0 ? nx : axis == 1 ? ny : nz;
-        for (int z = 0; z < nz; ++z)
-          for (int y = 0; y < ny; ++y)
-            for (int x = 0; x < nx; ++x) {
-              std::size_t c = z * sz + y * sy + x;
-              int         k = axis == 0 ? x : axis == 1 ? y : z;
-              tmp[c] = cur[c] | (k > 0 ? cur[c - st] : 0) | (k + 1 < n ? cur[c + st] : 0);
-            }
-        cur.swap(tmp);
-      }
-      for (std::size_t c = 0; c < cells; ++c)
-        if (cur[c] && ring[c] == 255) ring[c] = static_cast<std::uint8_t>(step);
-    }
-    b.nearGridVersion = b.version;
-  };
-  if (b.shaped && b.nearGridVersion != b.version) build();
+  if (b.shaped && b.grid.version != b.version) buildGrid(b, vb);
   // b's bounds, padded: a's vertices outside can't be near.
-  glm::vec3 lo = b.shaped ? b.nearLo : bCentre - glm::vec3(bRadius);
-  glm::vec3 hi = b.shaped ? b.nearHi : bCentre + glm::vec3(bRadius);
+  glm::vec3 lo = b.shaped ? b.grid.lo : bCentre - glm::vec3(bRadius);
+  glm::vec3 hi = b.shaped ? b.grid.hi : bCentre + glm::vec3(bRadius);
   lo -= glm::vec3(range + NEAR_CELL);
   hi += glm::vec3(range + NEAR_CELL);
-  auto inBox = [&](glm::vec3 p) { return glm::all(glm::greaterThanEqual(p, lo)) && glm::all(glm::lessThanEqual(p, hi)); };
 
+  std::vector<Near> out;
   for (std::uint32_t i = 0; i < a.rest.size(); ++i) {
-    if (a.weld[i] != i || a.freedom[i] <= 0.0f || !inBox(va[i].pos)) continue;
     glm::vec3 p = va[i].pos;
+    if (a.weld[i] != i || a.freedom[i] <= 0.0f) continue;
+    if (!glm::all(glm::greaterThanEqual(p, lo)) || !glm::all(glm::lessThanEqual(p, hi))) continue;
     float     d = 0.0f;
     glm::vec3 n(0.0f);
     if (!b.shaped) {
@@ -159,48 +200,29 @@ std::vector<Near> nearSurface(const Sculpt& a, const Vertex* va, const Sculpt& b
       n = r / len;
       d = len - bRadius;
     } else {
-      glm::ivec3 c  = glm::ivec3(glm::floor((p - b.nearLo) / NEAR_CELL));
-      glm::ivec3 cc = glm::clamp(c, glm::ivec3(0), b.nearDims - 1);  // outside: no nearer to b than this
-      // The nearest of b's vertices is at least (ring - 1) cells away (clamping c onto the grid
-      // only brings it nearer to every occupied cell).
-      int first = b.nearMask[(static_cast<std::size_t>(cc.z) * b.nearDims.y + cc.y) * b.nearDims.x + cc.x];
-      if (first == 255 || (first - 1) * NEAR_CELL > range) continue;
-      first = std::max(first, 1);
-      float        best  = 1e30f;
-      std::int64_t found = -1;
-      // The cells within `ring` of c, minus those within `inner` (already looked at).
-      auto scan = [&](int ring, int inner) {
-        glm::ivec3 from = glm::max(c - ring, glm::ivec3(0)), to = glm::min(c + ring, b.nearDims - 1);
-        for (int z = from.z; z <= to.z; ++z)
-          for (int y = from.y; y <= to.y; ++y)
-            for (int x = from.x; x <= to.x; ++x) {
-              if (std::abs(x - c.x) <= inner && std::abs(y - c.y) <= inner && std::abs(z - c.z) <= inner) continue;
-              std::size_t cell = (static_cast<std::size_t>(z) * b.nearDims.y + y) * b.nearDims.x + x;
-              for (std::uint32_t k = b.nearStart[cell]; k < b.nearStart[cell + 1]; ++k) {
-                std::uint32_t j  = b.nearItems[k];
-                float         dd = glm::dot(vb[j].pos - p, vb[j].pos - p);
-                if (dd < best) {
-                  best  = dd;
-                  found = j;
-                }
-              }
-            }
-      };
-      // Anything outside the block of `ring` cells around c is over `ring` cells away, so a
-      // vertex found within that is the nearest; otherwise, while the range reaches further,
-      // the next ring too.
-      scan(first, -1);
-      for (int ring = first + 1; ring <= RINGS && best > (ring - 1) * (ring - 1) * NEAR_CELL * NEAR_CELL &&
-                                 range > (ring - 1) * NEAR_CELL;
-           ++ring)
-        scan(ring, ring - 1);
-      if (found < 0) continue;  // nothing of b near
-      n = vb[found].normal;
-      d = glm::dot(p - vb[found].pos, n);
+      std::int64_t j = nearestInGrid(b, vb, p, range);
+      if (j < 0) continue;  // nothing of b near
+      n = vb[j].normal;
+      d = glm::dot(p - vb[j].pos, n);
     }
     if (d < range) out.push_back({ i, d, n });
   }
   return out;
+}
+
+// Back within ROUND_M of round, the ball is round exactly.
+void roundIfClose(Sculpt& s, Mesh& mesh) {
+  if (maxOffset(s, mesh) >= ROUND_M) return;
+  std::copy(s.rest.begin(), s.rest.end(), mesh.vertices.begin() + s.first);
+  s.shaped = false;
+}
+
+// Adds sign * neck to the positions (liftNeck, layNeck).
+void offsetByNeck(Sculpt& s, Mesh& mesh, float sign) {
+  if (s.neck.empty()) return;
+  Vertex* v = mesh.vertices.data() + s.first;
+  for (std::uint32_t i = 0; i < s.rest.size(); ++i) v[i].pos += sign * s.neck[i];
+  ++s.version;
 }
 
 }  // namespace
@@ -386,21 +408,31 @@ Contact pushOut(Sculpt& a, Mesh& mesh, const Sculpt& b, glm::vec3 bCentre, float
   return out;
 }
 
-void liftNeck(Sculpt& s, Mesh& mesh) {
-  if (s.neck.empty()) return;
-  Vertex* v = mesh.vertices.data() + s.first;
-  for (std::uint32_t i = 0; i < s.rest.size(); ++i) v[i].pos -= s.neck[i];
-  ++s.version;
-}
-
-void layNeck(Sculpt& s, Mesh& mesh) {
-  if (s.neck.empty()) return;
-  Vertex* v = mesh.vertices.data() + s.first;
-  for (std::uint32_t i = 0; i < s.rest.size(); ++i) v[i].pos += s.neck[i];
-  ++s.version;
-}
+void liftNeck(Sculpt& s, Mesh& mesh) { offsetByNeck(s, mesh, -1.0f); }
+void layNeck(Sculpt& s, Mesh& mesh) { offsetByNeck(s, mesh, 1.0f); }
 
 namespace {
+
+// How much of the ink bulge is calmed at each vertex around the neck (targets as neckSide
+// finds them, over the vertices `active`): fully within calmIn of its middle (the weighted
+// mean of where it holds), fading out by calmOut. The two balls' bulges would part and dent
+// the join, light ink rising and dark sinking.
+std::vector<float> calmAround(const Sculpt& s, const Vertex* v, const std::vector<glm::vec4>& target,
+                              const std::vector<std::uint32_t>& active, const NeckShape& shape) {
+  std::vector<float> calm(s.rest.size(), 0.0f);
+  glm::vec3          centre(0.0f);
+  float              weight = 0.0f;
+  for (std::uint32_t i : active) {
+    centre += target[i].w * v[i].pos;
+    weight += target[i].w;
+  }
+  if (weight > 0.0f) {
+    centre /= weight;
+    for (std::uint32_t i = 0; i < s.rest.size(); ++i)
+      if (s.weld[i] == i) calm[i] = 1.0f - smoothstep(shape.calmIn, shape.calmOut, glm::length(v[i].pos - centre));
+  }
+  return calm;
+}
 
 // One ball's side of the neck: the target offsets from its list of vertices near the other
 // (Near), smoothed over the mesh, and its neck and pin eased `rate` of the way to them.
@@ -452,21 +484,7 @@ bool neckSide(Sculpt& s, const Vertex* v, const std::vector<Near>& near, const N
     }
     for (std::size_t a = 0; a < active.size(); ++a) target[active[a]] = next[a] * s.freedom[active[a]];
   }
-  // The ink bulge is calmed around the neck: fully within calmIn of its middle (the
-  // weighted mean of where it holds), fading out by calmOut. The two balls' bulges would part
-  // and dent the join, light ink rising and dark sinking.
-  std::vector<float> calm(n, 0.0f);
-  glm::vec3 centre(0.0f);
-  float     weight = 0.0f;
-  for (std::uint32_t i : active) {
-    centre += target[i].w * v[i].pos;
-    weight += target[i].w;
-  }
-  if (weight > 0.0f) {
-    centre /= weight;
-    for (std::uint32_t i = 0; i < n; ++i)
-      if (s.weld[i] == i) calm[i] = 1.0f - smoothstep(shape.calmIn, shape.calmOut, glm::length(v[i].pos - centre));
-  }
+  std::vector<float> calm = calmAround(s, v, target, active, shape);
   if (s.calm.empty()) s.calm.assign(n, 0.0f);
   // Eased towards the target; what has all but gone is gone exactly.
   bool any = false;
@@ -544,26 +562,17 @@ void tension(Sculpt& s, Mesh& mesh, float rate) {
     v[i].pos = s.rest[i].pos + offset[i] + rate * s.freedom[i] * (1.0f - hold) * (mean - offset[i]);
   }
   snapWelded(s, v);
-  if (maxOffset(s, mesh) < ROUND_M) {
-    std::copy(s.rest.begin(), s.rest.end(), v);
-    s.shaped = false;
-  }
+  roundIfClose(s, mesh);
 }
 
 void settle(Sculpt& s, Mesh& mesh, float keep) {
   if (!s.shaped) return;
   ++s.version;
-  keep = std::clamp(keep, 0.0f, 1.0f);
-  for (std::uint32_t i = 0; i < s.rest.size(); ++i) {
-    glm::vec3& p = mesh.vertices[s.first + i].pos;
-    p            = s.rest[i].pos + keep * (p - s.rest[i].pos);
-  }
-  for (std::uint32_t i = 0; i < s.rest.size(); ++i)
-    if (s.weld[i] != i) mesh.vertices[s.first + i].pos = mesh.vertices[s.first + s.weld[i]].pos;
-  if (maxOffset(s, mesh) < ROUND_M) {
-    std::copy(s.rest.begin(), s.rest.end(), mesh.vertices.begin() + s.first);
-    s.shaped = false;
-  }
+  keep      = std::clamp(keep, 0.0f, 1.0f);
+  Vertex* v = mesh.vertices.data() + s.first;
+  for (std::uint32_t i = 0; i < s.rest.size(); ++i) v[i].pos = s.rest[i].pos + keep * (v[i].pos - s.rest[i].pos);
+  snapWelded(s, v);
+  roundIfClose(s, mesh);
 }
 
 void refreshFrame(Sculpt& s, Mesh& mesh) {

@@ -13,6 +13,36 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-05: sculpt code cleanup (uncommitted, refactor only)
+
+**What.** A behaviour-preserving cleanup of the sculpting and two-ball code, after `2911e1c`.
+- **`Sculpt.h`:**
+  - The contact-grid cache (six `near*` fields) is now one `NearGrid` struct, `Sculpt::grid`.
+  - The comments that sat beside the wrong fields are fixed.
+  - The stale "hash grid of 5 cm cells" is now the dense 4 cm grid (also in README).
+- **`Sculpt.cpp`:**
+  - The 120-line `nearSurface` is split into `buildGrid` and `nearestInGrid`.
+  - `roundIfClose` is shared by `tension` and `settle`, and `offsetByNeck` by `liftNeck` and `layNeck`.
+  - The neck's ink calm is its own `calmAround`.
+  - `settle` uses `snapWelded`.
+- **`imc.cpp`:**
+  - `collide` returns a `BallContact` (touch + ball), with no out-parameter.
+  - A `perFrame(rate, dt)` helper replaces the two copies of the 60 fps rate formula.
+  - `--opt sculptr=` is parsed once, not every frame.
+
+**Behaviour change.** One only: a `sculptr` of 0 or less is now rejected at start-up in every mode. Before, it was only checked with `pulls=`, and in the window it made a grab do nothing.
+
+**Proof.** Eight headless scenarios were run before and after, with a fixed bake budget (`bakebudget=64`) so the pull runs are byte-deterministic:
+- the default room and `balls=1`;
+- `pulledge` −0.9, −1.2 and −2.0 with 300 frames after letting go;
+- −1.2 with `neck=0`;
+- the single-ball side pull (`pulledge=0.9`);
+- `pulls=4`.
+
+All eight PNGs are byte-identical and every printed number matches, apart from CPU timings. Release and debug both build without warnings.
+
+---
+
 ## 2026-12-05: the balls no longer explode when pressed together (uncommitted)
 
 **What.** The user reported that the vertices still exploded when the balls touched. My earlier checks only swept the arm along the side of the other ball (`pulledge=-0.9`). Pushing straight at it reproduced the explosion.

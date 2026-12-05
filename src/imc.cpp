@@ -537,31 +537,39 @@ int main(int argc, char** argv) {
     float sculptTension = args.options.count("tension") ? std::stof(args.options.at("tension")) : SCULPT_TENSION;
     if (!(sculptTension >= 0.0f && sculptTension <= 1.0f)) throw std::runtime_error("--opt tension= wants 0..1");
     if (pulls > 0 && sculptSurface == UINT32_MAX) throw std::runtime_error("--opt pulls= needs the sphere in view (props, no other solo)");
-    // Ball k can't go into the others: pushes it out of each (Sculpt.h, pushOut), and returns the
-    // deepest contact and the ball it touched (-1: none).
-    auto collide = [&](std::size_t k, int* other) {
-      Contact best{};
-      *other = -1;
+    // A ball's touch on another (pushOut, Sculpt.h): where, and which ball (-1: none).
+    struct BallContact {
+      Contact contact{};
+      int     other = -1;
+      bool    deeper(const BallContact& than) const {
+        return contact.touching && (!than.contact.touching || contact.depth > than.contact.depth);
+      }
+    };
+    // Ball k can't go into the others: pushes it out of each, and returns the deepest touch.
+    auto collide = [&](std::size_t k) {
+      BallContact best{};
       for (std::size_t j = 0; j < ballList.size(); ++j) {
         if (j == k) continue;
-        Contact c = pushOut(ballList[k].sculpt, roomData.mesh, ballList[j].sculpt, ballList[j].centre, SPHERE_R, CONTACT_GAP,
-                            CONTACT_SOFT);
-        if (c.touching && (!best.touching || c.depth > best.depth)) {
-          best   = c;
-          *other = static_cast<int>(j);
-        }
+        BallContact c{ pushOut(ballList[k].sculpt, roomData.mesh, ballList[j].sculpt, ballList[j].centre, SPHERE_R,
+                               CONTACT_GAP, CONTACT_SOFT),
+                       static_cast<int>(j) };
+        if (c.deeper(best)) best = c;
       }
       return best;
     };
+    // --opt sculptr=: a fixed grab radius (0: none given; the window's follows the brush).
+    float sculptR = args.options.count("sculptr") ? std::stof(args.options.at("sculptr")) : 0.0f;
+    if (args.options.count("sculptr") && !(sculptR > 0.0f)) throw std::runtime_error("--opt sculptr= must be > 0");
+    // A rate per 60th of a second (0..1, the share of the way a step takes) over dt seconds
+    // (at most a tenth: a long frame doesn't take it all the way).
+    auto perFrame = [](float rate, float dt) { return 1.0f - std::pow(1.0f - rate, std::min(dt, 0.1f) * 60.0f); };
     double pullGrabMs = 0.0, pullFrameMs = 0.0;
     int    pullGrabs  = 0;
     if (pulls > 0) {
       Sculpt& sculpt = ballList[0].sculpt;
       float len = args.options.count("pulllen") ? std::stof(args.options.at("pulllen")) : PULL_LENGTH;
-      float eps = args.options.count("sculptr") ? std::stof(args.options.at("sculptr")) : PULL_RADIUS;
-      if (!(eps > 0.0f)) throw std::runtime_error("--opt sculptr= must be > 0");
+      float eps = sculptR > 0.0f ? sculptR : PULL_RADIUS;
       glm::vec3 centre = ballCentre;
-      int       other  = -1;
       for (std::uint32_t k = 0; k < pulls; ++k) {
         float     lon  = 2.0f * PI * static_cast<float>(k) / static_cast<float>(pulls) + 0.4f;
         float     lat  = 0.3f;
@@ -576,7 +584,7 @@ int main(int argc, char** argv) {
           glm::vec3 target = start + len * (f * out + 0.6f * f * f * side + 0.3f * f * f * glm::vec3(0.0f, 1.0f, 0.0f));
           Stopwatch watch;
           grab(sculpt, roomData.mesh, grip, target - gripPoint(sculpt, roomData.mesh, grip), eps, sculptStretch,
-               [&] { collide(0, &other); });
+               [&] { collide(0); });
           // Each drag sample is a frame of the window's pull, with its frame of surface tension.
           if (sculptTension > 0.0f) tension(sculpt, roomData.mesh, sculptTension);
           pullGrabMs += watch.ms();
@@ -1169,7 +1177,9 @@ int main(int argc, char** argv) {
     // Ball k's arm touched ball `other` (contact c, from pushOut) while gripped: lays the pair
     // of drops, at the touch's start, then every CONTACT_EVERY seconds or when it slides
     // further than a drop's radius.
-    auto touchDrops = [&](std::size_t k, int other, const Contact& c) {
+    auto touchDrops = [&](std::size_t k, const BallContact& touched) {
+      const Contact& c     = touched.contact;
+      int            other = touched.other;
       if (other < 0 || !c.touching) {
         touch.was = false;
         return;
@@ -1207,42 +1217,36 @@ int main(int argc, char** argv) {
         Sculpt& sculpt = ballList[hand.ball].sculpt;
         // Scrolling up brings the grip nearer: the ball comes out towards you.
         hand.dist   = std::max(SCULPT_NEAREST, hand.dist - SCULPT_SCROLL * static_cast<float>(hand.scroll));
-        float     eps   = args.options.count("sculptr") ? std::stof(args.options.at("sculptr"))
-                                                        : std::max(paintSettings.radius, SCULPT_MIN_R);
+        float     eps   = sculptR > 0.0f ? sculptR : std::max(paintSettings.radius, SCULPT_MIN_R);
         glm::vec3 delta = cam.eye() + hand.dist * cam.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
         // A fast swing doesn't drag metres in one frame (hundreds of steps): the grip follows
         // at most SCULPT_MAX_DRAG a frame and catches up over the next ones.
         if (glm::length(delta) > SCULPT_MAX_DRAG) delta *= SCULPT_MAX_DRAG / glm::length(delta);
-        Contact contact{};
-        int     other = -1;
+        BallContact touched{};
         if (glm::length(delta) > 1e-5f) {
           // Each step is kept out of the other ball; the deepest touch of the frame counts.
           bool whole = grab(sculpt, roomData.mesh, hand.grip, delta, eps, sculptStretch, [&] {
-            int     o = -1;
-            Contact c = collide(hand.ball, &o);
-            if (c.touching && (!contact.touching || c.depth > contact.depth)) {
-              contact = c;
-              other   = o;
-            }
+            BallContact c = collide(hand.ball);
+            if (c.deeper(touched)) touched = c;
           });
           moved[hand.ball] = true;
           // At its limit the arm stops; pulled on well past that, the grip lets go like taffy
           // and the arm is left to the surface tension.
           glm::vec3 behind = cam.eye() + hand.dist * cam.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
           // Pressed on the other ball, it is the ball that stops the arm, not its limit: it holds.
-          if (!whole && !contact.touching && glm::length(behind) > SCULPT_SNAP) {
+          if (!whole && !touched.contact.touching && glm::length(behind) > SCULPT_SNAP) {
             hand.snapped = true;
             std::cout << label("sculpt") << "pulled past its limit: let go" << std::endl;
           }
         }
-        touchDrops(hand.ball, other, contact);
+        touchDrops(hand.ball, touched);
       }
       hand.scroll = 0.0;
       for (std::size_t k = 0; k < ballList.size(); ++k) {
         Sculpt& sculpt = ballList[k].sculpt;
         // Surface tension, every frame the ball is shaped (Sculpt.h).
         if (sculpt.shaped && sculptTension > 0.0f) {
-          tension(sculpt, roomData.mesh, 1.0f - std::pow(1.0f - sculptTension, std::min(dt, 0.1f) * 60.0f));
+          tension(sculpt, roomData.mesh, perFrame(sculptTension, dt));
           moved[k] = true;
         }
         if (easing && sculpt.shaped) {
@@ -1255,17 +1259,14 @@ int main(int argc, char** argv) {
         // ways, each ball's push (measured to the other's nearest vertex, coarser than the
         // gap) left the other a little inside, which it then pushed out of: they ratcheted
         // apart every frame, and in the neck, where the tension is held off, into shards.
-        if (moved[k] && ballList.size() > 1 && k == hand.ball) {
-          int other = -1;
-          collide(k, &other);
-        }
+        if (moved[k] && ballList.size() > 1 && k == hand.ball) collide(k);
       }
       // The neck (Sculpt.h updateNeck): it forms where the balls come within FUSE_START and
       // holds until they are pulled further apart than it reaches; X lets it go.
       if (ballList.size() == 2 && fuseNeck > 0.0f) {
         NeckShape shape{};
         shape.reach    = fuseNeck;
-        float rate     = 1.0f - std::pow(1.0f - FUSE_RATE, std::min(dt, 0.1f) * 60.0f);
+        float rate     = perFrame(FUSE_RATE, dt);
         bool  changed  = false;
         float gap      = updateNeck(ballList[0].sculpt, ballList[1].sculpt, roomData.mesh, ballList[0].centre,
                                     ballList[1].centre, SPHERE_R, fused, shape, rate, &changed);

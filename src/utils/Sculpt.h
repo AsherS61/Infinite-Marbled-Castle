@@ -37,6 +37,19 @@
 // The low part of the ball, in the pedestal, is held still (it fades in as room.vert's bulge
 // does). Copies of a vertex on the cube-sphere's seams are welded: they move together and
 // share one normal, so the seams don't open or show in the shading.
+
+// A ball's vertices in a grid, for the other ball's contact lookups (pushOut, updateNeck):
+// dense over the ball's bounds [lo, hi] (dims cells of 4 cm), cell i's vertices are
+// items[start[i], start[i + 1]), and ring[i] is how many cells away the nearest occupied cell
+// is (255: further than three). Rebuilt only when the ball has moved (Sculpt::version).
+struct NearGrid {
+  std::uint64_t              version = UINT64_MAX;  // the Sculpt::version it was built at
+  std::vector<std::uint32_t> start, items;
+  std::vector<std::uint8_t>  ring;
+  glm::vec3                  lo{0.0f}, hi{0.0f};
+  glm::ivec3                 dims{0};
+};
+
 struct Sculpt {
   std::uint32_t              first = 0;     // mesh.vertices[first, first + rest.size()) are the ball's
   std::vector<Vertex>        rest;          // as built: the round ball
@@ -48,21 +61,15 @@ struct Sculpt {
   std::vector<std::uint32_t> ring;          //   ring[ringStart[i], ringStart[i + 1]), welded
   float                      orient = 1.0f; // +1 if the triangles wind outwards
   bool                       shaped = false;
-  // Bumped whenever the positions change, so the hash grid of them that another ball's
-  // contact looks things up in (nearGrid) is rebuilt only when they have.
-  // The neck to another ball (updateNeck): per vertex, an offset laid over the ball's own
-  // shape, and how much it holds the vertex against the surface tension (0..1).
+  // The neck to another ball (updateNeck), per vertex: an offset laid over the ball's own
+  // shape, how much it holds the vertex against the surface tension (0..1), and how much of
+  // the ink bulge it calms there (refreshFrame writes tangent.w = 1 - calm).
   std::vector<glm::vec3> neck;
   std::vector<float>     pin;
-  std::vector<float>     calm;  // how much of the ink bulge is calmed there (tangent.w = 1 - calm)
-  // The grid is dense over the ball's bounds (nearLo, nearDims cells): cell i's vertices are
-  // nearItems[nearStart[i], nearStart[i + 1]).
-  std::uint64_t                      version         = 0;
-  mutable std::uint64_t              nearGridVersion = UINT64_MAX;
-  mutable std::vector<std::uint32_t> nearStart, nearItems;
-  mutable glm::vec3                  nearLo{0.0f}, nearHi{0.0f};
-  mutable std::vector<std::uint8_t>  nearMask;  // per cell: the ring of the nearest occupied cell (255: none within three)
-  mutable glm::ivec3                 nearDims{0};
+  std::vector<float>     calm;
+  // Bumped whenever the positions change, so `grid` is rebuilt only when they have.
+  std::uint64_t    version = 0;
+  mutable NearGrid grid;
 };
 
 // The ball is the run of triangles mesh.indices[firstIndex, firstIndex + indexCount).
@@ -94,7 +101,7 @@ bool grab(Sculpt& s, Mesh& mesh, const Grip& grip, glm::vec3 delta, float eps, f
 // that radius, so the ball around it gives way smoothly instead of flattening where it
 // touches. While b is round its surface is its sphere (exact); once shaped, it is its
 // vertices, each with its normal (a point is inside where it is behind the nearest one),
-// found in a hash grid of 5 cm cells, so only the nearby ones are looked at.
+// found in its NearGrid, so only the nearby ones are looked at.
 struct Contact {
   bool          touching = false;
   std::uint32_t vertex   = 0;      // a's vertex that went deepest (local index)
