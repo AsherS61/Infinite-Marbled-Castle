@@ -46,6 +46,10 @@ struct FrameHooks {
   std::function<void(Params&)>                         onFrame;
   // The scroll wheel, first-person: true if the app used it (else it changes walking speed).
   std::function<bool(double)>                          onScroll;
+  // First-person: true while the app runs an orbit viewer instead. The cursor is then free,
+  // and the app moves `fly` itself from the cursor and the wheel (onScroll); the mouse doesn't
+  // look around, WASD don't walk, and Tab does nothing.
+  std::function<bool()>                                viewer;
   std::string                                          extraKeys;
   std::string                                          savePath;
   OrbitCamera*                                         camera = nullptr;

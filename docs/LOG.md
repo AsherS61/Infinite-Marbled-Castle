@@ -13,6 +13,19 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-06: the balls are an orbit viewer; the README is by scene (uncommitted)
+
+**Why.** The user asked for the README to be about the two scenes, with each one's flags and controls, and for the balls to turn with a drag "around the origin point when not clicking on an inkball object". First-person suits walking up to a wall; the balls are two objects you look at from outside.
+
+**What.**
+- **Orbit viewer** (window, balls scene only): the cursor is free and aims the brush, through the pixel under it (the ray from `inverse(proj * view)`; the window shows the render stretched, so window coordinates map straight to it). A press that starts off the balls (either button) orbits the camera about the point between the balls until it is let go (`OrbitCamera`, already in `Camera.h`), and nothing under the cursor is painted or gripped meanwhile. A press on a ball paints (left) or pulls (right) under the cursor; painting off a ball's edge pulls, as before. Scroll zooms (1.2–6 m), or moves the grip while pulling. No crosshair; WASD and Tab do nothing there. `--opt orbit=0` keeps first-person.
+- **Code:** `FrameHooks::viewer` (Frame.h) frees the cursor and leaves the camera to the app while it returns true. `sculptFrame` now takes the camera whose forward is the aim, so the crosshair and the cursor share it; headless passes `cam` as before.
+- **README:** quick start, a scenes table, controls and flags for both scenes, then the walls' and the balls' own controls and flags, then the headless / evaluation flags; the technical sections are kept under "How it works". Every flag of the old table is still there (checked by script). Stale facts fixed: a bulging ball is 32 segments a face, and the "try it" lines need N or `scene=balls`.
+
+**Checked.** Release builds without warnings. Headless is untouched by construction (the viewer exists only in the window branch, and `sculptFrame` gets `cam` there). **Not verified in a window:** that is left to the user.
+
+---
+
 ## 2026-12-05: the window presents with mailbox (uncommitted)
 
 **Why.** The user tried the window: it "struggles slightly", during J (mixing), maximized on a 1920x1080 144 Hz screen.

@@ -101,6 +101,8 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
 
 - **Ball optimizations (2026-12-05, uncommitted):** bulging balls are 32 segments a face (`--opt ballsegments=`, was 64; the bulge footprint is fixed at 4.9 cm): the 64-segment mesh's tiny triangles tripled the room pass while mixing. `--opt autocatchup=` (1.5) caps the bake catch-up while stirrers/mixer run. 1080p: idle balls room 3.6 → 0.84 ms; mix run frame 13.7/32.9 → 10.0/20.6 ms; joined-balls CPU 9.6 → 1.6 ms. A bulge height cache was built, gained ~nothing, and was removed. The window presents with mailbox (`--opt present=`, was FIFO): at 720p a mix frame is ~5.3 ms median with a third over 6.9 ms, which FIFO on the user's 144 Hz screen turned into 72 fps stutter; smaller bake budgets don't help (the room pass grows as much). Proof with `ballsegments=64 scene=room`: byte-identical.
 
+- **Balls orbit viewer (2026-12-06, uncommitted):** in the window's balls scene the cursor is free and aims the brush; a drag that starts off the balls orbits about the point between them, scroll zooms; `--opt orbit=0` keeps first-person (`FrameHooks::viewer`, `sculptFrame` takes the aim camera). README rewritten by scene (walls / balls / both / headless), technical sections kept under "How it works". Not yet tried in a window.
+
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 
 **Key results** (6650 XT, 720p, 4 spp):

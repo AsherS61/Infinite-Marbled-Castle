@@ -1,152 +1,198 @@
 # Infinite Marbled Castle
 
-Real-time Mixwell marbling painted onto 3D surfaces (flat, curved and spherical walls) in Vulkan, for the 2110479 Computer Graphics term project (Chula, 2026).
+Real-time Mixwell marbling painted onto 3D surfaces in Vulkan, for the 2110479 Computer Graphics term project (Chula, 2026). Walk up to a marbled wall and comb through it, or pull and mix two floating balls of ink.
 
 Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based Mixing* (James & James, SIGGRAPH 2026, TOG 45(4)).
 
-**Status** (2026-12-04; see [docs/LOG.md](docs/LOG.md) for every step and its measurements):
-- **The room:** a first-person room with flat, curved, cylindrical and spherical surfaces, marbled by Mixwell strokes on a stone ground (a gallery of classic recipes). Hold the left button to paint live curves.
-- **Five ways to draw it:**
-  - `direct`: every stroke per pixel
-  - `baked`: a mipmapped atlas
-  - `hybrid`: old strokes baked, new ones direct
-  - `select`: direct where the bake would be magnified
-  - `accum`: hybrid plus a surface cache that sharpens close-ups over frames
-- **Comparison baseline:** a "1 sample + TAA" baseline.
-- **Evaluation:** a scripted walk and a runner (`reference/evaluate.py`) for timing, scaling, quality (PSNR / FLIP against 256 spp and a Python reference), motion, convergence and ablations.
+**Status** (2026-12-06; [docs/LOG.md](docs/LOG.md) has every step and its measurements):
+- **Two scenes:** the **walls** (a floor and three marbled walls, flat and curved, first-person) and the **balls** (two ink balls floating in a dark studio, which you paint, pull into shape, stir and mix). N swaps them.
+- **Five ways to draw the marbling:** `direct` (every stroke per pixel), `baked` (a mipmapped atlas), `hybrid` (old strokes baked, new ones direct; the default), `select` (direct where the bake would be magnified) and `accum` (hybrid plus a surface cache that sharpens close-ups over frames). Plus a "1 sample + TAA" baseline.
+- **Evaluation:** a scripted walk and a runner (`reference/evaluate.py`) for timing, scaling, quality (PSNR / FLIP against 256 spp and a Python reference), motion, convergence and ablations. It runs in the **room** scene, the walls and balls together, as everything was measured.
 - **Headline results** (RX 6650 XT, 1080p):
   - Hybrid walk p99 is 1.6–1.8 ms, 3.2–5.6 ms while painting, and the same with 10 or 1,000 strokes (1.00x).
   - At close-ups held still (720p, 256 frames), accum reaches 32.6 dB with FLIP 0.026, against TAA's 26.6 dB and 0.081.
-  - These are from the 2026-12-01 re-run of walk, scaling, quality, motion, converge and ablate. `res1440` and `repeat` are from 2026-11-30, and `topology` hasn't been run yet.
+  - Mixing the two balls (J): GPU frame 10.0 ms median, 20.6 ms p99.
+  - From the 2026-12-01 re-run of walk, scaling, quality, motion, converge and ablate (mixing: 2026-12-05). `res1440` and `repeat` are from 2026-11-30, and `topology` hasn't been run yet.
 
-## Build and run
+## Quick start
 
 ```sh
-make imc                       # configure + build (Release) + run
+make imc                       # configure + build (Release) + run: opens the walls
 make imc TYPE=Debug            # Debug build: Vulkan validation layers on
-make imc ARGS="--headless --save report/room.png"
+make imc ARGS="--opt scene=balls"
+./build/imc --headless --save report/room.png      # no window: time 240 frames, print the table, save a PNG
 ```
 
-On Windows: `make.bat imc [args]`.
+- **Windows:** `make.bat imc [args]`.
+- **Dependencies:** Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMake downloads the two stb headers into `external/stb` at a pinned commit and checks their SHA-256.
+- **Validation:** Debug builds turn on `VK_LAYER_KHRONOS_validation` (Arch: `vulkan-validation-layers`). For synchronization validation as well, run with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`.
+- Flags are `--opt name=value`, plus the few plain ones in [Headless runs](#headless-runs-and-the-evaluation). Shaders hot-reload on save: edit anything in `shaders/` while the window is open.
 
-**Scenes.** `./build/imc` opens the **walls**: the floor and the three marbled walls. N swaps to the **balls**: the two ink balls floating in a dark studio void, with no pedestal, so they bulge and sculpt all round. Each scene keeps its strokes and its own view. `--opt scene=walls|balls|room` picks one at start-up. The **room**, everything together with the balls on pedestals, is the scene the evaluation was measured in. It is the default wherever its old setups are asked for (a stroke file, `props=0`, `solo`, `balls=1`, `seams=cut`), so `evaluate.py` and those numbers reproduce. Without one of those, add `--opt scene=room` to reproduce an earlier room-wide number. The ink ball, the mixer and the pulls (`inkball=`, `mixballs=`, `pulledge=`, `pulls=`) start in the balls.
+## The scenes
 
-Validation: Debug builds turn on `VK_LAYER_KHRONOS_validation`. For synchronization validation as well, run with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`.
+| Scene | What's in it | Camera | How to get it |
+| :- | :- | :- | :- |
+| **walls** | the floor (plain stone) and three marbled walls: back, left, curved | first-person | the default; N from the balls |
+| **balls** | two ink balls floating in a dark studio void, held by nothing, bulging with their ink | orbit about the point between them | N from the walls; `--opt scene=balls`; the default with `inkball`, `mixballs`, `pulledge` or `pulls` |
+| **room** | everything together: the walls, the balls on pedestals, a pillar | first-person | `--opt scene=room`; the default with a stroke file, `props=0`, `solo`, `balls=1` or `seams=cut` |
 
-Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMake downloads the two stb headers into `external/stb` at a pinned commit and checks their SHA-256. Debug builds need `VK_LAYER_KHRONOS_validation`. Arch: `vulkan-validation-layers`.
+Every scene has the whole room's mesh and draws and picks only its own surfaces, so N swaps walls and balls live: each keeps its strokes and its own view, a curve in progress ends, and the ink ball and the mixer stop in the walls. From the room, N goes to the balls. The room is where the evaluation runs (`evaluate.py` gets it through its stroke files and `seams=cut`); add `--opt scene=room` to reproduce an earlier room-wide number without those.
 
-### Flags
+### Controls in both scenes
+
+| Key | Action |
+| :- | :- |
+| N | swap the walls and the balls |
+| Left button held on a surface | paint live: a curve follows the brush, one 3 cm segment at a time (see [Live painting](#live-painting)) |
+| [ / ] | brush radius down / up (x1.25, 0.5–25 cm; starts at 12 cm). The ring on the surface shows the brush |
+| R | brush presets: one tine (24 cm), a 5-tine rake (50 cm), a 9-tine comb (50 cm) |
+| Backspace / Delete | undo the last curve / clear every stroke |
+| T | time-lapse: replay the strokes from the bare ground over 20 s; T again finishes it |
+| M | cycle the method: direct / baked / hybrid / select / accum |
+| B | bake every stroke now |
+| F5 | save the strokes to `report/strokes.txt` |
+| F3 | debug overlay: the drag in progress (orange) and the recorded strokes (blue) |
+| 0 / 1 / 2 / 3 | debug views: marble / tray UV (one colour cycle a metre) / pixel footprint (blue 1 mm/px to red 10 cm/px) / normals |
+| F12 | save `report/room.png` |
+| Esc | quit |
+
+The title bar shows each pass's GPU time (median and p99 ms over the last 240 frames), and the same table is printed when the window closes.
+
+### Flags for both scenes
 
 | Flag | Meaning |
 | :- | :- |
-| `--headless` | no window: render, time 240 frames per pass, print the table, exit |
-| `--save f.png` | write the first frame to a PNG |
-| `--mode m` | start in debug mode m (see keys) |
+| `--opt scene=walls\|balls\|room` | the scene to start in (see the table above). walls and balls refuse the room's old setups, and walls refuses the ball options |
+| `--size WxH` | render size, e.g. `1920x1080` (default 1280x720). The window shows it stretched to the window |
+| `--opt present=mailbox\|fifo\|immediate` | the window's present mode (default mailbox, falling back to fifo where it isn't offered). Under fifo a frame that misses a refresh waits for the next, so on a 144 Hz screen a 7 ms frame shows at 72 fps; mailbox shows it at the next refresh, without tearing. immediate: vsync off |
+| `--opt method=m` | `direct`, `baked`, `hybrid`, `select` or `accum` (see [Bake and hybrid](#bake-and-hybrid), [Surface cache](#surface-cache-accum-and-taa)). Default `hybrid` (`direct` when there's no design: a stroke file or `design=none`) |
+| `--opt recent=K` | hybrid and select: the newest strokes kept direct (default 8) |
+| `--opt settle=s` | once the strokes have been still for s seconds, the `recent` ones are baked too (default 0.5; 0 off; always off in the room, as the evaluation measured). Two idle balls at 1080p: room pass 3.6 → 1.3 ms |
+| `--opt brushr=m` | brush radius, metres: one tine's radius or half a comb's width (default 0.12 in the window, 0.03 headless so the paint benchmarks stay comparable) |
+| `--opt tines=n` / `tineshare=s` | a rigid comb of n tines across the brush (default 1) / each tine's radius as a share of the gap between tines (default 0.5). R cycles presets in the window |
+| `--opt seglen=m` | metres of drag per committed segment (default 0.03) |
+| `--opt timelapsesec=s` | seconds T's time-lapse takes (default 20) |
+| `--opt shading=studio\|plain` | `studio` (default: key, fill and ambient light, ambient occlusion, a tone curve, a vignette) or `plain` (flat diffuse light; the evaluation and the Python comparisons use it) |
+| `--opt ao=a` / `vignette=v` | studio: ambient occlusion strength (default 1; 0 with `solo`) / darkening at the frame's corners (default 0.35) |
+| `--opt relief=mm` / `gloss=g` | studio: raised ink, the height of the lightest ink in mm (default 2; 0 off) / the key light's glint on the ink (default 0.25) |
+| `--opt overlay=1` | start with the F3 overlay on |
+| `--opt eye=x,y,z` / `look=x,y,z` | where the camera starts and the point it looks at, metres. Default: the walls from 0,1.6,3.5 looking at 0,1.4,-4; the balls from 1.5 m in front of the point between them. The balls' orbit viewer keeps the eye and always looks at that point |
+
+## The walls
+
+The floor and three walls (back, left, and a curved one) in a first-person room. With no stroke file the walls start already marbled, the way a marbler works a sheet: a stone (battal) ground with a classic recipe combed over it on each wall (the back wall nonpareil, the left wall feather, the curved wall swirls; see [Design and ground](#design-and-ground)). The floor is plain stone. Paint over the design with the crosshair: a single tine cuts a curl through it, the rake and the comb (R) pull it into new bands.
+
+| Key | Action |
+| :- | :- |
+| Mouse | look around (the cursor is captured) |
+| W A S D | walk (5 m/s) |
+| Space / C | up / down |
+| Shift | run (3x) |
+| Scroll | walking speed |
+| Tab | free / recapture the mouse |
+
+| Flag | Meaning |
+| :- | :- |
+| `--opt design=d` | the strokes the walls start with: `gallery` (default with no stroke file), `none`, or one recipe on every surface: `chevron`, `nonpareil`, `feather`, `swirl` |
+| `--opt ground=stone\|drops` | the base paint: `stone` (default with a design) or `drops`, scattered bullseyes (default with `design=none`) |
+| `--opt designscale=k` | draw the design and the stone ground k times larger than the original fine version (default 3; 1 reproduces numbers from before 2026-12-01) |
+| `--opt plain=list` | surfaces drawn as plain stone instead of marbling, comma-separated (`floor`, `back`, `left`, `curved`, `sphere`, `pedestal`, `pillar`), or `none`. Default `floor,pedestal`; `none` with a stroke file. A plain surface gets no design and can't be painted |
+
+**Try it:** `./build/imc`, then hold the left button and drag across the back wall; R twice for the comb.
+
+## The balls
+
+Two ink balls, 1 m across and 20 cm apart, float in a dark studio void, each with its own palette and a spiral on every face of its cube-sphere. They bulge with their ink: light ink stands up and dark ink sinks, so the marbling is in relief and changes the silhouette as it moves. Nothing holds them, so they bulge, and can be pulled, all round. Paint them, pull them into arms and horns, press one into the other until they run together and trade ink, let them stir themselves (I) or spin a comb over both (J).
+
+The camera orbits the point between the balls, and the cursor is free: it aims the brush.
+
+| Input | Action |
+| :- | :- |
+| Drag off the balls (either button) | turn the camera round the balls: left / right about the vertical, up / down over them |
+| Scroll | zoom in and out (1.2–6 m from the centre) |
+| Left button held on a ball | paint under the cursor. Keep dragging past the ball's edge and the curve pulls the ball out after it like taffy; drag back to pull it in |
+| Right button held on a ball | pull without painting: the point under the cursor follows it, at the distance it was gripped from |
+| Scroll while pulling | bring the grip nearer (up) or push it away (down), 5 cm a notch |
+| X held | the balls ease back to round (time constant 0.4 s); let go to keep them part way |
+| I | the ink ball: four stirrers drag tines round the first ball, or stop; a run stops by itself after 1,200 segments |
+| J | mix the two balls: an invisible comb spins over both for 16 s, carrying each ball's ink into the other; J again stops it |
+
+- **Pulling has limits, like ink:** an arm stops when its triangles would stretch past 6x or fold, and pulled 15 cm further it lets go. Surface tension smooths the shape every frame, and slowly sags whole arms back.
+- **Pressing the balls together:** an arm can't go into the other ball; it presses it aside and lays drops of each ball's ink on the other where they touch. Within 2 cm they run together with a smooth neck and stay joined after you let go, until pulled apart or eased round with X.
+- **First-person instead:** `--opt orbit=0` gives the balls the walls' camera (the crosshair aims; the mouse looks; WASD walks; right-drag, walk or turn to pull).
+
+| Flag | Meaning |
+| :- | :- |
+| `--opt orbit=0` | first-person in the balls too, as before 2026-12-06 (default 1: the orbit viewer above) |
+| `--opt inkball=n` | start with the ink ball stirring: n stirrers (1–8; I starts 4), neighbours in opposite directions; with 3 or more the last one stirs the cap. Headless, the timed frames stir 1/60 s each |
+| `--opt inkballpre=s` / `inkballmax=n` / `inkballr=m` | start already stirred for s seconds (laid at load, baked at start-up) / segments a run makes before it stops (default 1200) / the stirrers' tine radius (default 0.05) |
+| `--opt mixballs=1` / `mixtine=m` / `mixdrop=m` | start a mixer run at once (headless, the timed frames advance it; `frames=960` is a whole run) / the comb's tine radius (default 0.08) / the radius of the drops its tines carry over (default 0.05) |
+| `--opt autocatchup=X` | the most the bake budget grows by while the stirrers or the mixer run (default 1.5, at most `bakecatchup`) |
+| `--opt inkbulge=m` | the bulge: metres per unit of ink luminance (default 0.2; 0 for round balls) |
+| `--opt ballsegments=n` | the balls' mesh: segments across a cube face (default 32 when they bulge, 16 round). The bulge's footprint is 4.9 cm whatever n |
+| `--opt sculptr=m` | the grab radius of a pull (default: in the window the brush's radius, at least 6 cm; 0.12 for the scripted `pulls`) |
+| `--opt sculptstretch=k` / `tension=r` | how far a triangle may stretch, in times its rest size (default 6) / surface tension, the share of the way each vertex's offset from round moves to its neighbours' mean every 60th of a second (default 0.1; 0 off) |
+| `--opt neck=m` | the neck between joined balls: the widest gap it closes, metres (default 0.10, at most 0.12; 0 off) |
+| `--opt contactdrop=m` | the radius of the ink drops a touch lays (default 0.06) |
+
+**Try it** in the window: `./build/imc --opt scene=balls`, then J, or paint a ball and drag off its edge. Headless:
+
+```sh
+# the two balls mixed by a whole J run
+./build/imc --headless --opt mixballs=1 --opt frames=960 --opt eye=-2.2,3.2,0.6 --opt look=-2.2,1.3,-1.2 --save report/mixed.png
+# an arm pulled from one ball into the other: they trade ink and run together
+./build/imc --headless --opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9 --opt afterframes=600 --opt endeye=-2.2,2.5,0.3 --opt endlook=-2.2,1.4,-1.2 --save report/fused.png
+# the first ball stirred for 40 s
+./build/imc --headless --opt inkball=4 --opt inkballpre=40 --save report/inkball.png
+```
+
+## Headless runs and the evaluation
+
+`--headless` opens no window: it renders, times 240 frames per pass, prints the table and exits. These flags are for scripted runs, references and the evaluation, which runs in the room scene.
+
+| Flag | Meaning |
+| :- | :- |
+| `--headless` | no window: render, time the frames per pass, print the table, exit |
+| `--save f.png` | write the frame to a PNG (for a scripted run, as it ends) |
+| `--mode m` | start in debug view m (0–3, see the keys) |
 | `--time T` | freeze shader time at T |
-| `--knob n` | Mixwell samples a pixel: an n x n grid (0 = default 2 x 2, max 16). Reserved for `marble()` |
-| `--knobf x` | Mixwell brush integration step when > 0 (default 0.10; 0.2 is about 2x faster in dense scenes). Reserved for `marble()` |
-| `--opt method=m` | `direct`, `baked`, `hybrid`, `select` or `accum`; see Bake and hybrid and Surface cache. Default: `hybrid` for a design, otherwise `direct` |
+| `--knob n` | Mixwell samples a pixel on an n x n grid (0 = default 2 x 2, max 16) |
+| `--knobf x` | Mixwell brush integration step when > 0 (default 0.10; 0.2 is about 2x faster in dense scenes) |
+| `--opt frames=N` | frames timed per pass (default 240) |
+| `--opt csv=f.csv` | one row a timed frame (each pass's ms, CPU stroke update, strokes / baked / direct) |
+| `--opt accumulate=N` | a reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
+| `--opt walk=1` | the timed frames follow the scripted walk once (seven views: overview, wall close-ups, sphere, floor, curved wall, pillar). With `paint=1`, paint at the crosshair while walking |
+| `--opt walkat=t` / `walkend=t` | place the camera at walk time t in [0, 1) / with `walk=1`, walk only [0, t) over the timed frames, then `--save` the frame at t |
+| `--opt paint=1` | the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran |
+| `--opt paintspeed=m` / `paintpath=p` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) / `lissajous` (default) or `line`, a straight pull through the aim point |
+| `--opt timelapse=1` / `timelapseend=f` | the timed frames replay the strokes from the bare ground / stop at share f, so `--save` shows it part way |
+| `--opt pulledge=m` | the balls: the crosshair starts on the first ball's centre and sweeps sideways m metres over the timed frames with the button held, so it paints across the ball, runs off its edge and pulls it out. Negative m sweeps towards the second ball |
+| `--opt afterframes=n` / `endeye=x,y,z` / `endlook=x,y,z` | with `pulledge`: n more 60ths of a second with the button up before the picture (so the tension and the neck settle), and where it is taken from and looks at |
+| `--opt pulls=n` / `pulllen=m` | the balls: n arms pulled out of the first ball at start-up, each gripped from outside and dragged along a path out and curling sideways, m metres long (default 0.35) |
+| `--opt strokes=f.txt` | load strokes from a file (the format F5 writes): starts the room, with no design, on the drops ground |
+| `--opt savestrokes=f.txt` | write the strokes as loaded, design included (e.g. for `reference/mixwell_ref.py`) |
+| `--opt solo=s` | one surface alone (`floor`, `back`, `left`, `curved`, `sphere`, `pedestal` or `pillar`), framed to fill the view, only its strokes kept. For the topology ablation |
+| `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room) |
+| `--opt balls=1\|2` | the room's second ball, "sphere2" (default 2 with glued seams, 1 with a stroke file or `seams=cut`) |
+| `--opt seams=glued\|cut` | the sphere's cube-net seams: `glued` (default) lets the marbling run on over them; `cut` is the original net with hard seams (default with a stroke file; `evaluate.py` pins it). The ink ball and the bulge need `glued` |
+| `--opt bakeres=t` | bake texels per metre (default 256) |
+| `--opt bakems=X` / `bakebudget=N` | bake budget: ms of bake pass a frame when the boundary moves forward (default 4; 0 bakes every tile in one frame) / a fixed N tiles a frame instead |
+| `--opt bakecatchup=X` | the most the bake budget grows by while catching up with a long direct window (default 4; 1 never grows it) |
+| `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
+| `--opt bakecheck=1` | self-test: move the boundary over the unbaked strokes through the budget, then check the atlas matches a full bake byte for byte at every mip level |
 | `--opt accumms=X` / `accumrate=r` / `accumcap=n` | accum: room-pass ms the fill rate is steered to (default 4) / a fixed share of 8 x 8 pixel blocks that add a sample a frame instead / samples a cell takes (default 32) |
 | `--opt accumslots=n` / `accumcell=m` / `accumbias=b` / `accumprior=w` | accum: 2^n hash slots of 32 bytes (default 22, 128 MB) / level-0 cell edge (default 0.25 mm) / level shift (default 0; -1 = cells half a pixel) / the bake's weight in a cell, in samples (default 2) |
 | `--opt accumrefine=n` / `accumrefineprior=w` | accum, experimental: a full cell hands its samples on to cells up to n levels finer (default 0, off) / the coarser estimate's weight in a finer cell (default 4) |
 | `--opt taa=1` | screen-space TAA over any method (the "1 sample + TAA" baseline is `--knob 1 --opt method=direct --opt taa=1`) |
 | `--opt taaalpha=a` / `taaclamp=0` | TAA: the new frame's weight (default 0.1) / turn off the 3 x 3 neighbourhood clamp |
-| `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
-| `--opt ballsegments=n` | the balls' mesh: segments across a cube face (default 32 where they bulge, 16 round; 64 was the default until 2026-12-05 and tripled a mix run's room pass with its tiny triangles). The bulge's footprint is 4.9 cm whatever n |
-| `--opt autocatchup=X` | the most the bake budget grows by while the stirrers or the mixer run (default 1.5, at most `bakecatchup`) |
-| `--opt present=mailbox\|fifo\|immediate` | the window's present mode (default mailbox, falling back to fifo where it isn't offered). Under fifo a frame that misses a refresh waits for the next, so on a 144 Hz screen a 7 ms frame shows at 72 fps; mailbox shows it at the next refresh, without tearing. immediate: vsync off |
-| `--opt settle=s` | walls and balls scenes: once the strokes have been still for s seconds, the `recent` ones are baked too (default 0.5; 0 off; always off in the room scene, as the evaluation measured). Two idle balls at 1080p: room pass 3.6 → 1.3 ms |
-| `--opt bakeres=t` | bake texels per metre (default 256) |
-| `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |
-| `--opt bakems=X` | bake budget: ms of bake pass a frame when the bake boundary moves forward (default 4; 0 bakes every tile in one frame) |
-| `--opt bakecatchup=X` | the most the bake budget grows by while catching up with a long direct window (default 4; 1 never grows it) |
-| `--opt bakebudget=N` | a fixed budget of N tiles a frame instead of `bakems` (0 bakes every tile in one frame) |
-| `--opt bakecheck=1` | self-test: move the boundary over the unbaked strokes through the budget, then check the atlas matches a full bake byte for byte at every mip level |
-| `--opt frames=N` | headless: frames timed per pass (default 240) |
-| `--opt accumulate=N` | headless reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
-| `--opt eye=x,y,z` / `look=x,y,z` | camera position and the point it looks at, metres (default 0,1.6,3.5 looking at 0,1.4,-4) |
-| `--opt strokes=f.txt` | load strokes from a file (the format F5 writes). With a file the room starts with no design, on the drops ground |
-| `--opt seams=glued\|cut` | the sphere's cube-net seams: `glued` (default in the room) lets the marbling run on over them (see Glued seams under Ink ball); `cut` is the original net with hard seams (default with a stroke file). The ink ball needs `glued`. `evaluate.py` pins `cut` |
-| `--opt plain=list` | surfaces drawn as plain stone blocks instead of marbling, comma-separated as `solo` names them, or `none`. Default `floor,pedestal` in the room; `none` with a stroke file. A plain surface gets no design strokes and can't be painted. `evaluate.py` pins `plain=none`, so its numbers stay comparable with earlier runs |
-| `--opt design=d` | the strokes the room starts with: `gallery` (default with no stroke file), `none`, or one recipe on every surface: `chevron`, `nonpareil`, `feather`, `swirl`. See Design and ground |
-| `--opt ground=g` | base paint: `stone` (default with a design) or `drops` (default with `design=none`) |
-| `--opt designscale=k` | draw the design and the stone ground k times larger than the original fine version (default 3; 1 reproduces numbers from before 2026-12-01) |
-| `--opt savestrokes=f.txt` | write the strokes as loaded, design included (e.g. for `reference/mixwell_ref.py`) |
-| `--opt walk=1` | headless: the timed frames follow the scripted walk once (seven views: overview, wall close-ups, sphere, floor, curved wall, pillar). With `paint=1`, paint at the crosshair while walking |
-| `--opt walkat=t` | place the camera at walk time t in [0, 1), e.g. for a reference image of one of the walk's views |
-| `--opt walkend=t` | with `walk=1`: walk only [0, t) over the timed frames, then `--save` the frame at t (as a player arriving there sees it) |
-| `--opt csv=f.csv` | headless: one row a timed frame (each pass's ms, CPU stroke update, strokes / baked / direct) |
-| `--opt overlay=1` | start with the F3 overlay on |
-| `--opt seglen=m` | live painting: metres of drag per committed segment (default 0.03) |
-| `--opt brushr=m` | live painting: brush radius in metres, one tine's radius or half a comb's width (default 0.12 in the window, 0.03 headless so the paint benchmarks stay comparable; `[` / `]` change it in the window) |
-| `--opt tines=n` / `tineshare=s` | live painting: a rigid comb of n tines across the brush (default 1) / each tine's radius as a share of the gap between tines (default 0.5). R cycles presets in the window |
-| `--opt paintpath=p` | with `paint=1`: `lissajous` (default, the benchmark's figure) or `line`, a straight pull through the aim point, the classic comb move |
-| `--opt timelapse=1` / `timelapseend=f` | headless: the timed frames replay the room's strokes from the bare ground (see Time-lapse) / stop at share f, so `--save` shows it part way |
-| `--opt inkball=n` | the ink ball (see below): n stirrers (1–8) stir the sphere from the start. Headless, the timed frames stir 1/60 s each. Needs the sphere (not `props=0`; `solo` only on the sphere) |
-| `--opt pulledge=m` | the left-button pull, scripted: the crosshair starts on the ball's centre and sweeps sideways m metres over the timed frames with the button held (let go on the last), so it paints across the ball, runs off its edge and pulls it out. `--save` then looks back at the ball. A negative m sweeps the other way, towards the second ball, so with `--opt eye=-2.2,1.5,1.3` (square in front of the pair) the arm presses on it and they trade ink |
-| `--opt balls=1\|2` | a second ball on its own pedestal ("sphere2", surface 7), 20 cm from the first (default 2 in the room with glued seams, 1 with a stroke file or `seams=cut`). Pull an arm from one into the other and each touch drops the other's ink on both (see Two balls) |
-| `--opt contactdrop=m` | the radius of the ink drops a touch lays (default 0.06) |
-| `--opt mixballs=1` / `mixtine=m` / `mixdrop=m` | the ball mixer (J): start a run at once (the timed frames advance it; `frames=960` is a whole run), the picture taken after it / the comb's tine radius (default 0.08) / the radius of the drops its tines carry over (default 0.05). Needs the two balls |
-| `--opt neck=m` | the neck between the two balls: the widest gap it closes, in metres (default 0.10, at most 0.12; 0 turns it off) |
-| `--opt afterframes=n` / `endeye=x,y,z` / `endlook=x,y,z` | with `pulledge`: n more 60ths of a second with the button up before the picture (so the tension and the neck settle), and where the picture is taken from and looks at |
-| `--opt sculptstretch=k` / `tension=r` | sculpting: how far a triangle may stretch, in times its rest size (default 6) / surface tension, the share of the way each vertex's offset from round moves to its neighbours' mean every 60th of a second (default 0.1; 0 turns it off) |
-| `--opt pulls=n` / `pulllen=m` / `sculptr=m` | sculpting, scripted: n arms pulled out of the ball at start-up, each gripped from outside and dragged 40 times along a path out and curling sideways, m metres long (default 0.35) / the grab radius (default 0.12 here; in the window it fixes the right-drag's radius instead of following the brush) |
-| `--opt inkballpre=s` / `inkballmax=n` / `inkballr=m` | ink ball: start already stirred for s seconds (laid at load, baked at start-up) / segments a run makes before it stops (default 1200) / the stirrers' tine radius (default 0.05) |
-| `--opt inkbulge=m` | the ball's bulge: metres per unit of ink luminance (default 0.2 wherever the seams are glued, so in the room; 0 for a round ball). A bulging ball has 64 segments a face instead of 16. Needs `seams=glued` |
-| `--opt timelapsesec=s` | window: seconds T's time-lapse takes (default 20) |
-| `--opt shading=s` | `studio` (default: key, fill and ambient light, ambient occlusion, a tone curve, a vignette) or `plain` (flat diffuse light; the evaluation and the Python comparisons use it) |
-| `--opt ao=a` / `vignette=v` | studio shading: ambient occlusion strength (default 1; 0 with `solo`) / darkening at the frame's corners (default 0.35) |
-| `--opt relief=mm` / `gloss=g` | studio shading: raised ink, the height of the lightest ink in mm (default 2; 0 turns it off) / the key light's glint on the ink (default 0.25) |
-| `--opt solo=s` | one surface alone: `floor`, `back`, `left`, `curved`, `sphere`, `pedestal` or `pillar`. The others aren't drawn or picked, only that surface's strokes are kept, and the camera frames it (unless `eye`/`look`/`walkat` are given). For the topology ablation |
-| `--opt paint=1` | headless benchmark: the timed frames paint a live curve on the surface under the crosshair, then report the CPU stroke update and how often the bake ran; `--save` gets the painted result |
-| `--opt paintspeed=m` | with `paint=1`: metres of drag a frame (default 0.015, about 0.9 m/s at 60 fps) |
-| `--opt scene=walls\|balls\|room` | the scene (see Scenes above). Default: room with a stroke file, `props=0`, `solo`, `balls=1` or `seams=cut`; balls with `inkball`, `mixballs`, `pulledge` or `pulls`; else walls. walls and balls refuse the room's old setups, and walls refuses the ball options |
-| `--opt props=0` | leave out the sphere, pedestal and pillar (the original 4-surface room, for earlier measurements) |
-| `--size WxH` | render size, e.g. `1920x1080` (default 1280x720) |
 | `--opt binning=0` | walk every stroke instead of the stroke grid (a reference: renders are bit-identical) |
 | `--opt cell=h` | stroke grid cell edge in metres (default 0.25) |
 
-### Keys
+**GPU timing.** Every pass is wrapped in a pair of GPU timestamps (`src/core/PassTimer.h`), with `frame` spanning all of them. To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src/imc.cpp`.
 
-| Key | Action |
-| :- | :- |
-| Mouse | look around (the cursor is captured, first-person style) |
-| W A S D | walk (5 m/s) |
-| Space / C | up / down |
-| Shift | run (3x) |
-| Scroll | walking speed; while gripping the ball (right button), pulls the grip nearer (up) or pushes it away (down), 5 cm a notch |
-| Left button held | paint live: move the crosshair and a curve follows it, one segment at a time (see Live painting). On the ball, keep dragging off its edge and the curve pulls the ball out after it; drag back or scroll down to pull it in (see Sculpting the ball) |
-| [ / ] | brush radius down / up (x1.25, 0.5–25 cm; default 12 cm, `--opt brushr=m`). The ring around the crosshair shows the brush's size |
-| R | brush presets: one tine (24 cm), a 5-tine rake (50 cm), a 9-tine comb (50 cm) |
-| T | time-lapse: replay the room's strokes from the bare ground over 20 s; T again finishes it |
-| I | ink ball: the sphere stirs itself, or stops; a run stops by itself after `inkballmax` segments. The ball bulges with or without stirring (`--opt inkbulge=0` for a round one) |
-| Right button held on a ball | sculpt without painting: the gripped point follows the crosshair at the distance it was gripped from, so turning, walking and the wheel pull the ball out into arms or push it in (see Sculpting the ball). The grab radius is the brush's ([ / ], at least 6 cm) |
-| X held | the ball eases back to round (time constant 0.4 s); let go to keep it part way |
-| N | swap the walls and the two floating balls (each scene keeps its strokes and its own view; the ink ball and the mixer stop in the walls) |
-| J | mix the two balls: a comb spins over both for 16 s and carries their paints from one to the other (see Mixing the two balls); J again stops it |
-| Backspace / Delete | undo the last curve / clear all strokes |
-| F5 | save the strokes to `report/strokes.txt` |
-| F3 | debug overlay: drag in progress (orange), recorded strokes (blue); the brush ring is always on in the window |
-| M / B | cycle direct / baked / hybrid / select / accum / bake every stroke now |
-| Tab | free / recapture the mouse |
-| 0 | marble |
-| 1 | tray UV (1 colour cycle per metre) |
-| 2 | pixel footprint heat map (blue 1 mm/px to red 10 cm/px) |
-| 3 | normals |
-| F12 | save `report/room.png` |
-| Esc | quit |
+## How it works
 
-Shaders hot-reload on save: edit anything in `shaders/` while the window is open.
-
-### GPU timing
-
-Every pass is wrapped in a pair of GPU timestamps (`src/core/PassTimer.h`), with `frame` spanning all of them.
-- **In the window:** the title bar shows each pass's median and p99 ms over the last 240 frames. The same table is printed when the window closes.
-- **Headless:** `--headless` prints the table directly.
-
-To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src/imc.cpp`.
-
-## Layout
+### Code layout
 
 | Path | What |
 | :- | :- |
@@ -224,7 +270,7 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
   - They paint through the player's `Painter` (6 cm chained segments plus a live tail), so the ball is ordinary strokes on the sphere's tray: every method, the bake, undo and F5 treat them like painted ones. Hybrid draws the recent ones directly and bakes the rest in the background.
   - A path is mapped to the tray by `cubeSphereUV()` (`Mesh.h`), the same map the mesh is built with. At an outer edge of the net the curve runs on: its last point moves into the frame of the face beyond (see Seams below).
   - A run stops after `inkballmax` segments (1,200 by default, about 70 s with 4 stirrers), so the ball's stroke count stays bounded. I starts another run, but each run adds about 1,200 strokes and makes the ball slower to draw (see Cost).
-- **Bulge** (`room.vert`; the room's default since 2026-12-04, with or without the ink ball, wherever the seams are glued; `--opt inkbulge=0` or `seams=cut` for a round ball; a bulging sphere has 64 segments a face instead of 16):
+- **Bulge** (`room.vert`; the room's default since 2026-12-04, with or without the ink ball, wherever the seams are glued; `--opt inkbulge=0` or `seams=cut` for a round ball; a bulging sphere has 32 segments a face instead of 16, 64 until 2026-12-05):
   - Unstirred, the ball holds the design's spirals in relief.
   - Cost at 1080p: default view room pass 1.15 vs 0.93 ms round (p99 2.3 vs 1.0 ms); sphere close-up (`solo=sphere`) 6.8 vs 2.4 ms. Picking a point on the finer sphere costs about 0.27 ms of CPU instead of 0.01 ms.
   - The studio look decides which side of a mesh it lights from the triangle, not the smooth normal: a normal leaning past the outline used to be flipped and lit the rim black. It is leaned back to facing the camera instead (`look.glsl`). That also fixes a few black outline pixels on the round sphere and the pillar.
@@ -264,6 +310,7 @@ The ball can be pulled into shape: arms, horns, dents, in any direction (`src/ut
 - **With the paint brush (left button):** paint on the ball as usual. Keep dragging past its edge, and the curve pulls the ball out after it like taffy. The material point under the brush when it left the ball is gripped at the distance it was at, and follows the crosshair until you let go. Drag back towards the ball, or scroll down, to pull it back in. While the ball is gripped the brush paints nothing, so the curve ends where it left the ball, and the arm carries the fresh ink out with it.
 - **Without painting (right button):** press on the ball to grip the point under the crosshair, then turn, walk or scroll.
 - **Headless:** `--opt pulledge=m` scripts the left-button pull, and `--opt pulls=n` pulls n curling arms at start-up.
+- **In the balls' orbit viewer** the cursor takes the crosshair's place: the grip follows the ray through it, and a drag that starts off the balls turns the camera instead (`--opt orbit=0` for the crosshair).
 - **The grab** is a bi-scale regularized Kelvinlet (de Goes & James, "Regularized Kelvinlets", SIGGRAPH 2017): the closed-form displacement of an elastic body (Poisson ratio 0.45) under a point force, regularized at radius ε minus the same at 2ε. It falls off fast (about 27% of the drag one radius to the side, 1% at two), so it doesn't move the whole ball. It is scaled so that the gripped point moves by exactly the drag.
 - **No folds:** a drag is applied in steps of at most ε/5. Each step is a small smooth displacement, so the composition is a smooth flow, the way Mixwell composes small brush steps. A frame drags the grip at most 10 cm; a faster swing catches up over the next frames.
 - **A limit, like ink's:** the mesh can't hold a strand thinner than its vertex spacing (about 1.2 cm at 64 segments a face). Pulled on without end, its tip triangles used to stretch and fold into shards. Now a step is kept only if no triangle stretches past `sculptstretch` times its rest size (6) and none turns over. Otherwise it is halved, up to three times, and then the pull stops: the arm has reached its limit and tapers to a thin tip, as a pulled ink filament does. Pulled 15 cm further past the limit, the grip lets go, like taffy snapping.
@@ -290,9 +337,9 @@ The ball can be pulled into shape: arms, horns, dents, in any direction (`src/ut
   - **Tine size:** the tines are 8 cm. At 4 cm they barely mark the room-scale design.
   - **Cost:** at 1080p a run's GPU frame is 10.0 ms median and 20.6 ms p99: the room pass 6.7 / 12.2 ms (the strokes not yet baked, drawn direct) and the bake 4.1 / 11.5 ms (its catch-up capped at 1.5x, `autocatchup`). See docs/LOG.md, 2026-12-05.
   - **Unchanged without it:** with no run, everything renders byte-identical to before.
-  - **Try it:** `./build/imc` and press J, or headless `./build/imc --headless --opt mixballs=1 --opt frames=960 --opt eye=-2.2,3.2,0.6 --opt look=-2.2,1.3,-1.2 --save report/mixed.png`.
+  - **Try it:** `./build/imc`, N, then J, or headless `./build/imc --headless --opt mixballs=1 --opt frames=960 --opt eye=-2.2,3.2,0.6 --opt look=-2.2,1.3,-1.2 --save report/mixed.png`.
 - **Try the two balls:** `./build/imc --headless --opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9 --opt afterframes=600 --opt endeye=-2.2,2.5,0.3 --opt endlook=-2.2,1.4,-1.2 --save report/fused.png`.
-- **Try it:** `./build/imc` and paint across the ball and off its edge, or headless `./build/imc --headless --opt eye=-1.6,1.5,0.8 --opt pulledge=1.4 --opt frames=120 --opt brushr=0.12 --save report/pulledge.png`, or `./build/imc --headless --opt pulls=4 --opt sculptr=0.18 --opt pulllen=0.45 --opt eye=-3.2,1.9,0.3 --opt look=-1.6,1.4,-1.2 --save report/sculpt.png`.
+- **Try it:** `./build/imc --opt scene=balls` and paint across a ball and off its edge, or headless `./build/imc --headless --opt eye=-1.6,1.5,0.8 --opt pulledge=1.4 --opt frames=120 --opt brushr=0.12 --save report/pulledge.png`, or `./build/imc --headless --opt pulls=4 --opt sculptr=0.18 --opt pulllen=0.45 --opt eye=-3.2,1.9,0.3 --opt look=-1.6,1.4,-1.2 --save report/sculpt.png`.
 
 #### Design and ground
 

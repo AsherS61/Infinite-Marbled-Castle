@@ -195,6 +195,7 @@ void runWindow(const Device& dev,
     glfwGetCursorPos(win.handle, &lastX, &lastY);
   };
   if (hooks.fly != nullptr) capture(true);
+  bool viewing = false;  // hooks.viewer() last frame
 
   while (windowOpen(win)) {
     Clock::time_point now = Clock::now();
@@ -221,6 +222,12 @@ void runWindow(const Device& dev,
       params.eye  = glm::vec4(hooks.camera->eye(), 1.0f);
     }
     if (hooks.fly != nullptr) {
+      // Into an orbit viewer the cursor is freed; back out of it, captured again.
+      bool view = hooks.viewer && hooks.viewer();
+      if (view != viewing) {
+        viewing = view;
+        capture(!view);
+      }
       double x = 0.0;
       double y = 0.0;
       glfwGetCursorPos(win.handle, &x, &y);
@@ -228,7 +235,7 @@ void runWindow(const Device& dev,
       lastX    = x;
       lastY    = y;
       if (pendingScroll != 0.0 && hooks.onScroll && hooks.onScroll(pendingScroll)) pendingScroll = 0.0;
-      if (pendingScroll != 0.0)
+      if (pendingScroll != 0.0 && !viewing)
         hooks.fly->speed = std::clamp(hooks.fly->speed * std::pow(1.2f, static_cast<float>(pendingScroll)),
                                       0.25f, 50.0f);
       pendingScroll = 0.0;
@@ -238,7 +245,7 @@ void runWindow(const Device& dev,
                      held(GLFW_KEY_W) - held(GLFW_KEY_S));
       if (glm::length(move) > 1.0f) move = glm::normalize(move);
       float run = held(GLFW_KEY_LEFT_SHIFT) > 0.0f ? 3.0f : 1.0f;
-      hooks.fly->walk(move * run, std::min(step.count(), 0.1f));
+      if (!viewing) hooks.fly->walk(move * run, std::min(step.count(), 0.1f));
 
       params.view = hooks.fly->view();
       params.eye  = glm::vec4(hooks.fly->eye(), 1.0f);
@@ -252,7 +259,7 @@ void runWindow(const Device& dev,
     keys.swap(pendingKeys);
     for (int key : keys) {
       if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(win.handle, GLFW_TRUE);
-      else if (key == GLFW_KEY_TAB && hooks.fly != nullptr) capture(!captured);
+      else if (key == GLFW_KEY_TAB && hooks.fly != nullptr && !viewing) capture(!captured);
       else handleKey(key, params, dev, target, hooks);
     }
 

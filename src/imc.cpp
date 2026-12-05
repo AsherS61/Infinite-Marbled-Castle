@@ -154,6 +154,10 @@ struct Room {
 static constexpr float     PEDESTAL_R = 0.3f;  // metres
 static constexpr float     PEDESTAL_H = 1.0f;
 static constexpr float     SPHERE_R   = 0.5f;
+// The balls' orbit viewer (window): nearest and furthest the eye comes to the point between
+// the balls. At the nearest, a side view still clears a bulging ball (1.1 m out, plus ink).
+static constexpr float     ORBIT_NEAREST  = 1.2f;
+static constexpr float     ORBIT_FURTHEST = 6.0f;
 static constexpr std::uint32_t SPHERE_SEGMENTS = 16;  // per cube face
 static constexpr float     PILLAR_R   = 0.35f;
 static const glm::vec3     PEDESTAL_AT(-1.6f, 0.0f, -1.2f);  // floor point under the sphere
@@ -820,6 +824,11 @@ int main(int argc, char** argv) {
     }
     if (glm::length(look - eye) < 1e-6f) throw std::runtime_error("--opt look= must differ from eye");
     FlyCamera cam = FlyCamera::looking(eye, look);
+    // The window's balls scene is an orbit viewer (--opt orbit=0: first-person there too):
+    // the cursor is free, a drag that starts off the balls turns the camera about the point
+    // between them, and a press on a ball paints or pulls it under the cursor.
+    bool orbitBalls  = !(args.options.count("orbit") && args.options.at("orbit") == "0");
+    bool pointerView = false;  // this frame aims through the cursor: no crosshair
 
     Params params{};
     params.scene      = glm::vec4(static_cast<float>(scene), 0.0f, 0.0f, 0.0f);
@@ -1433,8 +1442,10 @@ int main(int argc, char** argv) {
       if (touches++ == 0) std::cout << label("sculpt") << "the balls touch: trading ink" << std::endl;
     };
     // Moves the balls for this frame, then aims (at the new shapes): returns aimAt()'s result.
-    auto sculptFrame = [&](bool left, bool right, bool easing, float dt, glm::vec3* world) {
-      if (ballList.empty()) return aimAt(roomData, cam, world);
+    // `pointer`'s forward is the aim: the crosshair's (the camera), or in the balls' orbit
+    // viewer the ray through the cursor.
+    auto sculptFrame = [&](const FlyCamera& pointer, bool left, bool right, bool easing, float dt, glm::vec3* world) {
+      if (ballList.empty()) return aimAt(roomData, pointer, world);
       sculptClock += dt;
       std::vector<bool> moved(ballList.size(), false);
       // The balls' own shapes, without the neck between them (laid back on below).
@@ -1451,7 +1462,7 @@ int main(int argc, char** argv) {
         // Scrolling up brings the grip nearer: the ball comes out towards you.
         hand.dist   = std::max(SCULPT_NEAREST, hand.dist - SCULPT_SCROLL * static_cast<float>(hand.scroll));
         float     eps   = sculptR > 0.0f ? sculptR : std::max(paintSettings.radius, SCULPT_MIN_R);
-        glm::vec3 delta = cam.eye() + hand.dist * cam.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
+        glm::vec3 delta = pointer.eye() + hand.dist * pointer.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
         // A fast swing doesn't drag metres in one frame (hundreds of steps): the grip follows
         // at most SCULPT_MAX_DRAG a frame and catches up over the next ones.
         if (glm::length(delta) > SCULPT_MAX_DRAG) delta *= SCULPT_MAX_DRAG / glm::length(delta);
@@ -1465,7 +1476,7 @@ int main(int argc, char** argv) {
           moved[hand.ball] = true;
           // At its limit the arm stops; pulled on well past that, the grip lets go like taffy
           // and the arm is left to the surface tension.
-          glm::vec3 behind = cam.eye() + hand.dist * cam.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
+          glm::vec3 behind = pointer.eye() + hand.dist * pointer.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
           // Pressed on the other ball, it is the ball that stops the arm, not its limit: it holds.
           if (!whole && !touched.contact.touching && glm::length(behind) > SCULPT_SNAP) {
             hand.snapped = true;
@@ -1517,7 +1528,7 @@ int main(int argc, char** argv) {
       }
 
       RayHit    ray{};
-      glm::vec4 aim    = aimAt(roomData, cam, world, &ray);
+      glm::vec4 aim    = aimAt(roomData, pointer, world, &ray);
       int       onBall = -1;
       for (std::size_t k = 0; k < ballList.size() && aim.w == AIM_HIT; ++k)
         if (static_cast<std::uint32_t>(aim.z) == ballList[k].surface) onBall = static_cast<int>(k);
@@ -1525,7 +1536,7 @@ int main(int argc, char** argv) {
       if (onBall >= 0) {
         const Ball& ball = ballList[static_cast<std::size_t>(onBall)];
         here = gripOf(ball.sculpt, roomData.mesh, (3 * ray.triangle - roomData.surfaces[ball.surface].firstIndex) / 3,
-                      cam.eye() + ray.t * cam.forward());
+                      pointer.eye() + ray.t * pointer.forward());
       }
       auto start = [&](int button, std::size_t ball, Grip grip, float dist) {
         hand.gripping = true;
@@ -1860,8 +1871,10 @@ int main(int argc, char** argv) {
       }
 
       t = beginTimed(cmd, timer, "overlay");
-      bindProgram(cmd, crossProg, descs.set);
-      drawFullscreen(cmd);
+      if (!pointerView) {
+        bindProgram(cmd, crossProg, descs.set);
+        drawFullscreen(cmd);
+      }
       endTimed(cmd, timer, t);
 
       endPass(cmd);
@@ -2064,7 +2077,7 @@ int main(int argc, char** argv) {
         bool      down = i + 1 < timedFrames;
         glm::vec3 world(0.0f);
         Stopwatch watch;
-        glm::vec4 aim = sculptFrame(down, false, false, static_cast<float>(INKBALL_STEP_S), &world);
+        glm::vec4 aim = sculptFrame(cam, down, false, false, static_cast<float>(INKBALL_STEP_S), &world);
         ballLook(params);
         uploadBuffer(uniform, &params, sizeof(Params));
         BrushSample brush{};
@@ -2122,7 +2135,7 @@ int main(int argc, char** argv) {
       for (int k = 0; k < after; ++k) {
         glm::vec3 world(0.0f);
         Stopwatch watch;
-        sculptFrame(false, false, false, static_cast<float>(INKBALL_STEP_S), &world);
+        sculptFrame(cam, false, false, false, static_cast<float>(INKBALL_STEP_S), &world);
         applyPaint(BrushSample{}, INKBALL_STEP_S);
         afterMs.push_back(watch.ms());
       }
@@ -2269,7 +2282,9 @@ int main(int argc, char** argv) {
                         "right-drag the ball: pulls it without painting (walk or scroll to pull further / push in),\n"
                         "hold X: the ball eases back to round\n"
                         "J: a comb spins over both balls and mixes their paints (J again stops it)\n"
-                        "N: swaps the walls and the two floating balls (each keeps its strokes and its view)";
+                        "N: swaps the walls and the two floating balls (each keeps its strokes and its view)\n"
+                        "in the balls the cursor is free: drag off the balls to turn round them, scroll to zoom,\n"
+                        "press on a ball to paint (left) or pull (right) it under the cursor";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, roomTaaProg);
@@ -2420,10 +2435,34 @@ int main(int argc, char** argv) {
       Stopwatch   sinceTitle;
       Stopwatch   sinceFrame;  // the ink ball stirs by real time
       Stopwatch   sinceSculpt;
+      // The balls' orbit viewer: the camera turns about the point between the balls. A press
+      // off the balls orbits until it is let go; one on a ball paints or pulls as ever.
+      OrbitCamera orbit{};
+      bool        orbiting  = false;  // a drag that started off the balls
+      bool        pressWas  = false;
+      bool        viewWas   = false;
+      glm::dvec2  cursorWas(0.0);
+      hooks.viewer = [&] { return orbitBalls && scene == SCENE_BALLS; };
       hooks.onScroll = [&](double dy) {
-        if (!hand.gripping) return false;
-        hand.scroll += dy;
+        if (hand.gripping) {
+          hand.scroll += dy;
+          return true;
+        }
+        if (!hooks.viewer()) return false;
+        orbit.zoom(static_cast<float>(dy));
         return true;
+      };
+      // The ray through the cursor, as a camera at the eye looking along it.
+      auto cursorRay = [&](const Params& p, glm::dvec2 at) {
+        int w = 1;
+        int h = 1;
+        glfwGetWindowSize(handle, &w, &h);
+        glm::vec2 ndc(2.0f * static_cast<float>(at.x) / static_cast<float>(std::max(w, 1)) - 1.0f,
+                      2.0f * static_cast<float>(at.y) / static_cast<float>(std::max(h, 1)) - 1.0f);
+        glm::mat4 inv  = glm::inverse(p.proj * p.view);
+        glm::vec4 onNear = inv * glm::vec4(ndc, 1.0f, 1.0f);  // reversed Z: 1 is the near plane
+        glm::vec4 onFar  = inv * glm::vec4(ndc, 0.5f, 1.0f);
+        return FlyCamera::looking(cam.eye(), cam.eye() + (glm::vec3(onFar) / onFar.w - glm::vec3(onNear) / onNear.w));
       };
       hooks.onFrame = [&](Params& live) {
         // runWindow waits for each frame's submit, so last frame's timestamps are ready.
@@ -2438,8 +2477,41 @@ int main(int argc, char** argv) {
         bool      right = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
         float     dt    = static_cast<float>(std::min(sinceSculpt.ms() / 1000.0, 0.25));
         sinceSculpt.restart();
+        // The balls' orbit viewer moves the camera and aims through the cursor.
+        bool      viewing = hooks.viewer();
+        FlyCamera pointer = cam;
+        if (viewing) {
+          if (!viewWas) {
+            orbit             = OrbitCamera::looking(cam.eye(), ballsMid);
+            orbit.minDistance = ORBIT_NEAREST;
+            orbit.maxDistance = ORBIT_FURTHEST;
+            orbit.distance    = std::clamp(orbit.distance, ORBIT_NEAREST, ORBIT_FURTHEST);
+            orbiting          = false;
+          }
+          glm::dvec2 at(0.0);
+          glfwGetCursorPos(handle, &at.x, &at.y);
+          if (!viewWas) cursorWas = at;
+          bool pressed = left || right;
+          if (pressed && !pressWas)
+            orbiting = !hand.gripping && aimAt(roomData, cursorRay(live, at)).w != AIM_HIT;
+          if (!pressed) orbiting = false;
+          pressWas = pressed;
+          if (orbiting) {
+            orbit.orbit(static_cast<float>(at.x - cursorWas.x), static_cast<float>(at.y - cursorWas.y));
+            left = right = false;
+          }
+          cursorWas  = at;
+          float speed = cam.speed;
+          cam         = FlyCamera::looking(orbit.eye(), orbit.target);
+          cam.speed   = speed;
+          live.view   = cam.view();
+          live.eye    = glm::vec4(cam.eye(), 1.0f);
+          pointer     = cursorRay(live, at);
+        }
+        viewWas     = viewing;
+        pointerView = viewing;
         glm::vec3 world(0.0f);
-        glm::vec4 aim = sculptFrame(left, right, glfwGetKey(handle, GLFW_KEY_X) == GLFW_PRESS, dt, &world);
+        glm::vec4 aim = sculptFrame(pointer, left, right, glfwGetKey(handle, GLFW_KEY_X) == GLFW_PRESS, dt, &world);
         ballLook(live);
         BrushSample brush{};
         brush.down    = left && !leftHolds();
