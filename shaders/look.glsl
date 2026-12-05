@@ -28,7 +28,11 @@ float lkRoomDistance(vec3 p) {
     d = min(d, length(p.xz - LK_PILLAR) - LK_PILLAR_R);
     vec2 q = vec2(length(p.xz - LK_PEDESTAL) - LK_PEDESTAL_R, abs(p.y - 0.5 * LK_PEDESTAL_H) - 0.5 * LK_PEDESTAL_H);
     d = min(d, min(max(q.x, q.y), 0.0) + length(max(q, 0.0)));
-    d = min(d, length(p - LK_SPHERE) - LK_SPHERE_R);
+    // A sculpted ball (look2.z: its surface id + 1) has left the round one: on the ball itself
+    // the round one would shade its pulled arms and dents, so it is left out there (a round
+    // ball doesn't occlude itself, so this costs the round case nothing).
+    if (!(u.look2.z > 0.5 && float(drawSurface()) + 1.0 == u.look2.z))
+      d = min(d, length(p - LK_SPHERE) - LK_SPHERE_R);
   }
   return d;
 }

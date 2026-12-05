@@ -44,6 +44,8 @@ struct FrameHooks {
   std::function<void(const std::vector<std::string>&)> onReload;
   std::function<void(int, Params&)>                    onKey;
   std::function<void(Params&)>                         onFrame;
+  // The scroll wheel, first-person: true if the app used it (else it changes walking speed).
+  std::function<bool(double)>                          onScroll;
   std::string                                          extraKeys;
   std::string                                          savePath;
   OrbitCamera*                                         camera = nullptr;

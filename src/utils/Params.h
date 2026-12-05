@@ -23,7 +23,7 @@ struct Params {
   glm::mat4     prevViewProj{1.0f};  // TAA: last frame's unjittered projection * view
   glm::vec4     taa{0.0f};           // TAA: x blend weight of the new frame (0: no history), y clamp on, zw jitter in pixels
   glm::vec4     look{0.0f};          // mode 0 shading: x studio look on, y props in the room (AO), z AO strength, w vignette
-  glm::vec4     look2{0.0f};         // studio look: x raised-ink height, metres per unit of ink luminance, y gloss
+  glm::vec4     look2{0.0f};         // studio look: x raised-ink height, metres per unit of ink luminance, y gloss, z sculpted ball id + 1 (0: round)
   glm::vec4     inkball{0.0f};       // the sphere: x ink-ball bulge, metres per unit of ink luminance (0 off), y its surface id, z a cube face's edge on the tray (0: seams cut), w segments a face
 };
 

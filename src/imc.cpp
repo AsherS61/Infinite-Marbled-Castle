@@ -8,6 +8,7 @@
 #include "utils/CubeSeams.h"
 #include "utils/Design.h"
 #include "utils/Painter.h"
+#include "utils/Sculpt.h"
 #include "utils/Stroke.h"
 #include "utils/StrokeGrid.h"
 #include "utils/image.h"
@@ -63,6 +64,18 @@ static constexpr std::uint32_t INKBALL_RUN             = 1200;   // segments a r
 static constexpr float         INKBALL_BULGE           = 0.2f;   // metres of bulge per unit of ink luminance (--opt inkbulge=)
 static constexpr std::uint32_t INKBALL_SPHERE_SEGMENTS = 64;     // per cube face, so the bulge has vertices to move
 static constexpr double        INKBALL_STEP_S          = 1.0 / 60.0;  // stirring advances in steps of at most this
+// Sculpting the ball (src/utils/Sculpt.h): right-drag in the window, --opt pulls= headless.
+static constexpr float         SCULPT_MIN_R   = 0.06f;  // metres: the grab radius is the brush's, at least this (--opt sculptr= fixes it)
+static constexpr float         SCULPT_SCROLL  = 0.05f;  // metres the grip comes nearer per notch of the wheel
+static constexpr float         SCULPT_NEAREST = 0.2f;   // metres: the grip comes no nearer than this
+static constexpr float         SCULPT_MAX_DRAG = 0.1f;  // metres the grip moves a frame at most (it catches up over the next ones)
+static constexpr float         SCULPT_STRETCH = 6.0f;   // a triangle stretches at most this many times its rest size (--opt sculptstretch=)
+static constexpr float         SCULPT_SNAP    = 0.15f;  // metres: a grip held at its limit lets go once the crosshair is this far past it
+static constexpr float         SCULPT_TENSION = 0.1f;   // surface tension: share of the way to the neighbours' mean a 60th of a second (--opt tension=)
+static constexpr float         SCULPT_SETTLE  = 0.4f;   // seconds: held X eases the ball round with this time constant
+static constexpr float         PULL_RADIUS    = 0.12f;  // --opt pulls=: the grab radius (--opt sculptr=)
+static constexpr float         PULL_LENGTH    = 0.35f;  // --opt pulls=: metres each arm is pulled (--opt pulllen=)
+static constexpr int           PULL_STEPS     = 40;     // --opt pulls=: drag samples an arm takes, like frames of a drag
 static constexpr float         DESIGN_SCALE = 3.0f;   // the gallery and stone ground, this many times the original size (--opt designscale=)
 static constexpr float         CELL_SIZE    = 0.25f; // metres: stroke grid cell edge (--opt cell=)
 
@@ -203,11 +216,12 @@ static std::string passTitle(const PassTimer& timer) {
   return title.str();
 }
 
-// `world`, when given, gets the hit point in world space.
-static glm::vec4 aimAt(const Room& room, const FlyCamera& cam, glm::vec3* world = nullptr) {
+// `world`, when given, gets the hit point in world space, and `ray` the raycast's hit.
+static glm::vec4 aimAt(const Room& room, const FlyCamera& cam, glm::vec3* world = nullptr, RayHit* ray = nullptr) {
   RayHit hit{};
   if (!raycast(room.mesh, cam.eye(), cam.forward(), hit)) return glm::vec4(0.0f);
   if (world != nullptr) *world = cam.eye() + hit.t * cam.forward();
+  if (ray != nullptr) *ray = hit;
   std::uint32_t first = hit.triangle * 3;
   for (std::size_t s = 0; s < room.surfaces.size(); ++s)
     if (first >= room.surfaces[s].firstIndex &&
@@ -462,7 +476,66 @@ int main(int argc, char** argv) {
         std::fill_n(roomData.mesh.indices.begin() + other.firstIndex, other.indexCount, 0u);
       }
     }
+    // Sculpting (src/utils/Sculpt.h): the sphere, when it is in the room and in view, can be
+    // pulled into shape. --opt pulls=n pulls n arms out of it at start-up, the way a right-drag
+    // in the window does: each gripped from outside the ball and dragged PULL_STEPS times along
+    // a path out and curling sideways, --opt pulllen= metres long, --opt sculptr= the grab radius.
+    std::uint32_t sculptSurface = UINT32_MAX;
+    for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
+      if (std::string(roomData.surfaces[s].name) == "sphere" && (solo == roomData.surfaces.size() || solo == s))
+        sculptSurface = s;
+    Sculpt sculpt{};
+    if (sculptSurface != UINT32_MAX)
+      sculpt = makeSculpt(roomData.mesh, roomData.surfaces[sculptSurface].firstIndex,
+                          roomData.surfaces[sculptSurface].indexCount);
+    std::uint32_t pulls = args.options.count("pulls") ? std::stoul(args.options.at("pulls")) : 0;
+    // The limits on a pull and the surface tension (Sculpt.h).
+    float sculptStretch = args.options.count("sculptstretch") ? std::stof(args.options.at("sculptstretch")) : SCULPT_STRETCH;
+    if (!(sculptStretch > 1.0f)) throw std::runtime_error("--opt sculptstretch= must be > 1");
+    float sculptTension = args.options.count("tension") ? std::stof(args.options.at("tension")) : SCULPT_TENSION;
+    if (!(sculptTension >= 0.0f && sculptTension <= 1.0f)) throw std::runtime_error("--opt tension= wants 0..1");
+    if (pulls > 0 && sculptSurface == UINT32_MAX) throw std::runtime_error("--opt pulls= needs the sphere in view (props, no other solo)");
+    double pullGrabMs = 0.0, pullFrameMs = 0.0;
+    int    pullGrabs  = 0;
+    glm::vec3 ballCentre(0.0f);  // the round ball's centre (its vertices' mean)
+    for (const Vertex& v : sculpt.rest) ballCentre += v.pos;
+    if (!sculpt.rest.empty()) ballCentre /= static_cast<float>(sculpt.rest.size());
+    if (pulls > 0) {
+      float len = args.options.count("pulllen") ? std::stof(args.options.at("pulllen")) : PULL_LENGTH;
+      float eps = args.options.count("sculptr") ? std::stof(args.options.at("sculptr")) : PULL_RADIUS;
+      if (!(eps > 0.0f)) throw std::runtime_error("--opt sculptr= must be > 0");
+      glm::vec3 centre = ballCentre;
+      for (std::uint32_t k = 0; k < pulls; ++k) {
+        float     lon  = 2.0f * PI * static_cast<float>(k) / static_cast<float>(pulls) + 0.4f;
+        float     lat  = 0.3f;
+        glm::vec3 out(std::cos(lat) * std::sin(lon), std::sin(lat), std::cos(lat) * std::cos(lon));
+        glm::vec3 side = glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), out)) * (k % 2 == 0 ? 1.0f : -1.0f);
+        Grip      grip{};
+        float     t = 0.0f;
+        if (!gripAt(sculpt, roomData.mesh, centre + 2.0f * out, -out, grip, t)) continue;
+        glm::vec3 start = gripPoint(sculpt, roomData.mesh, grip);
+        for (int j = 1; j <= PULL_STEPS; ++j) {
+          float     f      = static_cast<float>(j) / PULL_STEPS;
+          glm::vec3 target = start + len * (f * out + 0.6f * f * f * side + 0.3f * f * f * glm::vec3(0.0f, 1.0f, 0.0f));
+          Stopwatch watch;
+          grab(sculpt, roomData.mesh, grip, target - gripPoint(sculpt, roomData.mesh, grip), eps, sculptStretch);
+          // Each drag sample is a frame of the window's pull, with its frame of surface tension.
+          if (sculptTension > 0.0f) tension(sculpt, roomData.mesh, sculptTension);
+          pullGrabMs += watch.ms();
+          ++pullGrabs;
+        }
+      }
+      Stopwatch watch;
+      refreshFrame(sculpt, roomData.mesh);
+      pullFrameMs = watch.ms();
+    }
     GpuMesh room     = uploadMesh(dev, roomData.mesh);
+    // The ball's vertices into the (host-visible) vertex buffer after it changes shape. Frames
+    // are submitted and waited for one at a time, so the buffer is not in use here.
+    auto uploadBall = [&] {
+      std::memcpy(static_cast<Vertex*>(room.vertices.mapped) + sculpt.first, roomData.mesh.vertices.data() + sculpt.first,
+                  sculpt.rest.size() * sizeof(Vertex));
+    };
 
     // --opt eye=x,y,z / look=x,y,z place the camera (metres), e.g. for close-up comparisons.
     auto vec3Option = [&](const char* name, glm::vec3 fallback) {
@@ -510,6 +583,12 @@ int main(int argc, char** argv) {
       float gloss    = args.options.count("gloss") ? std::stof(args.options.at("gloss")) : LOOK_GLOSS;
       params.look2   = glm::vec4(relief / 1000.0f, gloss, 0.0f, 0.0f);
     }
+    // A shaped ball no longer fits the round one in the studio look's occlusion (look.glsl):
+    // look2.z is its surface id + 1 while it is shaped, 0 while round.
+    auto ballLook = [&](Params& p) {
+      p.look2.z = sculpt.shaped ? static_cast<float>(sculptSurface + 1) : 0.0f;
+    };
+    ballLook(params);
     std::uint32_t seamSphere = UINT32_MAX;  // the glued sphere's id, if it is in the room
     if (seams == "glued" && props)
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s)
@@ -972,6 +1051,104 @@ int main(int argc, char** argv) {
       for (Painter& p : ink.stirrers) p.active = false;
     };
 
+    // Sculpting by hand (Sculpt.h), shared by the window and the headless --opt pulledge=1:
+    //  - Left button: a curve painted on the ball that runs off its edge pulls the ball out
+    //    after it, like taffy. The material point under the brush when it left the ball is
+    //    gripped at the distance it was at, and follows the crosshair until the button is
+    //    let go. Drag back towards the ball (or scroll down) to pull it back in. While the
+    //    ball is gripped the brush paints nothing, so the curve ends where it left the ball.
+    //  - Right button pressed on the ball grips the point under the crosshair the same way,
+    //    without painting.
+    //  - Scrolling while gripping brings the grip nearer (up) or pushes it away (down).
+    //  - Easing (X held in the window) brings the ball back towards round.
+    struct SculptHand {
+      bool   gripping = false;
+      int    button   = 0;      // GLFW_MOUSE_BUTTON_LEFT or _RIGHT: the one holding the grip
+      Grip   grip{};
+      float  dist     = 0.0f;   // metres from the eye the grip is held at
+      double scroll   = 0.0;    // wheel notches since the last frame
+      bool   onBall   = false;  // the crosshair was on the ball last frame
+      Grip   lastBall{};        // where, and how far
+      float  lastDist = 0.0f;
+      bool   rightWas = false;
+      bool   snapped  = false;  // pulled past its limit: the grip let go (until the button is)
+    } hand;
+    // Moves the ball for this frame, then aims (at the new shape): returns aimAt()'s result.
+    auto sculptFrame = [&](bool left, bool right, bool easing, float dt, glm::vec3* world) {
+      if (sculptSurface == UINT32_MAX) return aimAt(roomData, cam, world);
+      bool moved = false;
+      if (hand.gripping && !(hand.button == GLFW_MOUSE_BUTTON_LEFT ? left : right)) {
+        hand.gripping = false;
+        std::ostringstream cm;
+        cm << std::fixed << std::setprecision(1) << 100.0f * maxOffset(sculpt, roomData.mesh);
+        std::cout << label("sculpt") << "let go: the ball is up to " << cm.str() << " cm from round" << std::endl;
+      }
+      if (hand.gripping && !hand.snapped) {
+        // Scrolling up brings the grip nearer: the ball comes out towards you.
+        hand.dist   = std::max(SCULPT_NEAREST, hand.dist - SCULPT_SCROLL * static_cast<float>(hand.scroll));
+        float     eps   = args.options.count("sculptr") ? std::stof(args.options.at("sculptr"))
+                                                        : std::max(paintSettings.radius, SCULPT_MIN_R);
+        glm::vec3 delta = cam.eye() + hand.dist * cam.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
+        // A fast swing doesn't drag metres in one frame (hundreds of steps): the grip follows
+        // at most SCULPT_MAX_DRAG a frame and catches up over the next ones.
+        if (glm::length(delta) > SCULPT_MAX_DRAG) delta *= SCULPT_MAX_DRAG / glm::length(delta);
+        if (glm::length(delta) > 1e-5f) {
+          bool whole = grab(sculpt, roomData.mesh, hand.grip, delta, eps, sculptStretch);
+          moved      = true;
+          // At its limit the arm stops; pulled on well past that, the grip lets go like taffy
+          // and the arm is left to the surface tension.
+          glm::vec3 behind = cam.eye() + hand.dist * cam.forward() - gripPoint(sculpt, roomData.mesh, hand.grip);
+          if (!whole && glm::length(behind) > SCULPT_SNAP) {
+            hand.snapped = true;
+            std::cout << label("sculpt") << "pulled past its limit: let go" << std::endl;
+          }
+        }
+      }
+      hand.scroll = 0.0;
+      // Surface tension, every frame the ball is shaped (Sculpt.h).
+      if (sculpt.shaped && sculptTension > 0.0f) {
+        tension(sculpt, roomData.mesh, 1.0f - std::pow(1.0f - sculptTension, std::min(dt, 0.1f) * 60.0f));
+        moved = true;
+      }
+      if (easing && sculpt.shaped) {
+        settle(sculpt, roomData.mesh, std::exp(-dt / SCULPT_SETTLE));
+        moved = true;
+        if (!sculpt.shaped) std::cout << label("sculpt") << "the ball is round again" << std::endl;
+      }
+      if (moved) {
+        refreshFrame(sculpt, roomData.mesh);
+        uploadBall();
+      }
+
+      RayHit    ray{};
+      glm::vec4 aim    = aimAt(roomData, cam, world, &ray);
+      bool      onBall = aim.w == AIM_HIT && static_cast<std::uint32_t>(aim.z) == sculptSurface;
+      Grip      here{};
+      if (onBall)
+        here = gripOf(sculpt, roomData.mesh, (3 * ray.triangle - roomData.surfaces[sculptSurface].firstIndex) / 3,
+                      cam.eye() + ray.t * cam.forward());
+      auto start = [&](int button, Grip grip, float dist) {
+        hand.gripping = true;
+        hand.snapped  = false;
+        hand.button   = button;
+        hand.grip     = grip;
+        hand.dist     = dist;
+        hand.scroll   = 0.0;
+      };
+      if (!hand.gripping && right && !hand.rightWas && onBall) start(GLFW_MOUSE_BUTTON_RIGHT, here, ray.t);
+      if (!hand.gripping && left && !onBall && hand.onBall && painter.active && painter.surface == sculptSurface)
+        start(GLFW_MOUSE_BUTTON_LEFT, hand.lastBall, hand.lastDist);
+      hand.rightWas = right;
+      hand.onBall   = onBall;
+      if (onBall) {
+        hand.lastBall = here;
+        hand.lastDist = ray.t;
+      }
+      return aim;
+    };
+    // The brush paints nothing while the left button holds the ball.
+    auto leftHolds = [&] { return hand.gripping && hand.button == GLFW_MOUSE_BUTTON_LEFT; };
+
     // Time-lapse (T in the window, --opt timelapse=1 headless): the room's strokes are taken
     // away and laid down again, oldest first, so the marbling builds up from the bare ground.
     // A stroke changes only its own surface, so strokes on different surfaces commute: the
@@ -1382,6 +1559,16 @@ int main(int argc, char** argv) {
     if (timelapse && paintBench) throw std::runtime_error("--opt timelapse=1 and --opt paint=1 don't mix");
     if (timelapse && ink.on) throw std::runtime_error("--opt timelapse=1 and --opt inkball= don't mix");
     if (timelapse) startReplay();
+    // --opt pulledge=m: the left-button pull, scripted (see sculptFrame). The crosshair starts on
+    // the ball's centre and sweeps sideways m metres (at the ball's distance) over the timed
+    // frames with the left button held, let go on the last: it paints across the ball, runs
+    // off its edge and pulls the ball out after it.
+    float pullEdge = args.options.count("pulledge") ? std::stof(args.options.at("pulledge")) : 0.0f;
+    if (pullEdge > 0.0f && sculptSurface == UINT32_MAX) throw std::runtime_error("--opt pulledge= needs the sphere in view");
+    if (pullEdge > 0.0f && (paintBench || walk || timelapse))
+      throw std::runtime_error("--opt pulledge= doesn't mix with paint, walk or timelapse");
+    glm::vec3 edgeEye  = cam.eye();
+    glm::vec3 edgeSide = glm::normalize(glm::cross(ballCentre - edgeEye, glm::vec3(0.0f, 1.0f, 0.0f)));
     float               paintSpeed = args.options.count("paintspeed") ? std::stof(args.options.at("paintspeed")) : PAINT_SPEED;
     bool                linePath   = args.options.count("paintpath") && args.options.at("paintpath") == "line";
     if (args.options.count("paintpath") && !linePath && args.options.at("paintpath") != "lissajous")
@@ -1458,6 +1645,30 @@ int main(int argc, char** argv) {
         Stopwatch watch;
         applyPaint(brush, INKBALL_STEP_S);
         update = watch.ms();
+      } else if (pullEdge > 0.0f) {
+        float f      = static_cast<float>(i) / static_cast<float>(std::max(timedFrames, 2u) - 1);
+        cam          = FlyCamera::looking(edgeEye, ballCentre + pullEdge * f * edgeSide);
+        params.eye   = glm::vec4(cam.eye(), 1.0f);
+        params.view  = cam.view();
+        bool      down = i + 1 < timedFrames;
+        glm::vec3 world(0.0f);
+        Stopwatch watch;
+        glm::vec4 aim = sculptFrame(down, false, false, static_cast<float>(INKBALL_STEP_S), &world);
+        ballLook(params);
+        uploadBuffer(uniform, &params, sizeof(Params));
+        BrushSample brush{};
+        brush.down    = down && !leftHolds();
+        brush.hit     = aim.w == AIM_HIT;
+        brush.surface = static_cast<std::uint32_t>(aim.z);
+        brush.uv      = glm::vec2(aim);
+        brush.jumped  = brush.hit && walkHit && aim.z == walkAim.z &&
+                        glm::length(brush.uv - glm::vec2(walkAim)) > 2.0f * glm::length(world - walkWorld) + 0.02f;
+        walkHit   = brush.hit;
+        walkAim   = aim;
+        walkWorld = world;
+        applyPaint(brush, INKBALL_STEP_S);
+        update = watch.ms();
+        updateMs.push_back(update);
       } else if (ink.on) {
         // The ink ball alone: the stirrers advance a 60th of a second a frame.
         Stopwatch watch;
@@ -1488,7 +1699,13 @@ int main(int argc, char** argv) {
       params.eye   = glm::vec4(cam.eye(), 1.0f);
       params.view  = cam.view();
     }
-    if (walk || paintBench || timelapse || method == METHOD_ACCUM || taa) rgba = renderOnce(dev, target, uniform, params, record);
+    if (pullEdge > 0.0f) {
+      // Looking back at the ball, to see what the pull made of it.
+      cam         = FlyCamera::looking(edgeEye, ballCentre);
+      params.eye  = glm::vec4(cam.eye(), 1.0f);
+      params.view = cam.view();
+    }
+    if (walk || paintBench || timelapse || pullEdge > 0.0f || method == METHOD_ACCUM || taa) rgba = renderOnce(dev, target, uniform, params, record);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << label("gpu") << dev.props.deviceName << "\n";
@@ -1498,6 +1715,19 @@ int main(int argc, char** argv) {
     if (startAim.w >= AIM_HIT)
       std::cout << label("aim") << roomData.surfaces[static_cast<std::size_t>(startAim.z)].name
                 << " at tray (" << startAim.x << ", " << startAim.y << ") m\n";
+    if (pullEdge > 0.0f) {
+      std::vector<double> sorted = updateMs;
+      std::sort(sorted.begin(), sorted.end());
+      std::cout << label("pull edge") << "painted " << strokes.size() - paintFrom << " segments, then pulled the ball up to "
+                << std::setprecision(1) << 100.0f * maxOffset(sculpt, roomData.mesh) << " cm from round"
+                << std::setprecision(3) << "; cpu frame update median " << (sorted.empty() ? 0.0 : sorted[sorted.size() / 2])
+                << " ms, max " << (sorted.empty() ? 0.0 : sorted.back()) << " ms\n";
+    }
+    if (pulls > 0)
+      std::cout << label("sculpt") << pulls << (pulls == 1 ? " arm" : " arms") << " pulled, up to "
+                << std::setprecision(1) << 100.0f * maxOffset(sculpt, roomData.mesh) << " cm from round; "
+                << std::setprecision(3) << pullGrabs << " drags of " << sculpt.rest.size() << " vertices, "
+                << pullGrabMs / std::max(pullGrabs, 1) << " ms each (cpu), normals " << pullFrameMs << " ms\n";
     std::cout << label("strokes") << strokes.size() << " loaded"
               << (showAim ? ", overlay on" : "") << "\n";
     if (binning)
@@ -1580,7 +1810,10 @@ int main(int argc, char** argv) {
                         "F5 saves them to report/strokes.txt\n"
                         "F3 shows the aim ring, the drag and the strokes\n"
                         "M cycles direct / baked / hybrid / select / accum, B bakes every stroke now\n"
-                        "T replays the room's strokes from the bare ground (a time-lapse)";
+                        "T replays the room's strokes from the bare ground (a time-lapse)\n"
+                        "paint across the ball and off its edge: the curve pulls the ball out after it;\n"
+                        "right-drag the ball: pulls it without painting (walk or scroll to pull further / push in),\n"
+                        "hold X: the ball eases back to round";
       hooks.onReload  = [&](const std::vector<std::string>&) {
         reloadProgram(dev, roomProg);
         reloadProgram(dev, roomTaaProg);
@@ -1692,6 +1925,12 @@ int main(int argc, char** argv) {
       glm::vec3   prevWorld(0.0f);
       Stopwatch   sinceTitle;
       Stopwatch   sinceFrame;  // the ink ball stirs by real time
+      Stopwatch   sinceSculpt;
+      hooks.onScroll = [&](double dy) {
+        if (!hand.gripping) return false;
+        hand.scroll += dy;
+        return true;
+      };
       hooks.onFrame = [&](Params& live) {
         // runWindow waits for each frame's submit, so last frame's timestamps are ready.
         readPassTimer(dev, timer);
@@ -1700,10 +1939,16 @@ int main(int argc, char** argv) {
           glfwSetWindowTitle(handle, passTitle(timer).c_str());
         }
 
+        // The ball moves first (sculpting), so the brush aims at its new shape.
+        bool      left  = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        bool      right = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        float     dt    = static_cast<float>(std::min(sinceSculpt.ms() / 1000.0, 0.25));
+        sinceSculpt.restart();
         glm::vec3 world(0.0f);
-        glm::vec4 aim = aimAt(roomData, cam, &world);
+        glm::vec4 aim = sculptFrame(left, right, glfwGetKey(handle, GLFW_KEY_X) == GLFW_PRESS, dt, &world);
+        ballLook(live);
         BrushSample brush{};
-        brush.down    = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        brush.down    = left && !leftHolds();
         brush.hit     = aim.w == AIM_HIT;
         brush.surface = static_cast<std::uint32_t>(aim.z);
         brush.uv      = glm::vec2(aim);

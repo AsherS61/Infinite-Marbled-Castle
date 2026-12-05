@@ -89,7 +89,9 @@ void main() {
     vec3  axis    = abs(d.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3  tc      = normalize(cross(axis, d));
     vec3  bc      = cross(d, tc);
-    float foot    = smoothstep(-0.75, -0.45, n.y);
+    // Faded by where the vertex is on the round ball (the ball is only turned about y, so its
+    // own frame's y is the world's), not by its normal, which a sculpted ball (Sculpt.h) turns.
+    float foot    = smoothstep(-0.75, -0.45, d.y);
     vec3  h       = foot * inkHeight(d, tc, bc, spacing);  // height, slope along tc, bc
     pos    += n * h.x;
     // A height field's normal: tilted against the slope along tc and bc, then turned from the

@@ -13,6 +13,94 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-05: a stretch limit and surface tension for the pull (uncommitted)
+
+**What.** The user pulled the ball hard in the window, and it exploded into shards: thin yellow sheets folded over each other, and long needles. They asked for it to pull only to the limit ink would allow, with further pulling just making it thin, and some surface tension.
+
+**Why it exploded.** The mesh can't hold a strand thinner than its vertex spacing (about 1.2 cm at 64 segments a face). Pulled on without end, the grab kept stretching the same few tip triangles. A grip at the silhouette pulled sideways and sheared the surface over its neighbours, which made the sheets.
+
+**Changes** (`Sculpt.{h,cpp}`, `imc.cpp`).
+- **Limit:** a drag step is kept only if no triangle stretches past `--opt sculptstretch` (default 6) times its rest edge lengths, and none turns over (its normal against the one before the step). Otherwise the step is undone and halved, up to three times, and then the pull stops: `grab()` returns false. A shortened step drops the rest of its way, so a step costs at most four tries. A triangle already past the limit (tension can leave one there) may not stretch further but may relax.
+- **Snap:** a grip that is at its limit and 15 cm behind the crosshair lets go until the button is released.
+- **Surface tension** (`tension()`, `--opt tension`, default 0.1 a 60th of a second): a Jacobi step of uniform Laplacian smoothing on each welded vertex's offset from round, weighted by how free it is (0 at the pedestal), run every frame the ball is shaped. High-frequency kinks go in a few frames; whole arms sag slowly; it converges to round.
+- **Frame drag cap:** 25 → 10 cm, so a frame takes fewer steps.
+- **Scripted pulls:** `--opt pulls` now apply tension once per drag sample, as the window does per frame.
+
+**Tuning** (`--opt eye=-1.6,1.5,0.8 --opt pulledge=3 --opt frames=150 --opt brushr=0.12`, reach is from round at the end):
+
+| sculptstretch | tension | reach |
+| :- | :- | :- |
+| 4 | 0 | 34.3 cm |
+| 4 | 0.3 | 25.0 cm |
+| 8 | 0 | 52.3 cm |
+| 8 | 0.3 | 37.7 cm |
+| 16 | 0.3 | 55.4 cm |
+| 6 | 0.1 | 38.8 cm |
+
+With tension 0.3 the arm sagged visibly even while held, so the default is 0.1, with 6x.
+
+**Results** (6650 XT, Release, 720p).
+- **`pulledge=1.4`:** a clean arm tapering to a thin tip, 50.6 cm from round; it hit the limit and let go. **`pulledge=3`:** let go at the limit, 38.8 cm.
+- **CPU frame update while pulling:** median 2.3–2.9 ms, max 10.6–11.8 ms (frames that meet the limit retry steps).
+- **Absurd scripted pulls** (`--opt pulls=4 --opt pulllen=1.5`, side view): no shards; the arms stop at their limits (48.7 cm). One arm keeps a thin needle of gripped ink at its tip; tension would remove it within a few frames after release in the window, but the startup script has no frames after the pull.
+- **Unchanged:** the default room is still byte-identical.
+- **Validation:** Debug with validation, `pulledge=3` over 40 frames: no messages.
+
+**Open.**
+- The CPU spikes of about 11 ms at the limit. The check measures every triangle on each try. Checking only the triangles near the grip would bound it, but the bi-scale field reaches across the whole 0.5 m ball for a 12 cm brush.
+- Still untried by hand in the window.
+
+---
+
+## 2026-12-05: pulling the ball with the paint brush (uncommitted)
+
+**What.** The user asked whether the left click that paints could also do the pulling, instead of a separate right-drag. One drag can't paint and pull at the same point: painting slides the brush over the ink, and pulling makes the ink follow the brush. So they picked "pull off the edge": paint on the ball as usual, and when the crosshair runs off the ball's edge with the button still held, the curve pulls the ball out after it.
+- **Grip:** the material point under the brush on the last frame it was on the ball, at the distance it was at. It follows the crosshair until the button is let go. Drag back or scroll down to pull it back in. While it is held the brush paints nothing, so the curve ends at the edge.
+- **Right-drag** still grips without painting.
+- **Code:** sculpting and aiming are now one per-frame function (`sculptFrame` in `imc.cpp`), shared by the window and the new headless script `--opt pulledge=m`. `aimAt` returns its ray hit, and `gripOf` (`Sculpt.h`) turns it into a grip, so gripping costs no second raycast.
+
+**Results** (6650 XT, Release, 720p).
+- `./build/imc --headless --opt eye=-1.6,1.5,0.8 --opt pulledge=1.4 --opt frames=120 --opt brushr=0.12 --save x.png`: painted 15 segments across the ball, then pulled it up to 65.9 cm from round into a long arm carrying the ink.
+- CPU frame update (sculpt, aim and paint): median 1.35 ms, max 3.2 ms. Room pass median 1.58 ms.
+- **Validation:** Debug with validation, `pulledge` over 60 frames: no messages.
+- **Unchanged:** the default room is still byte-identical to before sculpting existed, and `--opt pulls=3` renders identically twice.
+
+**Open.** The window gesture is still untried by hand.
+
+---
+
+## 2026-12-05: sculpting the ball (uncommitted)
+
+**What.** The user asked whether the ball could deform and extend into shapes freely with the painting. Of three options (a signed height per stroke, a lifted Mixwell map, free 3D deformation brushes) they chose free sculpting.
+- **Right-drag on the ball** grips a material point (a triangle and its barycentric weights). The point follows the crosshair at the distance it was gripped from, so turning, walking and the wheel (5 cm a notch, only while gripping; `FrameHooks::onScroll`) pull the ball out or push it in. **Hold X** to ease it back to round.
+- **The grab** (`src/utils/Sculpt.{h,cpp}`) is a bi-scale regularized Kelvinlet (de Goes & James 2017), ε and 2ε, Poisson ratio 0.45, normalized so the gripped point moves by exactly the drag. The radius is the brush's (at least 6 cm), or `--opt sculptr=`.
+- **Headless:** `--opt pulls=n` pulls n curling arms at start-up (`pulllen`, `sculptr`).
+
+**Why this way.**
+- **Positions on the CPU, not a compute pass** (the plan in chat said compute): picking already raycasts the CPU mesh, so painting on the sculpted ball needs the positions there anyway. The cost is small (below), and the room's vertex buffer is host-visible, so an upload is a memcpy.
+- **Tray UV untouched:** UV is the material coordinate. The marbling stretches with the surface, and the bake, hybrid, accum and the ink ball need no change.
+- **Bi-scale, not a single Kelvinlet:** a single one falls off as 1/r and drags the whole ball (and its base) along. The ε / 2ε difference is about 27% one radius to the side and about 1% at two (tabulated in Python before choosing 2ε; 1.5ε was tighter but too pinched).
+- **Steps of ≤ ε/5:** small smooth displacements compose into a smooth flow, so arms don't fold through themselves. A frame drags at most 25 cm, so a fast swing can't cost hundreds of steps in one frame.
+- **Seams:** the cube-sphere's seam vertices are welded by rest position (to 10 µm). They move together and share one area-weighted normal, so neither cracks nor shading creases appear. Tangents are recomputed along u per face (the bulge's frame uses them).
+- **Pedestal:** vertices fade from free to held over rest normal y -0.45 to -0.75, as the bulge does. The bulge's fade now reads the rest direction (`d.y`) instead of the normal, which sculpting turns; for the round ball they are equal.
+- **AO:** on the shaped ball itself, the studio look's round-sphere occlusion term is left out (`look2.z` = ball id + 1 while shaped). A round ball never occludes itself, so the round case is unchanged.
+
+**Results** (6650 XT, Release, 1280x720 unless stated).
+- **Unchanged when unused:** the default room and a ball close-up render byte-identical to HEAD's shaders (`cmp`, `--opt frames=1`, default view and `--opt eye=-0.3,1.7,0.6 --opt look=-1.6,1.3,-1.2`).
+- **CPU:** `./build/imc --headless --opt pulls=3 --opt eye=-0.3,1.7,0.6 --opt look=-1.6,1.3,-1.2 --save x.png`: 3 arms, up to 44.7 cm from round, 120 drags of 25,350 vertices at 0.20 ms each, normals and tangents 0.77 ms.
+- **GPU:** room pass median 1.16 ms against 0.93 ms round in that view; the arms cover more pixels.
+- **Stirred too:** `--opt pulls=4 --opt sculptr=0.18 --opt pulllen=0.45 --opt inkball=4 --opt inkballpre=20 --opt frames=60` (side view `eye=-3.2,1.9,0.3`, `look=-1.6,1.4,-1.2`): frame median 1.92 / p99 9.6 ms, room 1.62 ms. The p99 is the ink ball's bake, as before. The stirrers stir in material coordinates, so their trails run out along the arms.
+- **Validation:** a Debug build (`build-debug`) with `--opt pulls=3` prints no validation messages. Debug CPU cost: 4.0 ms a drag step, 19.7 ms normals.
+- **Visual check:** no cracks at the seams. The arms are smooth and curl, and the design's swirls stretch along them.
+
+**Open.**
+- The window path (right-drag, wheel, X) is built but was not exercised here; it needs a try in the window.
+- Long arms stretch the 64-segment faces (faceting at the tips). Finer faces or tessellation would fix it.
+- The other surfaces' AO still sees the round ball, and TAA's reprojection doesn't know the ball moved.
+- The painter's seam-jump test compares uv steps with world steps, so a region squashed by more than 2x could end a curve early.
+
+---
+
 ## 2026-12-04: the ball bulges by default
 
 **What.** The user asked for the ink ball's bulge in the default room, not only with `--opt inkball`.

@@ -77,6 +77,9 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt paintpath=p` | with `paint=1`: `lissajous` (default, the benchmark's figure) or `line`, a straight pull through the aim point, the classic comb move |
 | `--opt timelapse=1` / `timelapseend=f` | headless: the timed frames replay the room's strokes from the bare ground (see Time-lapse) / stop at share f, so `--save` shows it part way |
 | `--opt inkball=n` | the ink ball (see below): n stirrers (1–8) stir the sphere from the start. Headless, the timed frames stir 1/60 s each. Needs the sphere (not `props=0`; `solo` only on the sphere) |
+| `--opt pulledge=m` | the left-button pull, scripted: the crosshair starts on the ball's centre and sweeps sideways m metres over the timed frames with the button held (let go on the last), so it paints across the ball, runs off its edge and pulls it out. `--save` then looks back at the ball |
+| `--opt sculptstretch=k` / `tension=r` | sculpting: how far a triangle may stretch, in times its rest size (default 6) / surface tension, the share of the way each vertex's offset from round moves to its neighbours' mean every 60th of a second (default 0.1; 0 turns it off) |
+| `--opt pulls=n` / `pulllen=m` / `sculptr=m` | sculpting, scripted: n arms pulled out of the ball at start-up, each gripped from outside and dragged 40 times along a path out and curling sideways, m metres long (default 0.35) / the grab radius (default 0.12 here; in the window it fixes the right-drag's radius instead of following the brush) |
 | `--opt inkballpre=s` / `inkballmax=n` / `inkballr=m` | ink ball: start already stirred for s seconds (laid at load, baked at start-up) / segments a run makes before it stops (default 1200) / the stirrers' tine radius (default 0.05) |
 | `--opt inkbulge=m` | the ball's bulge: metres per unit of ink luminance (default 0.2 wherever the seams are glued, so in the room; 0 for a round ball). A bulging ball has 64 segments a face instead of 16. Needs `seams=glued` |
 | `--opt timelapsesec=s` | window: seconds T's time-lapse takes (default 20) |
@@ -99,12 +102,14 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | W A S D | walk (5 m/s) |
 | Space / C | up / down |
 | Shift | run (3x) |
-| Scroll | walking speed |
-| Left button held | paint live: move the crosshair and a curve follows it, one segment at a time (see Live painting) |
+| Scroll | walking speed; while gripping the ball (right button), pulls the grip nearer (up) or pushes it away (down), 5 cm a notch |
+| Left button held | paint live: move the crosshair and a curve follows it, one segment at a time (see Live painting). On the ball, keep dragging off its edge and the curve pulls the ball out after it; drag back or scroll down to pull it in (see Sculpting the ball) |
 | [ / ] | brush radius down / up (x1.25, 0.5–25 cm; default 12 cm, `--opt brushr=m`). The ring around the crosshair shows the brush's size |
 | R | brush presets: one tine (24 cm), a 5-tine rake (50 cm), a 9-tine comb (50 cm) |
 | T | time-lapse: replay the room's strokes from the bare ground over 20 s; T again finishes it |
-| I | ink ball: the sphere stirs itself, or stops; a run stops by itself after `inkballmax` segments. The bulge needs `--opt inkball=n` at start-up |
+| I | ink ball: the sphere stirs itself, or stops; a run stops by itself after `inkballmax` segments. The ball bulges with or without stirring (`--opt inkbulge=0` for a round one) |
+| Right button held on the ball | sculpt without painting: the gripped point follows the crosshair at the distance it was gripped from, so turning, walking and the wheel pull the ball out into arms or push it in (see Sculpting the ball). The grab radius is the brush's ([ / ], at least 6 cm) |
+| X held | the ball eases back to round (time constant 0.4 s); let go to keep it part way |
 | Backspace / Delete | undo the last curve / clear all strokes |
 | F5 | save the strokes to `report/strokes.txt` |
 | F3 | debug overlay: drag in progress (orange), recorded strokes (blue); the brush ring is always on in the window |
@@ -133,8 +138,8 @@ To time a new pass, wrap it in `beginTimed` / `endTimed` inside `record` in `src
 | :- | :- |
 | `src/imc.cpp` | the app: builds the room, sets up the pass, runs the frame loop |
 | `src/core/` | thin Vulkan wrapper (device, buffers, passes, pipelines, timer, window) |
-| `src/utils/` | meshes, cameras, args, image I/O, strokes, painting, designs (`Design.h`); `Params.h` mirrors `shaders/params.glsl` |
-| `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line; `room.vert` also bulges the ink ball |
+| `src/utils/` | meshes, cameras, args, image I/O, strokes, painting, designs (`Design.h`), sculpting the ball (`Sculpt.h`); `Params.h` mirrors `shaders/params.glsl` |
+| `shaders/room.vert`, `room.frag` | the room pass, its debug modes, the F3 aim ring and drag line; `room.vert` also bulges the ball with its ink |
 | `shaders/crosshair.frag` | screen-centre crosshair overlay |
 | `shaders/marble.glsl` | **`vec3 marble(vec2 trayUV, vec2 dUVdx, vec2 dUVdy)`**: the marbling hook |
 | `shaders/mixwell_undo.glsl` | `mwUndo()`: undoing strokes at a point, shared by `marble()` and `room.vert` (no fragment-only code) |
@@ -149,7 +154,7 @@ Every surface carries a *tray UV*: its position on the unrolled surface, in metr
 - Flat walls use their plane coordinates.
 - Curved walls are unrolled by arc length (`arcWall()` in `src/utils/Mesh.cpp`).
 - Cylinders (the pedestal and the pillar) are unrolled the same way around their full circumference (`cylinder()`). The u seam faces -z.
-- The sphere is a cube-sphere (`cubeSphere()`): each face uses an equal-angle mapping, so the pattern doesn't pinch at the poles. The faces are laid out as a cross-shaped net of squares with side π·r/2. The four side faces form one row, and the caps sit above and below the last one. Wherever two faces touch in the net, they also touch on the sphere, so strokes flow across those edges. The net's outer edges are seams. By default they are glued (`--opt seams=glued`, see Ink ball), so the marbling runs on over them; `seams=cut` leaves them hard.
+- The sphere is a cube-sphere (`cubeSphere()`): each face uses an equal-angle mapping, so the pattern doesn't pinch at the poles. The faces are laid out as a cross-shaped net of squares with side π·r/2. The four side faces form one row, and the caps sit above and below the last one. Wherever two faces touch in the net, they also touch on the sphere, so strokes flow across those edges. The net's outer edges are seams. By default they are glued (`--opt seams=glued`, see Ink ball), so the marbling runs on over them; `seams=cut` leaves them hard. With glued seams the ball also bulges with its ink by default (Bulge, under Ink ball; `--opt inkbulge=0` keeps it round).
 
 Surface ids: 0 floor, 1 back wall, 2 left wall, 3 curved wall, 4 sphere, 5 pedestal, 6 pillar. Ids 4–6 exist unless `--opt props=0`. The engine allows at most 8 surfaces (`STROKE_MAX_SURFACES`).
 
@@ -209,7 +214,7 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
   - Unstirred, the ball holds the design's spirals in relief.
   - Cost at 1080p: default view room pass 1.15 vs 0.93 ms round (p99 2.3 vs 1.0 ms); sphere close-up (`solo=sphere`) 6.8 vs 2.4 ms. Picking a point on the finer sphere costs about 0.27 ms of CPU instead of 0.01 ms.
   - The studio look decides which side of a mesh it lights from the triangle, not the smooth normal: a normal leaning past the outline used to be flipped and lit the rim black. It is leaned back to facing the camera instead (`look.glsl`). That also fixes a few black outline pixels on the round sphere and the pillar.
-  - The sphere rises where its ink is light and sinks where it is dark, by `inkbulge` metres per unit of luminance, around the palette's mean so the ball keeps its size. Luminance is capped at the gold ink's, so the thin pale veins don't stand up as spikes.
+  - The sphere rises where its ink is light and sinks where it is dark, by `inkbulge` metres per unit of luminance, around the ink ball's palette mean (0.15 luminance, mostly midnight), so a stirred ball keeps its size. The design's ball is mostly light (gold, white), so unstirred it stands a few centimetres proud on average: up to about 7 cm up and 3 cm down. Luminance is capped at the gold ink's, so the thin pale veins don't stand up as spikes.
   - The ink at a vertex is found the way hybrid finds a pixel's: undo the recent strokes (the live tails too, so the bulge follows the stirrers with no lag), then read the bake where the point lands, blurred over 4 vertex spacings. Read at one spacing, ink edges stepped from vertex to vertex and the silhouette turned to a saw. The colour is still drawn per pixel, so it stays sharp.
   - It's read at five taps across the blur, so a stirrer's fresh trail (recent strokes, undone exactly at a point) doesn't stand up as a sharp ridge. The normal comes from the same taps' slope, and the studio look's raised ink adds the fine edges on top.
   - A vertex on a seam is in the mesh once per face. Each copy reads its ink at points on the sphere around it, in a frame set by its direction alone, mapped to the tray so that every copy lands on the same face (`csUV`). So the copies get the same height and the seams don't crack. The height fades to zero only on the low part of the ball, inside the pedestal.
@@ -238,6 +243,25 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
   - The cost grows with the strokes on the ball: each re-baked texel undoes every stroke within reach, and here that is most of a face. One run (1,200 segments) stays near 10 ms p99; 150 s of stirring is past the 16.6 ms target. A thinner tine (`inkballr`) reaches less and costs less, but marks the ball less.
   - Before the seams were glued, the frame p99 was about 4.2 ms with 2 stirrers.
 - **Try it:** `./build/imc --opt inkball=4` in the window, or headless `./build/imc --headless --opt inkball=4 --opt inkballpre=40 --opt solo=sphere --save report/inkball.png`.
+
+#### Sculpting the ball
+
+The ball can be pulled into shape: arms, horns, dents, in any direction (`src/utils/Sculpt.h`).
+- **With the paint brush (left button):** paint on the ball as usual. Keep dragging past its edge, and the curve pulls the ball out after it like taffy. The material point under the brush when it left the ball is gripped at the distance it was at, and follows the crosshair until you let go. Drag back towards the ball, or scroll down, to pull it back in. While the ball is gripped the brush paints nothing, so the curve ends where it left the ball, and the arm carries the fresh ink out with it.
+- **Without painting (right button):** press on the ball to grip the point under the crosshair, then turn, walk or scroll.
+- **Headless:** `--opt pulledge=m` scripts the left-button pull, and `--opt pulls=n` pulls n curling arms at start-up.
+- **The grab** is a bi-scale regularized Kelvinlet (de Goes & James, "Regularized Kelvinlets", SIGGRAPH 2017): the closed-form displacement of an elastic body (Poisson ratio 0.45) under a point force, regularized at radius ε minus the same at 2ε. It falls off fast (about 27% of the drag one radius to the side, 1% at two), so it doesn't move the whole ball. It is scaled so that the gripped point moves by exactly the drag.
+- **No folds:** a drag is applied in steps of at most ε/5. Each step is a small smooth displacement, so the composition is a smooth flow, the way Mixwell composes small brush steps. A frame drags the grip at most 10 cm; a faster swing catches up over the next frames.
+- **A limit, like ink's:** the mesh can't hold a strand thinner than its vertex spacing (about 1.2 cm at 64 segments a face). Pulled on without end, its tip triangles used to stretch and fold into shards. Now a step is kept only if no triangle stretches past `sculptstretch` times its rest size (6) and none turns over. Otherwise it is halved, up to three times, and then the pull stops: the arm has reached its limit and tapers to a thin tip, as a pulled ink filament does. Pulled 15 cm further past the limit, the grip lets go, like taffy snapping.
+- **Surface tension:** every frame the ball is shaped, each vertex's offset from round moves `tension` (0.1) of the way to its neighbours' mean, as a skin would pull it. Kinks and needles a few vertices wide are smoothed within a few frames. Whole arms sag back slowly, since smoothing reaches across n vertices in about n² frames. Eventually the ball is round again (held still at the pedestal, the offsets decay to zero), and within 0.01 mm it is restored exactly.
+- **The marbling rides along:** only the vertices move, and their tray UV stays as it was. So the pattern stretches with the material (an arm pulled from a swirl carries the swirl), and every method, the bake, the accum cache and the ink ball need nothing new. The ink ball's stirrers keep stirring in those material coordinates, so their trails run out along the arms.
+- **Painting on it:** picking raycasts the CPU mesh, which is the sculpted one, so the brush lands where the crosshair is. On the GPU the vertex buffer is host-visible, so the ball's vertices are copied in after each change.
+- **Seams and the pedestal:** the cube-sphere's seam vertices are welded (moved together, one area-weighted normal), so the seams neither open nor show in the light. The low part of the ball, in the pedestal, is held still, as the bulge is. The ink bulge rises on top of the sculpted shape along its new normals.
+- **Back to round:** hold X. Each vertex keeps exp(-dt/0.4 s) of its offset a frame, and within 0.01 mm of round the ball is restored exactly.
+- **Cost** (6650 XT, Release): a drag step over the ball's 25,350 vertices is about 0.2 ms of CPU plus the limit check, and the normals and tangents about 0.6–0.8 ms. While pulling, the CPU frame update (sculpt, aim, paint) has a median of about 2.3–2.9 ms, with spikes to about 11 ms on frames that meet the limit and retry steps. While the ball is shaped, surface tension and the normals run every frame (about 1 ms) until it is round again. The room pass for the 720p close-up below goes from 0.93 ms (round) to 1.16 ms, mostly because the arms cover more pixels.
+- **Not seen by:** the studio look's ambient occlusion, which still uses the round ball for the other surfaces (on the ball itself it is left out while it is shaped), and TAA's reprojection.
+- **Unchanged when unused:** the round ball renders byte-identical to before. `evaluate.py` never sculpts.
+- **Try it:** `./build/imc` and paint across the ball and off its edge, or headless `./build/imc --headless --opt eye=-1.6,1.5,0.8 --opt pulledge=1.4 --opt frames=120 --opt brushr=0.12 --save report/pulledge.png`, or `./build/imc --headless --opt pulls=4 --opt sculptr=0.18 --opt pulllen=0.45 --opt eye=-3.2,1.9,0.3 --opt look=-1.6,1.4,-1.2 --save report/sculpt.png`.
 
 #### Design and ground
 

@@ -82,6 +82,7 @@ add_library(imccore STATIC
   src/utils/BakeAtlas.cpp
   src/utils/Painter.cpp
   src/utils/Design.cpp
+  src/utils/Sculpt.cpp
 )
 
 target_include_directories(imccore PUBLIC

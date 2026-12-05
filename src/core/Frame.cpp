@@ -227,6 +227,7 @@ void runWindow(const Device& dev,
       if (captured) hooks.fly->look(static_cast<float>(x - lastX), static_cast<float>(y - lastY));
       lastX    = x;
       lastY    = y;
+      if (pendingScroll != 0.0 && hooks.onScroll && hooks.onScroll(pendingScroll)) pendingScroll = 0.0;
       if (pendingScroll != 0.0)
         hooks.fly->speed = std::clamp(hooks.fly->speed * std::pow(1.2f, static_cast<float>(pendingScroll)),
                                       0.25f, 50.0f);

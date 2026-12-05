@@ -18,7 +18,7 @@ layout(set = 0, binding = 0) uniform Params {
   mat4  prevViewProj;  // TAA: last frame's unjittered projection * view
   vec4  taa;           // TAA: x blend weight of the new frame (0: no history), y clamp on, zw jitter in pixels
   vec4  look;          // mode 0 shading: x studio look on, y props in the room (AO), z AO strength, w vignette
-  vec4  look2;         // studio look: x raised-ink height, metres per unit of ink luminance, y gloss
+  vec4  look2;         // studio look: x raised-ink height, metres per unit of ink luminance, y gloss, z sculpted ball id + 1 (0: round)
   vec4  inkball;       // the sphere: x ink-ball bulge, metres per unit of ink luminance (0 off), y its surface id, z a cube face's edge on the tray (0: seams cut), w segments a face
 } u;
 

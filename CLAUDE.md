@@ -80,6 +80,12 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - `--opt plain=` (default `floor,pedestal` in the room, `none` with a stroke file) draws those surfaces as plain stone blocks, with no design and no painting.
   - `evaluate.py` pins `plain=none`, and `plain=none` is byte-identical to before.
 
+- **Sculpting the ball (2026-12-05, uncommitted):**
+  - Paint across the ball and off its edge (left button): the curve pulls the ball out after it; drag back or scroll down to pull it in. Right-drag pulls without painting. Hold X to ease it back to round. Headless: `--opt pulledge=m`, `--opt pulls=n` (`pulllen`, `sculptr`).
+  - Bi-scale regularized Kelvinlets (de Goes & James 2017) on the CPU mesh (`src/utils/Sculpt.*`), in steps of ≤ ε/5 so it doesn't fold. Tray UV is untouched, so the marbling rides along, and picking sees the new shape.
+  - Limits so it can't tear: a step that stretches a triangle past 6x (`sculptstretch`) or turns one over is halved, then refused, so the arm stops at its limit; pulled 15 cm further, the grip lets go. Surface tension (`tension`, 0.1) smooths the offset from round every frame the ball is shaped.
+  - CPU while pulling: median 2.3–2.9 ms a frame, spikes to about 11 ms at the limit. Unsculpted renders are byte-identical.
+
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 
 **Key results** (6650 XT, 720p, 4 spp):
