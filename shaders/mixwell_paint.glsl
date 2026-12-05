@@ -222,6 +222,9 @@ vec3 mwStoneGround3(vec3 p, uint palette) {
 #endif
 
 vec3 mwBasePaint(vec2 p) {
+#ifdef STROKES_GLSL_INCLUDED
+  if (mwIsDrop(p)) return mwDropInk(p);  // the walk stopped in a drop's ink
+#endif
 #ifdef CUBE_SEAMS_GLSL_INCLUDED
   // The glued sphere (--opt seams): the ground of the point on the sphere, so it has no seams either.
   if (csOn()) {

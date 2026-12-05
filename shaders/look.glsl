@@ -18,6 +18,9 @@ const float LK_PEDESTAL_R = 0.3;
 const float LK_PEDESTAL_H = 1.0;
 const vec3  LK_SPHERE     = vec3(-1.6, 1.384166, -1.2);  // on the pedestal, sunk by sqrt(r^2 - (0.32)^2)
 const float LK_SPHERE_R   = 0.5;
+const float LK_BALL2      = -1.2;                   // the second ball (--opt balls=2) stands this far along x (BALL2_SHIFT)
+const uint  LK_BALL_ID    = 4u;                     // the balls' surface ids in the room with props
+const uint  LK_BALL2_ID   = 7u;
 
 float lkRoomDistance(vec3 p) {
   float d = p.y;                                  // floor
@@ -26,13 +29,20 @@ float lkRoomDistance(vec3 p) {
   d = min(d, LK_ARC_R - length(p.xz));            // curved wall
   if (u.look.y > 0.5) {
     d = min(d, length(p.xz - LK_PILLAR) - LK_PILLAR_R);
-    vec2 q = vec2(length(p.xz - LK_PEDESTAL) - LK_PEDESTAL_R, abs(p.y - 0.5 * LK_PEDESTAL_H) - 0.5 * LK_PEDESTAL_H);
-    d = min(d, min(max(q.x, q.y), 0.0) + length(max(q, 0.0)));
-    // A sculpted ball (look2.z: its surface id + 1) has left the round one: on the ball itself
-    // the round one would shade its pulled arms and dents, so it is left out there (a round
-    // ball doesn't occlude itself, so this costs the round case nothing).
-    if (!(u.look2.z > 0.5 && float(drawSurface()) + 1.0 == u.look2.z))
-      d = min(d, length(p - LK_SPHERE) - LK_SPHERE_R);
+    // The balls on their pedestals (look2.w of them: the second stands LK_BALL2 along x).
+    for (int k = 0; k < int(u.look2.w + 0.5) && k < 2; ++k) {
+      vec3 at = k == 0 ? vec3(0.0) : vec3(LK_BALL2, 0.0, 0.0);
+      vec2 q  = vec2(length(p.xz - LK_PEDESTAL - at.xz) - LK_PEDESTAL_R, abs(p.y - 0.5 * LK_PEDESTAL_H) - 0.5 * LK_PEDESTAL_H);
+      d = min(d, min(max(q.x, q.y), 0.0) + length(max(q, 0.0)));
+      // A sculpted ball (look2.z: the shaped balls' surface ids as a mask) has left the round
+      // one: on the ball itself the round one would shade its pulled arms and dents, so it is
+      // left out there (a round ball doesn't occlude itself, so this costs the round case nothing).
+      uint id = k == 0 ? LK_BALL_ID : LK_BALL2_ID;
+      if (!(drawSurface() == id && ((uint(u.look2.z + 0.5) >> id) & 1u) != 0u))
+        d = min(d, length(p - LK_SPHERE - at) - LK_SPHERE_R);
+    }
+    // One ball unless look2.w says two (look2.w is 0 in a room without the balls' count set).
+    if (u.look2.w < 0.5) d = min(d, length(p - LK_SPHERE) - LK_SPHERE_R);
   }
   return d;
 }

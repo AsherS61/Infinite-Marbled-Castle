@@ -14,7 +14,7 @@
 //   csDelta(to, from)  to - from, with `to` first moved into the frame of `from`'s face
 //   csPoint(p)         the sphere point at tray point p, metres from the centre
 //   csUV(d)            the tray point in direction d, the same face for any copy of a point
-// Only for the sphere (u.inkball.y) while its seams are glued (--opt seams=glued, the default
+// Only for the spheres (the mask u.inkball.y) while their seams are glued (--opt seams=glued, the default
 // in the room; u.inkball.z > 0); csOn() says.
 
 #include <params.glsl>
@@ -38,7 +38,7 @@ const ivec3 CS_SEAM[36] = ivec3[36](
 const float CS_PI   = 3.14159265358979;
 const float CS_BAND = 0.25;  // metres off the net that still see strokes (CUBE_SEAM_BAND)
 
-bool  csOn()   { return u.inkball.z > 0.0 && drawSurface() == uint(u.inkball.y); }
+bool  csOn()   { return u.inkball.z > 0.0 && ((uint(u.inkball.y) >> drawSurface()) & 1u) != 0u; }
 float csSide() { return u.inkball.z; }
 
 int csFaceAt(vec2 p) {
@@ -102,7 +102,7 @@ bool csInFace(vec2 p, int f) {
 // A segment stroke is on the face nearest its midpoint (a chained stroke may start over a
 // seam, in its own face's frame). Others are left alone: a line or comb spans the tray.
 Stroke csStrokeInto(Stroke s, int f) {
-  if (s.brush != BRUSH_SEGMENT) return s;
+  if (s.brush != BRUSH_SEGMENT && s.brush != BRUSH_DROP) return s;
   int   g = csFace(0.5 * (s.a + s.b));
   if (g == f) return s;
   ivec3 m = csSeam(f, g);

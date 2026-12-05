@@ -57,6 +57,9 @@ void uploadTexture(const Device& dev, const Texture& texture, const std::vector<
 std::uint32_t levelWidth(const Texture& texture, std::uint32_t level);
 std::uint32_t levelHeight(const Texture& texture, std::uint32_t level);
 
+// One texel (x, y) of a level, as its bytes (one small copy, submitted and waited for).
+std::vector<std::uint8_t> readTexelBytes(const Device& dev, const Texture& texture, std::uint32_t level,
+                                         std::uint32_t x, std::uint32_t y);
 std::vector<std::uint8_t> readTextureBytes(const Device& dev, const Texture& texture,
                                            std::uint32_t level = 0);
 

@@ -96,9 +96,9 @@ def run(a, scene, opts=(), knob=0, save=None, size=None, frames=None):
         frames_csv = os.path.join(WORK, "last_frames.csv")
         opts.append(f"csv={frames_csv}")
     # The flat shading: the scores measure the marbling, and the cached truths were made with it.
-    # Every surface marbled (plain=none) and the sphere's seams cut (seams=cut), as the room was
-    # when the suites were first measured and the cached truths were made.
-    for o in scene_opts(scene) + ["shading=plain", "plain=none", "seams=cut", f"frames={frames or a.frames}"] + opts:
+    # Every surface marbled (plain=none), the sphere's seams cut (seams=cut) and one ball
+    # (balls=1), as the room was when the suites were first measured and the truths were made.
+    for o in scene_opts(scene) + ["shading=plain", "plain=none", "seams=cut", "balls=1", f"frames={frames or a.frames}"] + opts:
         cmd += ["--opt", o]
     if save:
         cmd += ["--save", save]

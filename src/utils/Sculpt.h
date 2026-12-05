@@ -4,6 +4,7 @@
 #include "utils/Mesh.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 // Sculpting the ball (right-drag in the window, --opt pulls= headless): grabbing a point of
@@ -47,6 +48,21 @@ struct Sculpt {
   std::vector<std::uint32_t> ring;          //   ring[ringStart[i], ringStart[i + 1]), welded
   float                      orient = 1.0f; // +1 if the triangles wind outwards
   bool                       shaped = false;
+  // Bumped whenever the positions change, so the hash grid of them that another ball's
+  // contact looks things up in (nearGrid) is rebuilt only when they have.
+  // The neck to another ball (updateNeck): per vertex, an offset laid over the ball's own
+  // shape, and how much it holds the vertex against the surface tension (0..1).
+  std::vector<glm::vec3> neck;
+  std::vector<float>     pin;
+  std::vector<float>     calm;  // how much of the ink bulge is calmed there (tangent.w = 1 - calm)
+  // The grid is dense over the ball's bounds (nearLo, nearDims cells): cell i's vertices are
+  // nearItems[nearStart[i], nearStart[i + 1]).
+  std::uint64_t                      version         = 0;
+  mutable std::uint64_t              nearGridVersion = UINT64_MAX;
+  mutable std::vector<std::uint32_t> nearStart, nearItems;
+  mutable glm::vec3                  nearLo{0.0f}, nearHi{0.0f};
+  mutable std::vector<std::uint8_t>  nearMask;  // per cell: the ring of the nearest occupied cell (255: none within three)
+  mutable glm::ivec3                 nearDims{0};
 };
 
 // The ball is the run of triangles mesh.indices[firstIndex, firstIndex + indexCount).
@@ -67,7 +83,53 @@ Grip      gripOf(const Sculpt& s, const Mesh& mesh, std::uint32_t triangle, glm:
 // Drags the gripped point by `delta` (metres) with a grab of radius eps, in small steps, as far
 // as the limits allow (no triangle past maxStretch times its rest size, none turned over).
 // Returns false if it stopped short. Positions only: call refreshFrame() before drawing.
-bool grab(Sculpt& s, Mesh& mesh, const Grip& grip, glm::vec3 delta, float eps, float maxStretch);
+// afterStep, if given, runs after each step is applied and before it is checked (the
+// collision with another ball, pushOut), so what it does is checked and undone with the step.
+bool grab(Sculpt& s, Mesh& mesh, const Grip& grip, glm::vec3 delta, float eps, float maxStretch,
+          const std::function<void()>& afterStep = {});
+
+// Two balls touching (--opt balls=2): ball a can't go into ball b. pushOut() moves a's free
+// vertices that are inside b, or within `gap` of its surface, out to `gap` from it, and says
+// where they touched. With soft > 0 the deepest point is pushed out first with a Kelvinlet of
+// that radius, so the ball around it gives way smoothly instead of flattening where it
+// touches. While b is round its surface is its sphere (exact); once shaped, it is its
+// vertices, each with its normal (a point is inside where it is behind the nearest one),
+// found in a hash grid of 5 cm cells, so only the nearby ones are looked at.
+struct Contact {
+  bool          touching = false;
+  std::uint32_t vertex   = 0;      // a's vertex that went deepest (local index)
+  float         depth    = 0.0f;   // how far inside b it was (negative: within the gap, outside)
+};
+Contact pushOut(Sculpt& a, Mesh& mesh, const Sculpt& b, glm::vec3 bCentre, float bRadius, float gap, float soft = 0.0f);
+
+// The neck between two balls that touch, as two drops of ink that meet run together. It is
+// laid over the balls' own shapes, not into them: each frame its target is found afresh from
+// the two shapes (without it), and the neck eases towards that, so it can't build on itself
+// and grow. A vertex whose gap to the other ball is h moves towards it by
+// (h + overlap) / 2 * w, with w = 1 - smoothstep(plateau, reach, h): within `plateau` the two
+// meet (overlapping by `overlap`), and the gap opens smoothly back to its own by `reach`
+// (<= 12 cm). The target is smoothed over `smoothing` rings of the mesh. Inside the neck the
+// surface tension is held off (Sculpt::pin), so the join holds after the grip lets go.
+//
+// Each frame: liftNeck() both balls (their own shapes), sculpt them, updateNeck(), layNeck().
+struct NeckShape {
+  float plateau   = 0.015f;
+  float reach     = 0.06f;
+  float overlap   = 0.004f;
+  int   smoothing = 6;
+  float calmIn    = 0.06f;  // the ink bulge is calmed fully within this of the neck's middle,
+  float calmOut   = 0.20f;  //   and not at all past this
+};
+void liftNeck(Sculpt& s, Mesh& mesh);  // positions -= neck
+void layNeck(Sculpt& s, Mesh& mesh);   // positions += neck
+// Eases both necks `rate` (0..1) of the way to their targets (to nothing unless `on`).
+// Returns the narrowest gap from a to b within reach (1e30 if none); *changed says whether
+// either ball has, or had, a neck (so it needs its frame refreshed).
+float updateNeck(Sculpt& a, Sculpt& b, Mesh& mesh, glm::vec3 aCentre, glm::vec3 bCentre, float radius, bool on,
+                 const NeckShape& shape, float rate, bool* changed);
+
+// b's vertex nearest to point (local index), by brute force.
+std::uint32_t nearestVertex(const Sculpt& b, const Mesh& mesh, glm::vec3 point);
 
 // One step of surface tension: each free vertex's offset from round moves `rate` (0..1) of
 // the way to its neighbours' mean. Back within 0.01 mm of round, the ball is round exactly.

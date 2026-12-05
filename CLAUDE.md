@@ -86,6 +86,13 @@ Planning context for the 2110479 Computer Graphics term project (Chula, 2026). I
   - Limits so it can't tear: a step that stretches a triangle past 6x (`sculptstretch`) or turns one over is halved, then refused, so the arm stops at its limit; pulled 15 cm further, the grip lets go. Surface tension (`tension`, 0.1) smooths the offset from round every frame the ball is shaped.
   - CPU while pulling: median 2.3–2.9 ms a frame, spikes to about 11 ms at the limit. Unsculpted renders are byte-identical.
 
+- **Two balls that trade ink (2026-12-05, uncommitted):**
+  - `--opt balls=2` (room default with glued seams; 1 with a stroke file or `seams=cut`; `evaluate.py` pins 1): "sphere2", surface 7, 20 cm left of the first. `--opt balls=1` is byte-identical to before.
+  - Arms can't go into the other ball (`pushOut` in `Sculpt.*`, inside each drag step). Pressing lays ink drops on both, each in the other's ink (read from the bake atlas), every 0.25 s.
+  - New drop brush `BRUSH_DROP` (ink in `extra` as sRGB bytes), GPU + Python (50.5 dB matched), binned == unbinned, bakecheck passes on glued balls.
+  - Headless: `--opt eye=-2.2,1.5,1.3 --opt pulledge=-0.9`. Room pass 0.97 → 1.68 ms with the second ball.
+  - **Smoother join (same day):** soft contact (a Kelvinlet push), and a neck laid over the balls' own shapes (`updateNeck`, `--opt neck=`, 0 off), recomputed each frame so it can't grow. The ink bulge is calmed around it (`tangent.w`). Once within 2 cm the balls run together and stay joined after letting go; they part when pulled past the neck's reach, or with X. While joined: about 9.3 ms CPU a frame. The collision push is one-way (only the ball last held gives way): pushed both ways, the balls ratcheted apart and exploded into shards when pressed head-on (`pulledge=-1.2`). Headless check: add `--opt afterframes=600 --opt endeye=... --opt endlook=...` (see README).
+
 **Project log:** `docs/LOG.md`. Add a dated entry for every piece of work, with what, why, results and the command that produced them.
 
 **Key results** (6650 XT, 720p, 4 spp):

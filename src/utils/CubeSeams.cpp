@@ -108,9 +108,9 @@ void checkCubeSeams() {
 
 static SeamlessSphere g_seamless{};
 
-void setSeamlessSphere(std::uint32_t surface, float side) {
+void setSeamlessSphere(std::uint32_t mask, float side) {
   checkCubeSeams();
-  g_seamless = { surface, side };
+  g_seamless = { mask, side };
 }
 
 const SeamlessSphere& seamlessSphere() {
@@ -152,7 +152,7 @@ static float segmentSquare(glm::vec2 a, glm::vec2 b, int f, float side) {
 
 void seamImages(const Stroke& stroke, float reach, std::vector<Stroke>& out) {
   const SeamlessSphere& s = g_seamless;
-  if (s.surface == UINT32_MAX || stroke.surface != s.surface || stroke.brush != BRUSH_SEGMENT) return;
+  if (!s.glued(stroke.surface) || (stroke.brush != BRUSH_SEGMENT && stroke.brush != BRUSH_DROP)) return;
   // The shaders take a stroke to be on the face nearest its midpoint. Near an edge or a
   // corner that is a close call, so copy it from every face it comes within reach of.
   for (int from = 0; from < 6; ++from) {

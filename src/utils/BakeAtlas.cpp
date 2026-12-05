@@ -164,7 +164,7 @@ void markSurface(const BakeAtlas& atlas, std::uint32_t surface, BakeTiles& tiles
 
 void markStroke(const BakeAtlas& atlas, const Stroke& stroke, float reach, BakeTiles& tiles) {
   if (stroke.surface >= atlas.regions.size()) return;
-  if (stroke.brush != BRUSH_SEGMENT) {
+  if (stroke.brush != BRUSH_SEGMENT && stroke.brush != BRUSH_DROP) {  // a drop reaches like a segment
     markSurface(atlas, stroke.surface, tiles);
     return;
   }

@@ -59,20 +59,21 @@ int       cubeFaceAt(glm::vec2 p, float side);     // the face whose square hold
 int       cubeNearestFace(glm::vec2 p, float side);
 void      checkCubeSeams();                        // throws if the tables don't match CUBE_FACES
 
-// The sphere whose seams are glued, or none (surface UINT32_MAX). Set once, before any grid
-// is built or stroke marked for the bake.
+// The spheres whose seams are glued (bit s of mask: surface s), all of one size. Set once,
+// before any grid is built or stroke marked for the bake.
 struct SeamlessSphere {
-  std::uint32_t surface = UINT32_MAX;
-  float         side    = 0.0f;  // a face's edge on the tray, metres
+  std::uint32_t mask = 0;
+  float         side = 0.0f;  // a face's edge on the tray, metres
+  bool glued(std::uint32_t surface) const { return surface < 32 && (mask >> surface & 1u) != 0u; }
 };
-void                  setSeamlessSphere(std::uint32_t surface, float side);
+void                  setSeamlessSphere(std::uint32_t mask, float side);
 const SeamlessSphere& seamlessSphere();
 
 // Points that start off the net (bake texels between the faces) within this many metres of
 // their nearest face are moved in its frame; farther out no stroke moves them (mwUndo).
 inline constexpr float CUBE_SEAM_BAND = 0.25f;  // CS_BAND in shaders/cube_seams.glsl
 
-// Copies of a segment stroke on the seamless sphere moved across each seam into the frame of
+// Copies of a segment or drop stroke on a seamless sphere moved across each seam into the frame of
 // the face beyond it, where they come within `reach` of that face or of the band around it.
 // Appended to `out`; none for other strokes. A superset: every copy the shaders can evaluate
 // is among them.

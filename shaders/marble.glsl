@@ -177,6 +177,7 @@ vec3 mwAccum(vec2 trayUV, vec2 dUVdx, vec2 dUVdy, int grid) {
   uint baked = bakedCount();
   uint count = strokeCount();
   vec2 q     = mwUndo(trayUV, baked, count);
+  if (mwIsDrop(q)) return mwBasePaint(q);  // in a recent drop's ink: nothing to cache
   vec2 warpX = mwTrayDelta(mwUndo(trayUV + dUVdx, baked, count), q);
   vec2 warpY = mwTrayDelta(mwUndo(trayUV + dUVdy, baked, count), q);
   int  level = acLevel(max(length(warpX), length(warpY)), bakeTexelMetres());

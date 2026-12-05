@@ -16,8 +16,8 @@ layout(location = 0) out vec3 outWorld;
 layout(location = 1) out vec3 outNormal;
 layout(location = 2) out vec2 outUV;
 
-// The ink ball's bulge (--opt inkball=n; u.inkball: x metres per unit of ink luminance, y the
-// sphere's surface id, z a cube face's edge on the tray, w segments across a face). The sphere
+// The balls' bulge (u.inkball: x metres per unit of ink luminance, y the spheres' surface ids
+// as a mask, z a cube face's edge on the tray, w segments across a face). The sphere
 // rises where its ink is light and sinks where it is dark, around the ball's palette's mean
 // luminance, so the ball keeps its size on average.
 //
@@ -72,7 +72,7 @@ vec3 inkHeight(vec3 d, vec3 t, vec3 b, float spacing) {
 void main() {
   vec3 pos    = inPos;
   vec3 normal = inNormal;
-  if (u.inkball.x != 0.0 && drawSurface() == uint(u.inkball.y)) {
+  if (u.inkball.x != 0.0 && ((uint(u.inkball.y) >> drawSurface()) & 1u) != 0u) {
     float spacing = u.inkball.z / u.inkball.w;
     vec3  n       = normalize(inNormal);
     vec3  t       = normalize(inTangent.xyz - n * dot(n, inTangent.xyz));  // along u
@@ -92,7 +92,9 @@ void main() {
     // Faded by where the vertex is on the round ball (the ball is only turned about y, so its
     // own frame's y is the world's), not by its normal, which a sculpted ball (Sculpt.h) turns.
     float foot    = smoothstep(-0.75, -0.45, d.y);
-    vec3  h       = foot * inkHeight(d, tc, bc, spacing);  // height, slope along tc, bc
+    // inTangent.w: the share of the bulge the vertex takes (1; less in the neck between two
+    // balls, Sculpt.h updateNeck, where the two bulges would part the join).
+    vec3  h       = foot * clamp(inTangent.w, 0.0, 1.0) * inkHeight(d, tc, bc, spacing);  // height, slope along tc, bc
     pos    += n * h.x;
     // A height field's normal: tilted against the slope along tc and bc, then turned from the
     // sphere's frame to the world's through the vertex's own (d, tl, bl) -> (n, t, b).

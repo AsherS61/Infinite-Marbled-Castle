@@ -326,17 +326,69 @@ def stone_ground(p, surface):
 
 # --- evaluation -------------------------------------------------------------------------
 
+# --- ink drops (port of BRUSH_DROP in strokes.glsl / mixwell_undo.glsl) ------------------
+
+BRUSH_DROP = 3
+MW_DROP_MARK = -1.0e6   # a point that found a drop's ink: (MARK, ink code)
+MW_DROP_REACH = 3.0     # a drop pushes the paint out to this many radii
+
+
+def is_drop(p):
+    return p[:, 0] <= 0.5 * MW_DROP_MARK
+
+
+def drop_ink(code):
+    """sRGB bytes packed R << 16 | G << 8 | B, to linear RGB."""
+    code = np.asarray(np.floor(code + 0.5), dtype=np.int64)
+    c = np.stack([(code >> 16) & 255, (code >> 8) & 255, code & 255], 1).astype(np.float64) / 255.0
+    return np.where(c >= 0.04045, ((c + 0.055) / 1.055) ** 2.4, c / 12.92)
+
+
+def apply_drop(s, p, live):
+    """Undoes drop s at the live points of p (in place); returns the points that found its ink."""
+    d = p[live] - s["a"]
+    r = np.linalg.norm(d, axis=1)
+    R, reach = s["r"], MW_DROP_REACH * s["r"]
+    inside = r < R
+    w = 1.0 - smoothstep(R, reach, r)
+    scale = np.where((r >= R) & (r < reach), np.sqrt(np.maximum(r * r - R * R * w, 0.0)) / np.maximum(r, 1e-30), 1.0)
+    moved = s["a"] + d * scale[:, None]
+    moved[inside] = (MW_DROP_MARK, s["extra"])
+    p[live] = moved
+    found = np.zeros(len(p), bool)
+    found[np.flatnonzero(live)[inside]] = True
+    return found
+
+
 def undo(p, strokes, **brush):
-    """Where the paint at tray points p (N x 2) started: strokes undone newest to oldest."""
+    """Where the paint at tray points p (N x 2) started: strokes undone newest to oldest. A point
+    that lands in a drop's ink becomes the drop's mark (is_drop) and is left there."""
     p = np.asarray(p, dtype=np.float64).copy()
+    live = ~is_drop(p)
     for s in reversed(strokes):
-        p += reverse_drift(s, p, **brush)
+        if not live.any():
+            break
+        if s["brush"] == BRUSH_DROP:
+            live &= ~apply_drop(s, p, live)
+        else:
+            p[live] += reverse_drift(s, p[live], **brush)
     return p
+
+
+def paint_at(q, ground=None):
+    """The base paint at undone points q, or a drop's ink where q is a drop's mark."""
+    out = np.empty((len(q), 3))
+    marks = is_drop(q)
+    if marks.any():
+        out[marks] = drop_ink(q[marks, 1])
+    if (~marks).any():
+        out[~marks] = base_paint(q[~marks], ground)
+    return out
 
 
 def evaluate(p, strokes, ground=None, **brush):
     """Marbling at exact tray points p (N x 2), linear RGB (N x 3). ground: see base_paint."""
-    return base_paint(undo(p, strokes, **brush), ground)
+    return paint_at(undo(p, strokes, **brush), ground)
 
 
 def _evaluate_chunk(args):

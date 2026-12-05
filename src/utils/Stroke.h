@@ -66,6 +66,22 @@ static_assert(sizeof(StrokeHeader) == 288, "the strokes array starts at byte 288
 inline constexpr std::uint32_t BRUSH_SEGMENT   = 0;
 inline constexpr std::uint32_t BRUSH_LINE      = 1;
 inline constexpr std::uint32_t BRUSH_NONPAREIL = 2;
+inline constexpr std::uint32_t BRUSH_DROP      = 3;  // an ink drop of radius r at a; extra is its ink
+
+// A drop's ink as strokes.glsl reads it from `extra`: sRGB bytes, R << 16 | G << 8 | B.
+inline float dropInk(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+  return static_cast<float>((std::uint32_t(r) << 16) | (std::uint32_t(g) << 8) | std::uint32_t(b));
+}
+// A drop: ink `ink` (dropInk) in a disc of radius r at tray point at.
+inline Stroke dropStroke(std::uint32_t surface, glm::vec2 at, float r, float ink) {
+  Stroke s{};
+  s.a = s.b = at;
+  s.r       = r;
+  s.surface = surface;
+  s.brush   = BRUSH_DROP;
+  s.extra   = ink;
+  return s;
+}
 
 // Text format, one stroke a line: surface brush ax ay bx by r extra. '#' starts a comment.
 std::vector<Stroke> loadStrokes(const std::string& path);

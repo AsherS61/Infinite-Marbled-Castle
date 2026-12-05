@@ -52,10 +52,11 @@ static double segmentBox(dvec2 a, dvec2 b, dvec2 lo, dvec2 hi) {
 }
 
 // Calls fn(cell) for every cell of a dimX x dimY grid (cell edge h, cells numbered from 0)
-// whose list must hold the stroke: segments by their capsule, other brushes everywhere.
+// whose list must hold the stroke: segments (and drops, a = b) by their capsule, other
+// brushes everywhere.
 template <typename Fn>
 static void forEachCapsuleCell(const Stroke& st, std::uint32_t dimX, std::uint32_t dimY, double h, Fn&& fn) {
-  if (st.brush != BRUSH_SEGMENT) {
+  if (st.brush != BRUSH_SEGMENT && st.brush != BRUSH_DROP) {
     for (std::uint32_t c = 0; c < dimX * dimY; ++c) fn(c);
     return;
   }

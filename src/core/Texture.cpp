@@ -357,6 +357,35 @@ std::vector<std::uint8_t> readTextureBytes(const Device& dev, const Texture& tex
   return out;
 }
 
+std::vector<std::uint8_t> readTexelBytes(const Device& dev, const Texture& texture, std::uint32_t level,
+                                         std::uint32_t x, std::uint32_t y)
+{
+  if (level >= texture.levels) throw std::runtime_error("readTexel: no such mip level");
+  x = std::min(x, levelWidth(texture, level) - 1);
+  y = std::min(y, levelHeight(texture, level) - 1);
+  VkDeviceSize bytes   = texelBytes(texture.format);
+  Buffer       staging = createBuffer(dev, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  submitNow(dev, [&](VkCommandBuffer cmd) {
+    transitionImage(cmd, texture.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    level, 1);
+    VkBufferImageCopy region{};
+    region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+    region.imageOffset      = { static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), 0 };
+    region.imageExtent      = { 1, 1, 1 };
+    vkCmdCopyImageToBuffer(cmd, texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           staging.handle, 1, &region);
+    transitionImage(cmd, texture.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    level, 1);
+    hostReadBarrier(cmd);
+  });
+  std::vector<std::uint8_t> out(static_cast<std::size_t>(bytes));
+  std::memcpy(out.data(), staging.mapped, out.size());
+  destroyBuffer(dev, staging);
+  return out;
+}
+
 static float halfToFloat(std::uint16_t h) {
   std::uint32_t sign     = (h >> 15) & 0x1u;
   std::uint32_t exponent = (h >> 10) & 0x1fu;

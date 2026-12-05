@@ -15,12 +15,27 @@ struct Stroke {
   float r;        // tine radius, metres
   uint  surface;  // which surface's tray
   uint  brush;    // BRUSH_*
-  float extra;    // brush-specific: comb gap for BRUSH_NONPAREIL
+  float extra;    // brush-specific: comb gap for BRUSH_NONPAREIL, the ink for BRUSH_DROP
 };
 
 const uint BRUSH_SEGMENT   = 0u;
 const uint BRUSH_LINE      = 1u;
 const uint BRUSH_NONPAREIL = 2u;
+const uint BRUSH_DROP      = 3u;  // an ink drop of radius r at a (mixwell_undo.glsl)
+
+// A drop's ink is its colour as sRGB bytes packed in an integer, R << 16 | G << 8 | B, held
+// exactly in `extra` (a float holds integers up to 2^24). Undoing strokes, a point that lands
+// inside a drop has found its ink: the walk stops and the point becomes a mark carrying that
+// code, which mwBasePaint() turns back into the colour (and which no bake covers).
+const float MW_DROP_MARK = -1.0e6;
+bool  mwIsDrop(vec2 p)       { return p.x <= 0.5 * MW_DROP_MARK; }
+vec2  mwDropMark(float code) { return vec2(MW_DROP_MARK, code); }
+vec3  mwDropInk(vec2 mark) {
+  uint  code = uint(mark.y + 0.5);
+  vec3  c    = vec3(float((code >> 16u) & 255u), float((code >> 8u) & 255u), float(code & 255u)) / 255.0;
+  // sRGB to linear.
+  return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
 
 // How the room pass gets its colour; see renderMethod().
 const uint METHOD_DIRECT = 0u;  // marble() evaluates every stroke

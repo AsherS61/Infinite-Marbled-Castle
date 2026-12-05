@@ -13,6 +13,231 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-05: the balls no longer explode when pressed together (uncommitted)
+
+**What.** The user reported that the vertices still exploded when the balls touched. My earlier checks only swept the arm along the side of the other ball (`pulledge=-0.9`). Pushing straight at it reproduced the explosion.
+
+| `pulledge` | At let-go | 120 frames later (pulled / other ball) |
+| :- | :- | :- |
+| −1.2 | 41.3 cm | 69.5 / 76.2 cm |
+| −1.5 | 54.3 cm | 65.9 / 45.1 cm |
+
+The render showed large shards between the balls.
+
+**Why.** Turning parts off narrowed it down: with `neck=0` (26.8 cm) or `tension=0` (23.4 cm) it stayed sane. A per-frame trace then showed the neck stays small (at most about 3 cm). The balls' own shapes grew instead: the ball nobody held went from 1 cm to 80 cm off round. That ball moves only through the collision.
+- After the surface tension, `collide` pushed each ball out of the other, both ways.
+- Each push is measured to the other ball's nearest vertex. Its spacing (about 1.2 cm) is coarser than the 1 cm gap, so every push left the other ball slightly inside, and that ball pushed back the next frame.
+- The balls ratcheted apart every frame. In the neck the tension is held off (`pin`), so nothing smoothed the spikes, and they folded into shards.
+
+**Fix.** The push is one-way. Only the ball last held (`hand.ball`) gives way, and the other ball is its obstacle. A vertex already at the gap is never moved again, so nothing ratchets. The drag's own push, inside `grab`, was already one-way.
+
+**Results.** 600 frames after letting go, from the same command:
+
+| `pulledge` | At let-go | 600 frames later (pulled / other ball) | CPU frame median |
+| :- | :- | :- | :- |
+| −0.9 | 23.6 cm | 22.6 / 1.6 cm | 8.2 ms |
+| −1.0 | 23.2 cm | 22.6 / 1.7 cm | 7.5 ms |
+| −1.2 | 23.3 cm | 22.8 / 1.7 cm | 7.4 ms |
+| −1.35 | 23.6 cm | 23.0 / 1.7 cm | 7.8 ms |
+| −1.5 | 24.5 cm | 23.7 / 1.7 cm | 8.3 ms |
+| −2.0 | 24.8 cm | 23.8 / 1.7 cm | 8.0 ms |
+
+- **Shape:** the balls stay joined, with no shards, and the arm presses flat against the other ball.
+- **Regressions:** the default two-ball room and `--opt balls=1` render byte-identical to before.
+- **Behaviour change:** the ball you don't hold is no longer dented by a press. It only gets its side of the neck.
+
+```
+./build/imc --headless --opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-1.2 --opt afterframes=600 \
+  --opt endeye=-2.2,2.5,0.3 --opt endlook=-2.2,1.4,-1.2 --save x.png
+```
+
+**Open.** Only ball 0 can be pulled headless, so switching the held ball has only been reasoned about, not run. The window still hasn't been tried by hand.
+
+---
+
+## 2026-12-05: a neck that doesn't grow, and a calm join (uncommitted)
+
+**What.** The bridge between the two balls is replaced by a neck laid over their shapes, and
+the ink bulge is calmed around it.
+
+**Why.** The user: "I dont think the connection is quite smooth yet, and It seems when the two
+touch it kinda buldges and keeps slightly expanding without my touch."
+- **The expanding:** came from the bridge's design. Every frame it pressed the balls 3 cm
+  together with a 12 cm Kelvinlet, then each gave way with a 6 cm one. The two don't cancel on
+  the flanks, so the join crept outwards every frame, held back only by the surface tension
+  (19.4 → 22.6 cm from round over 10 s).
+- **The roughness:** was mostly the ink bulge, not the geometry. Shown by zeroing the bulge in
+  the shader on the same mesh: both balls came out smooth, with a clean meniscus at the join.
+  Dark ink sinks and light rises, so at the join the two bulges crumpled it.
+
+**How** (`Sculpt.*`, `sculptFrame`, `room.vert`).
+- **The neck is an overlay** (`Sculpt::neck`), lifted off before sculpting and laid back on
+  after. Its target is recomputed each frame from the two shapes without it, and eased
+  towards (15% per 60th of a second), so it can't accumulate.
+  - **Target:** a vertex whose gap to the other is h rises along its own normal by
+    (h + 4 mm) / 2 × (1 − smoothstep(1.5 cm, reach, h)), reach 10 cm (`--opt neck=`, ≤ 12 cm),
+    smoothed over 6 rings.
+  - **Held:** the tension is held off inside it (`Sculpt::pin`), so the join holds after
+    letting go.
+  - **Parts:** past its reach, or with X.
+  - **Gone:** the old bridge, its press and the half-and-half push.
+- **Calm bulge:** `Sculpt::calm` is 1 within 6 cm of the neck's middle, fading to 0 by 20 cm.
+  `refreshFrame` writes 1 − calm into `tangent.w` (1 everywhere before, and no shader read
+  it), and `room.vert` scales the bulge by it.
+  - **A first try spread the calm by smoothing over the mesh:** 12 passes reach only about 3
+    rings, so it changed nothing visible.
+- **Lookups:**
+  - **Grid:** 4 cm cells again, with up to three rings searched.
+  - **Ring distance:** each cell stores the ring of the nearest occupied cell (three
+    one-cell dilations at build), so a lookup skips at once when even that is beyond its
+    range, and starts at the first non-empty ring.
+  - **Caching and builds:** the bounds are cached with the grid; the build is plain nested
+    loops.
+  - **Exact:** the shape numbers are identical with and without these.
+- **Tried and dropped:** moving the pink ball's side along the arm's normals (no visible
+  difference to its own normals, which are kept since they also thicken the arm's foot).
+
+**Results** (Release, 720p; `--opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9
+--opt afterframes=n`).
+- **No growth:** the pulled ball / the other, cm from round, at n = 300, 600, 1200, 1800
+  frames let go: 24.7 / 2.9, 24.7 / 3.1, 23.9 / 2.1 (1800). They relax slowly and stay joined.
+  The earlier per-frame-press bridge grew instead.
+- **Look:** from the front, above and the default view, the arm flows into the other ball in
+  a smooth meniscus, and the relief calms around the join instead of crumpling.
+- **CPU while joined:** 9.3 ms median a frame, max about 15–18 ms.
+
+  | Stage | Time |
+  | :- | :- |
+  | Lookups | 2 ms |
+  | Grid builds (3 a frame) | 2 ms |
+  | Normals | 1.6 ms |
+  | Tension | 1.5 ms |
+  | Neck | 1 ms |
+
+  Before the ring distances: about 10.3 ms.
+- **Unchanged:** the default two-ball room and `--opt balls=1` render byte-identical (nothing
+  touches, and `tangent.w` is 1).
+- **Validation:** the debug build's run printed no validation messages.
+
+**Open.**
+- **Neck width:** it is narrow where an arm's tip meets a ball (the gap opens fast there).
+- **Untested headless:** parting by pulling apart, and X.
+- **The window:** still untried by hand.
+
+## 2026-12-05: the two balls run together smoothly (uncommitted)
+
+**What.** Two changes to how the balls meet. A press now gives way smoothly (soft contact),
+and once they touch they bridge like two drops of ink into a broad rounded join that holds
+after letting go.
+
+**Why.** The user: "Can we make it combine a little smoother? the colors work but the actual
+shape is kinda hard." Up close, the pressed arm was a creased stub with a flat face on the
+other ball: the collision moved only the vertices inside the other ball, each straight out.
+
+**How** (`Sculpt.*`, `sculptFrame` in `imc.cpp`).
+- **Soft contact:** `pushOut(..., soft)` pushes the deepest point out with a Kelvinlet of radius
+  6 cm first (the grab's field, now a shared `kelvinlet()`), then the rest straight out.
+- **Bridge** (`bridge()`): if the narrowest gap is within 2 cm (5 cm once bridged), each side
+  moves a quarter of the way (per 60th of a second) to 3 cm past touching, as one Kelvinlet of
+  radius 12 cm (`--opt neck=`) at that point. Then the two give way equally (half each, the
+  soft push only). It runs every frame against the surface tension; X breaks it.
+- **Tried first, and failed:**
+  - **Per-vertex pulls** of every vertex near the other ball, weighted by distance from the
+    neck. They ran away (vertices pulled closer got pulled harder) and tore the mesh into
+    shards within 120 frames (59.9 cm from round).
+  - **Pressing past touching with one-sided pushing:** one ball walked into the other
+    (46.5 cm from round at 240 frames).
+  - **No press at all:** stable, but only a point touch.
+  - **The per-vertex straight-out push while bridged:** it creased a faceted lump into the
+    join over 600 frames, so bridged contact uses the soft push only.
+- **Speed:** the contact grid was an `unordered_map` rebuilt several times a drag step.
+  - **Cache:** it's now kept until the ball moves (a `version` counter), and the soft-only push
+    skips its second lookup.
+  - **A hashed grid was tried first:** slower (15 ms), and slot collisions first let far
+    vertices count as near (fixed by filtering, but still slow).
+  - **Dense grid:** 5 cm cells over the ball's bounds.
+
+**Results** (Release, 720p headless; `--opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt
+pulledge=-0.9 --opt afterframes=600 --opt endeye=-2.2,2.5,0.3 --opt endlook=-2.2,1.4,-1.2`).
+- **Shape:** after 600 frames let go, the two balls lean into each other and meet in a broad
+  rounded join, with no creases or shards. With `--opt neck=0` (no bridge) the arm still pokes
+  in with a crease.
+- **CPU per bridged frame**, per stage (timers removed afterwards):
+
+  | Stage | Before | After |
+  | :- | :- | :- |
+  | Push | 5.6 ms | 1.9 ms |
+  | Bridge | 1.9 ms | 1.1 ms |
+  | Tension | 1.1 ms | 1.1 ms |
+  | Normals | 1.2 ms | 1.2 ms |
+  | Aim | 0.65 ms | 0.65 ms |
+  | **Frame update median** | 14.7 ms | 7.7 ms |
+
+  Worst pressing spike: 64 → 22–29 ms.
+- **Unchanged:** the default two-ball room and `--opt balls=1` render byte-identical to before
+  (nothing touches).
+- **Not reproducible byte for byte:** this scenario differs between runs of the same binary,
+  because the bake budget is time-based and the drop inks are read from the bake. The geometry
+  numbers repeat.
+- **Validation:** the debug build's run (30 frames pulling, 60 let go) printed no validation
+  messages.
+
+**Open.** 7.7 ms of CPU every frame for as long as the balls stay bridged. The window path is
+still untried by hand.
+
+## 2026-12-05: two balls that trade ink, and a drop brush (uncommitted)
+
+**What.** A second ball on its own pedestal (`--opt balls=2`, surface 7 "sphere2", 20 cm to the
+left of the first), the room's default. Pull an arm from either ball into the other: the arm
+can't go in, and while it presses, each touch lays an ink drop on both balls, on each in the
+other's ink. Painting or stirring afterwards marbles the two inks together.
+
+**Why.** The user asked to put two spheres side by side and drag them to fuse their colours.
+They chose arms pulled to touch (the balls stay on their pedestals) and ink drops marbled in
+(rather than a soft blend), so the exchange stays sharp and Mixwell-like.
+
+**How.**
+- **Drop brush** (`BRUSH_DROP`, `strokes.glsl`, `mixwell_undo.glsl`): a disc of ink of radius R
+  lands and pushes what is there outwards, keeping area near it: undone, a point at r > R came
+  from sqrt(r² − R² w(r)), w = 1 − smoothstep(R, 3R, r). A point inside becomes a mark carrying
+  the drop's ink (sRGB bytes in `extra`), which `mwBasePaint` decodes and `mwUndo` stops at.
+  The grid, the bake's tile marking and the glued seams' copies treat a drop like a segment
+  (reach 3R). Ported to `mixwell_ref.py`.
+- **Two balls:** the glued sphere became a mask (`SeamlessSphere::mask`, `u.inkball.y`), the
+  studio AO has the second ball and pedestal, `look2.z` is a mask of the shaped balls and
+  `look2.w` the ball count. Sculpting keeps a list of balls; the grip remembers its ball.
+- **Collision** (`pushOut`, `Sculpt.cpp`): run inside each drag step (a new `afterStep` hook in
+  `grab`), so the stretch limit checks it and undoes it with the step. It pushes the moving
+  ball's free vertices out to 1 cm from the other: against its sphere while round, else
+  against the nearest vertex's tangent plane, found in a 4 cm hash grid. Run again after
+  the surface tension.
+- **Trading ink:** the deepest touch of a frame lays a drop pair (6 cm, `contactdrop`), at the
+  touch's start and then every 0.25 s or when it slides a drop's radius. The ink comes from one
+  atlas texel read back (`readTexelBytes`), so strokes not yet baked are missed.
+- **Defaults:** two balls only in the room with glued seams and no stroke file, so stroke-file
+  scenes and `evaluate.py` (now also pinning `balls=1`) are unchanged.
+
+**Results.**
+- **Drop brush vs Python** (back wall, `--opt props=0`, matched 4 spp, `compare_view.py --ss 1`):
+  12 strokes with 7 drops, some nested, tines dragged through them, 50.5 dB (0.11% of pixels
+  off by more than 2). The old `test_strokes.txt` gives 44.7 dB in the same run.
+- **Drops on the glued balls** (a stroke file of 22 strokes on both balls, some drops on glued
+  seams, `--opt balls=2 --opt seams=glued`): binned == unbinned byte for byte; `bakecheck`
+  PASS (0 bytes in 13 levels differ, 238 of 5572 tiles re-baked).
+- **Unchanged:** `--opt balls=1` renders the default room byte-identical to before.
+- **Touch, headless:** `./build/imc --headless --opt eye=-2.2,1.5,1.3 --opt pulledge=-0.9
+  --save x.png`: the arm reaches the other ball, 4 drop pairs (with 4 cm drops), then the pull
+  meets its limit and lets go. The arm's tip carries the other ball's pink and white in rings.
+  From the default eye the sweep also heads toward the camera and the arm passes in front of
+  the other ball (0 touches).
+- **Cost:** the default view's room pass goes from 0.97 to 1.68 ms median (720p) with the
+  second ball. CPU while pressing: median about 1.1 ms a frame, spikes to 20–37 ms on frames
+  that meet the limit and retry steps with the shaped ball's hash grid rebuilt each step.
+- **Validation:** the debug build's touch run printed no validation messages.
+
+**Open.** The collision ignores the GPU-only ink bulge. The window path hasn't been tried by
+hand. The hash grid is rebuilt for every drag step when the other ball is shaped.
+
 ## 2026-12-05: a stretch limit and surface tension for the pull (uncommitted)
 
 **What.** The user pulled the ball hard in the window, and it exploded into shards: thin yellow sheets folded over each other, and long needles. They asked for it to pull only to the limit ink would allow, with further pulling just making it thin, and some surface tension.
