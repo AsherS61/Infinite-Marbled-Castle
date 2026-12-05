@@ -54,6 +54,7 @@ Dependencies: Vulkan SDK (1.3+), glfw3, glm, and glslc or glslangValidator. CMak
 | `--opt recent=K` | hybrid and select: strokes kept direct (default 8) |
 | `--opt ballsegments=n` | the balls' mesh: segments across a cube face (default 32 where they bulge, 16 round; 64 was the default until 2026-12-05 and tripled a mix run's room pass with its tiny triangles). The bulge's footprint is 4.9 cm whatever n |
 | `--opt autocatchup=X` | the most the bake budget grows by while the stirrers or the mixer run (default 1.5, at most `bakecatchup`) |
+| `--opt present=mailbox\|fifo\|immediate` | the window's present mode (default mailbox, falling back to fifo where it isn't offered). Under fifo a frame that misses a refresh waits for the next, so on a 144 Hz screen a 7 ms frame shows at 72 fps; mailbox shows it at the next refresh, without tearing. immediate: vsync off |
 | `--opt settle=s` | walls and balls scenes: once the strokes have been still for s seconds, the `recent` ones are baked too (default 0.5; 0 off; always off in the room scene, as the evaluation measured). Two idle balls at 1080p: room pass 3.6 → 1.3 ms |
 | `--opt bakeres=t` | bake texels per metre (default 256) |
 | `--opt rebake=all` | re-bake the whole atlas every frame, to time a full bake |

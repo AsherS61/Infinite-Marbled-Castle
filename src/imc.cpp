@@ -2237,7 +2237,19 @@ int main(int argc, char** argv) {
     }
 
     if (!args.headless) {
-      Window win = createSwapchain(dev, handle);
+      // --opt present=mailbox|fifo|immediate: mailbox by default, so a frame that misses a
+      // refresh shows at the next one instead of halving the rate (FIFO waits for the vblank,
+      // and frames are submitted one at a time); no tearing. Falls back to FIFO.
+      std::string present = args.options.count("present") ? args.options.at("present") : "mailbox";
+      if (present != "mailbox" && present != "fifo" && present != "immediate")
+        throw std::runtime_error("--opt present= wants mailbox, fifo or immediate");
+      Window win = createSwapchain(dev, handle, present == "fifo"      ? VK_PRESENT_MODE_FIFO_KHR
+                                                : present == "immediate" ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                                         : VK_PRESENT_MODE_MAILBOX_KHR);
+      std::cout << label("present") << (win.presentMode == VK_PRESENT_MODE_MAILBOX_KHR     ? "mailbox"
+                                        : win.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate (vsync off)"
+                                                                                           : "fifo (vsync)")
+                << std::endl;
 
       FrameHooks hooks{};
       hooks.record    = record;

@@ -13,6 +13,33 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-05: the window presents with mailbox (uncommitted)
+
+**Why.** The user tried the window: it "struggles slightly", during J (mixing), maximized on a 1920x1080 144 Hz screen.
+
+**Findings.**
+- **Render size:** the window isn't resizable and renders at `--size` (1280x720 by default), so a maximized window costs the same as 720p.
+- **Present mode:** it presented with FIFO, one frame at a time. Any frame over 6.9 ms waits a whole refresh, so the rate jumps between 144, 72 and 48 fps.
+- **Mix run at 720p:** frame 7.5 / 16.2 ms (last 240 frames, median / p99), with the bake 3.9 / 11.8 and the room pass 3.7 / 6.2. Over the whole run 35% of frames are over 6.9 ms and 2.3% over 13.9 ms (`--opt csv`).
+- **CPU:** the update is 0.13 ms median, so the GPU is the cost.
+
+**A smaller bake budget doesn't help.** Whole run at 720p, ms:
+
+| `bakems` | Frame median / p99 | Room pass median | Frames > 6.9 ms | Frames > 13.9 ms | Most direct |
+| :- | :- | :- | :- | :- | :- |
+| 4 | 5.37 / 14.7 | 2.30 | 34% | 1.5% | 60 |
+| 3 | 5.27 / 14.5 | 2.66 | 31% | 1.2% | 94 |
+| 2.5 | 5.35 / 13.4 | 3.06 | 35% | 0.3% | 98 |
+| 2 | 6.05 / 15.0 | 3.86 | 42% | 2.5% | 134 |
+
+The room pass grows by as much as the bake saves, so mixing is about 5.3 ms of real work a frame.
+
+**Change.** `--opt present=mailbox|fifo|immediate`, default mailbox, which falls back to FIFO where it isn't offered. RADV here offers IMMEDIATE, MAILBOX, FIFO and FIFO_RELAXED. With mailbox a late frame shows at the next refresh instead of costing one, with no tearing. `createSwapchain` takes the wanted mode, and mailbox gets at least 3 images. Headless is unaffected.
+
+**Not verified here.** The window wasn't opened (it would show on the user's screen). It needs the user to try J again, and a debug-build window run for validation.
+
+---
+
 ## 2026-12-05: the balls' mesh, and the bake's catch-up while mixing (uncommitted)
 
 **The cost of a mix run's room pass.** After settling, a mix run at 1080p was still 13.7 / 32.9 ms frame (median / p99), with the room pass 9.9 / 15.6 ms, and 2.6 ms with `inkbulge=0`.

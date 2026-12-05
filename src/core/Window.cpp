@@ -15,7 +15,7 @@ GLFWwindow* createHiddenWindow(const char* title, std::uint32_t width, std::uint
   return handle;
 }
 
-Window createSwapchain(const Device& dev, GLFWwindow* handle) {
+Window createSwapchain(const Device& dev, GLFWwindow* handle, VkPresentModeKHR want) {
   Window win{};
   win.handle = handle;
 
@@ -47,7 +47,17 @@ Window createSwapchain(const Device& dev, GLFWwindow* handle) {
   VkSwapchainCreateInfoKHR swapCI{};
   swapCI.sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
   swapCI.surface          = dev.surface;
-  swapCI.minImageCount    = std::max(caps.minImageCount, 2u);
+  std::uint32_t modeCount = 0;
+  vkGetPhysicalDeviceSurfacePresentModesKHR(dev.gpu, dev.surface, &modeCount, nullptr);
+  std::vector<VkPresentModeKHR> modes(modeCount);
+  vkGetPhysicalDeviceSurfacePresentModesKHR(dev.gpu, dev.surface, &modeCount, modes.data());
+  VkPresentModeKHR mode = std::find(modes.begin(), modes.end(), want) != modes.end() ? want : VK_PRESENT_MODE_FIFO_KHR;
+  win.presentMode       = mode;
+  // Mailbox needs a spare image to replace the queued one without waiting.
+  std::uint32_t images = std::max(caps.minImageCount, mode == VK_PRESENT_MODE_FIFO_KHR ? 2u : 3u);
+  if (caps.maxImageCount != 0) images = std::min(images, caps.maxImageCount);
+
+  swapCI.minImageCount    = images;
   swapCI.imageFormat      = chosen.format;
   swapCI.imageColorSpace  = chosen.colorSpace;
   swapCI.imageExtent      = win.extent;
@@ -56,7 +66,7 @@ Window createSwapchain(const Device& dev, GLFWwindow* handle) {
   swapCI.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
   swapCI.preTransform     = caps.currentTransform;
   swapCI.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-  swapCI.presentMode      = VK_PRESENT_MODE_FIFO_KHR;
+  swapCI.presentMode      = mode;
   swapCI.clipped          = VK_TRUE;
   check(vkCreateSwapchainKHR(dev.device, &swapCI, nullptr, &win.swapchain), "vkCreateSwapchainKHR");
 

@@ -14,11 +14,13 @@ struct Window {
   VkFormat                 format   = VK_FORMAT_UNDEFINED;
   VkSemaphore              acquired = VK_NULL_HANDLE;
   VkSemaphore              rendered = VK_NULL_HANDLE;
+  VkPresentModeKHR         presentMode = VK_PRESENT_MODE_FIFO_KHR;  // the one in use
 };
 
 GLFWwindow* createHiddenWindow(const char* title, std::uint32_t width, std::uint32_t height);
 
-Window createSwapchain(const Device& dev, GLFWwindow* handle);
+// want: the present mode to use if the surface offers it, else FIFO (always offered).
+Window createSwapchain(const Device& dev, GLFWwindow* handle, VkPresentModeKHR want = VK_PRESENT_MODE_FIFO_KHR);
 void   destroySwapchain(const Device& dev, Window& win);
 
 void showWindow(const Window& win);
