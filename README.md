@@ -11,7 +11,7 @@ Research anchor: *Mixwell: Sharp 2D Fluid Brushes for Progressive Physics-Based 
 - **Headline results** (RX 6650 XT, 1080p):
   - Hybrid walk p99 is 1.6–1.8 ms, 3.2–5.6 ms while painting, and the same with 10 or 1,000 strokes (1.00x).
   - At close-ups held still (720p, 256 frames), accum reaches 32.6 dB with FLIP 0.026, against TAA's 26.6 dB and 0.081.
-  - Mixing the two balls (J): GPU frame 10.0 ms median, 20.6 ms p99.
+  - Mixing the two balls (J): GPU frame 10.0–10.4 ms median, 17.4–17.9 ms p99.
   - From the 2026-12-01 re-run of walk, scaling, quality, motion, converge and ablate (mixing: 2026-12-05). `res1440` and `repeat` are from 2026-11-30, and `topology` hasn't been run yet.
 
 ## Quick start
@@ -159,7 +159,7 @@ The camera orbits the point between the balls, and the cursor is free: it aims t
 | `--knob n` | Mixwell samples a pixel on an n x n grid (0 = default 2 x 2, max 16) |
 | `--knobf x` | Mixwell brush integration step when > 0 (default 0.10; 0.2 is about 2x faster in dense scenes) |
 | `--opt frames=N` | frames timed per pass (default 240) |
-| `--opt csv=f.csv` | one row a timed frame (each pass's ms, CPU stroke update, strokes / baked / direct) |
+| `--opt csv=f.csv` | one row a timed frame: each pass's ms, CPU stroke update, strokes / baked / direct, and the bake's tiles drawn straight into the atlas, tiles staged, their weight and predicted ms, and the catch-up factor |
 | `--opt accumulate=N` | a reference: average N jittered frames (N x knob² samples a pixel, e.g. `--knob 2 --opt accumulate=64` = 256) without one long GPU job |
 | `--opt walk=1` | the timed frames follow the scripted walk once (seven views: overview, wall close-ups, sphere, floor, curved wall, pillar). With `paint=1`, paint at the crosshair while walking |
 | `--opt walkat=t` / `walkend=t` | place the camera at walk time t in [0, 1) / with `walk=1`, walk only [0, t) over the timed frames, then `--save` the frame at t |
@@ -284,7 +284,7 @@ Holding the left button paints a curve that follows the crosshair (`src/utils/Pa
   - `mwUndo` keeps the point on a face: a point that drifts over a seam comes out on the face beyond. A stroke on a face across a seam from the point's face is moved into that face's frame first (`cube_seams.glsl`). Hybrid's warped footprint takes its differences the same way.
   - The ground is drawn from the point on the sphere (a 3D battal or drops), so it has no seams either.
   - The stroke grid lists a stroke in the cells its moved copies reach too, and the bake re-bakes their tiles (`seamImages`). Binned and unbinned walks still match byte for byte, and `bakecheck` passes.
-  - Bake texels off the net, which filtering reads at a seam, use the nearest face's frame within 25 cm of it, and see no strokes farther out.
+  - Bake texels off the net, which filtering reads at a seam, use the nearest face's frame within 25 cm of it, and see no strokes farther out. So a stroke never changes a tile that lies wholly farther out (with a texel to spare), and such tiles aren't re-baked (`markStroke`): about half the tiles a ball's stroke used to mark are in the margin and the empty squares round the net. `bakecheck` still passes.
   - Exact only along an edge: where three faces meet at a cube corner, the net has a gap, and the marbling there is approximate.
   - `--opt seams=cut` (with `plain=none`) is byte-identical to the room before. Stroke-file scenes default to `cut`, and `evaluate.py` pins it, so its cached truths and logged numbers still hold.
   - Cost: none in the default view (room pass 0.92 vs 0.91 ms at 1080p). In a sphere close-up (`solo=sphere`, 1080p) the room pass is 2.4 ms against 0.49 ms cut, and direct is 20.3 against 7.9 ms. The design's spirals have a 9 cm tine that reaches 0.9 m, so each now also moves ink on the faces across its seams. Hybrid feels it most because its 8 directly drawn strokes are the bottom cap's, which reach the visible faces only through the seams.
@@ -335,7 +335,7 @@ The ball can be pulled into shape: arms, horns, dents, in any direction (`src/ut
   - **Carrying paint:** leaving a ball, a tine takes up the ink where it was (one texel of the bake read back, as the touch drops are). Going into the other ball, it lays a 5 cm drop of that ink and drags it in. So pink streaks run through the yellow ball and yellow and navy through the pink one.
   - **A run:** 16 s, two turns, about 720 segments and 38 carried drops at the defaults. J starts one and J again stops it early.
   - **Tine size:** the tines are 8 cm. At 4 cm they barely mark the room-scale design.
-  - **Cost:** at 1080p a run's GPU frame is 10.0 ms median and 20.6 ms p99: the room pass 6.7 / 12.2 ms (the strokes not yet baked, drawn direct) and the bake 4.1 / 11.5 ms (its catch-up capped at 1.5x, `autocatchup`). See docs/LOG.md, 2026-12-05.
+  - **Cost:** at 1080p a run's GPU frame is 10.0–10.4 ms median and 17.4–17.9 ms p99: the room pass 6.2–6.3 / 11.6–11.8 ms (the strokes not yet baked, drawn direct) and the bake 4.1 / 8.0 ms (its catch-up capped at 1.5x, `autocatchup`). Before the bake stopped re-baking tiles off the net, 10.0 / 20.6 ms. See docs/LOG.md, 2026-12-05 and 2026-12-06.
   - **Unchanged without it:** with no run, everything renders byte-identical to before.
   - **Try it:** `./build/imc`, N, then J, or headless `./build/imc --headless --opt mixballs=1 --opt frames=960 --opt eye=-2.2,3.2,0.6 --opt look=-2.2,1.3,-1.2 --save report/mixed.png`.
 - **Try the two balls:** `./build/imc --headless --opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9 --opt afterframes=600 --opt endeye=-2.2,2.5,0.3 --opt endlook=-2.2,1.4,-1.2 --save report/fused.png`.

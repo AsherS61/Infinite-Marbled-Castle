@@ -13,7 +13,37 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
-## 2026-12-06: the balls are an orbit viewer; the README is by scene (uncommitted)
+## 2026-12-06: the bake skips tiles off the balls' net
+
+**Why.** Mixing the two balls (J) still stuttered: at 1080p frame p99 20.6 ms, with the bake pass at p99 11.2 ms against a 4 ms budget (6 ms with the 1.5x catch-up).
+
+**Diagnosis.** `--opt csv` gained the bake's per-frame state (tiles drawn straight into the atlas, tiles staged, their weight, the predicted ms, the catch-up), and a throwaway per-tile log gave each staged tile's surface and tray position.
+- No frame baked unbudgeted atlas tiles; every bake frame only staged, and each was predicted at most 4 ms x catch-up. The prediction was off: actual / predicted p50 0.82, p95 1.70, max 2.21; the weight explained R² 0.35 of the bake time.
+- Not the GPU clock: the bake's residual didn't correlate with the room pass's (−0.02).
+- It depended on where a frame was in its batch: frames 0–1 ran at 0.4–0.5x the prediction, frames 2–3 at 1.3–1.5x. Batches are sorted by surface and tile.
+- **The cause:** about half the staged tiles (4,500 of 9,650 per ball) lay outside the net's rectangle, in the 0.5 m margin, and the rest were spread evenly over all 12 squares of the 4 x 3 rectangle, of which the net is 6. A texel farther than `CS_BAND` (25 cm) from every face returns from `mwUndo` before any stroke: its bake doesn't depend on the strokes. The seam copies' reach plus the band marked those tiles anyway, and the grid gave them large weights while they cost next to nothing, so the prediction swung with the batch's mix of tiles.
+
+**Fix.** `markStroke` (BakeAtlas.cpp) doesn't mark, on a glued sphere, a tile whose tray rectangle, grown by a texel, is farther than `CUBE_SEAM_BAND` from every face's square (`netDistance`, CubeSeams.h). `markSurface` (start-up, reload, the full bake) still marks everything, so those tiles hold the ground baked once, which is what a re-bake would write again. Exact:
+- `./build/imc --headless --opt scene=balls --opt inkball=4 --opt inkballpre=40 --opt method=direct --opt bakecheck=1 --opt frames=1`: 0 → 1287 strokes in one frame, 2,770 of 5,572 tiles re-baked, 0 bytes differ at 13 levels, PASS.
+- The same with `--opt inkballpre=2 --opt design=none` goes through staging: 0 → 35 in 7 frames, PASS.
+
+**Results.** `./build/imc --headless --size 1920x1080 --opt mixballs=1 --opt frames=960 --opt csv=...` (a whole run), ms, median / p99:
+
+| | Frame | Room pass | Bake | Actual / predicted bake, p50 / p95 | Frames > 13.9 ms |
+| :- | :- | :- | :- | :- | :- |
+| before | 10.5 / 20.6 | 6.9 / 11.6 | 4.1 / 11.2 | 0.82 / 1.70 | 10.2% |
+| off-net tiles skipped, run 1 | 10.0 / 17.4 | 6.2 / 11.6 | 4.1 / 8.0 | 0.89 / 1.33 | 8.1% |
+| run 2 | 10.4 / 17.9 | 6.3 / 11.8 | 4.2 / 7.9 | 0.87 / 1.31 | 8.0% |
+
+The bake still fills its budget (median unchanged) but spends it on tiles that matter, so the room pass's direct window is shorter (room median 6.9 → 6.2 ms). The bake-time fit rose to R² 0.55, and the batch-position pattern is mostly gone (0.77 / 0.97 / 1.16 / 1.04).
+
+**The catch-up cap, re-checked** (same run): `autocatchup=1` frame 12.3 / 20.3 ms (room 8.9 / 17.2, bake 3.1 / 5.8: the direct window grows); `1.25` 10.3 / 17.4; `1.5` (default) 10.0–10.4 / 17.4–17.9. Kept at 1.5.
+
+**Left.** The top 1% of frames are now bake ≈ 7.3 ms (6 ms of catch-up budget x the remaining ±30% error) plus room ≈ 10.4 ms. Long stirs still grow with the strokes on a ball; next: rebase the bake on itself (bake only the new strokes over the last bake) for the balls. Unaffected: the walls and the room with `seams=cut` (no glued surface), so `evaluate.py`'s numbers stand. Not measured: the ink ball (I) on its own.
+
+---
+
+## 2026-12-06: the balls are an orbit viewer; the README is by scene (165bf58)
 
 **Why.** The user asked for the README to be about the two scenes, with each one's flags and controls, and for the balls to turn with a drag "around the origin point when not clicking on an inkball object". First-person suits walking up to a wall; the balls are two objects you look at from outside.
 

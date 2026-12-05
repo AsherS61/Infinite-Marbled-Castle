@@ -79,4 +79,7 @@ inline constexpr float CUBE_SEAM_BAND = 0.25f;  // CS_BAND in shaders/cube_seams
 // is among them.
 void seamImages(const Stroke& stroke, float reach, std::vector<Stroke>& out);
 
+// Tray metres from the box [lo, hi] to the nearest face's square of the net (0 if they meet).
+float netDistance(glm::vec2 lo, glm::vec2 hi, float side);
+
 #endif

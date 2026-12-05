@@ -141,8 +141,10 @@ BakeTiles bakeTiles(const BakeAtlas& atlas) {
   return tiles;
 }
 
-// Marks the tiles under a texel box inside region r, clipped to the region.
-static void markTexels(const BakeRegion& r, glm::dvec2 lo, glm::dvec2 hi, BakeTiles& tiles) {
+// Marks the tiles under a texel box inside region r, clipped to the region; with `keep`, only
+// the tiles (column, row) it keeps.
+static void markTexels(const BakeRegion& r, glm::dvec2 lo, glm::dvec2 hi, BakeTiles& tiles,
+                       const std::function<bool(std::uint32_t, std::uint32_t)>& keep = {}) {
   glm::dvec2 rlo(r.origin), rhi(r.origin + r.size);
   lo = glm::clamp(lo, rlo, rhi);
   hi = glm::clamp(hi, rlo, rhi);
@@ -153,7 +155,7 @@ static void markTexels(const BakeRegion& r, glm::dvec2 lo, glm::dvec2 hi, BakeTi
   auto y1 = static_cast<std::uint32_t>(std::ceil(hi.y / BAKE_ALIGN));
   for (std::uint32_t y = y0; y < y1 && y < tiles.rows; ++y)
     for (std::uint32_t x = x0; x < x1 && x < tiles.columns; ++x)
-      tiles.dirty[std::size_t(y) * tiles.columns + x] = true;
+      if (!keep || keep(x, y)) tiles.dirty[std::size_t(y) * tiles.columns + x] = true;
 }
 
 void markSurface(const BakeAtlas& atlas, std::uint32_t surface, BakeTiles& tiles) {
@@ -174,14 +176,26 @@ void markStroke(const BakeAtlas& atlas, const Stroke& stroke, float reach, BakeT
   glm::dvec2        lo    = glm::min(glm::dvec2(stroke.a), glm::dvec2(stroke.b)) - pad;
   glm::dvec2        hi    = glm::max(glm::dvec2(stroke.a), glm::dvec2(stroke.b)) + pad;
   glm::dvec2        shift = glm::dvec2(r.origin) - glm::dvec2(r.trayMin) * tpm;
-  markTexels(r, lo * tpm + shift, hi * tpm + shift, tiles);
+  // On a seamless sphere, a texel off the net farther than CUBE_SEAM_BAND from every face
+  // sees no stroke (mwUndo returns it as it is), so its bake never changes: a tile that is all
+  // such texels (with a texel to spare) isn't marked. Half the tiles a ball's stroke reaches
+  // are in the empty squares round the net or its margin.
+  std::function<bool(std::uint32_t, std::uint32_t)> keep;
+  const SeamlessSphere&                             sphere = seamlessSphere();
+  if (sphere.glued(stroke.surface))
+    keep = [&](std::uint32_t x, std::uint32_t y) {
+      glm::dvec2 tlo = (glm::dvec2(x, y) * double(BAKE_ALIGN) - glm::dvec2(r.origin)) / tpm + glm::dvec2(r.trayMin);
+      glm::dvec2 thi = tlo + double(BAKE_ALIGN) / tpm;
+      return netDistance(glm::vec2(tlo - 1.0 / tpm), glm::vec2(thi + 1.0 / tpm), sphere.side) <= CUBE_SEAM_BAND;
+    };
+  markTexels(r, lo * tpm + shift, hi * tpm + shift, tiles, keep);
   // On the seamless sphere, also where its copies across the seams reach (CubeSeams.h).
   std::vector<Stroke> images;
   seamImages(stroke, reach, images);
   for (const Stroke& image : images) {
     glm::dvec2 ilo = glm::min(glm::dvec2(image.a), glm::dvec2(image.b)) - pad;
     glm::dvec2 ihi = glm::max(glm::dvec2(image.a), glm::dvec2(image.b)) + pad;
-    markTexels(r, ilo * tpm + shift, ihi * tpm + shift, tiles);
+    markTexels(r, ilo * tpm + shift, ihi * tpm + shift, tiles, keep);
   }
 }
 

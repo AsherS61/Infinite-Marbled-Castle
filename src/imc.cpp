@@ -1135,6 +1135,15 @@ int main(int argc, char** argv) {
     // only staged tiles, over the weight they staged, gives the ms per unit of weight.
     double unitMs      = UNIT_MS_GUESS;
     double lastWeight  = 0.0;  // weight the last frame staged (0: none, or it baked into the atlas too)
+    // What the last frame's bake did, for --opt csv: tiles baked straight into the atlas
+    // (unbudgeted), tiles staged, the staged weight and its predicted ms, the catch-up.
+    struct BakeFrame {
+      std::uint32_t atlasTiles = 0;
+      std::uint32_t staged     = 0;
+      double        weight     = 0.0;
+      double        predicted  = 0.0;
+      double        catchup    = 1.0;
+    } bakeFrame;
     auto budgetText = [&] {
       std::ostringstream out;
       if (!budgeted) out << "no budget";
@@ -1658,6 +1667,7 @@ int main(int argc, char** argv) {
         }
       }
       lastWeight = 0.0;
+      bakeFrame  = BakeFrame{};
       // The accum fill rate, steered by the last frame's room pass (read before the reset).
       if (!accumFixed && method == METHOD_ACCUM) {
         double ms = lastPassMs(timer, "room");
@@ -1731,6 +1741,7 @@ int main(int argc, char** argv) {
         bindProgram(cmd, bakeProg, descs.sets[1]);
         drawQuads(surfaceOf, 0, baked);
         endPass(cmd);
+        bakeFrame.atlasTiles = drawn;
         for (std::uint32_t tile = 0; tile < tiles.dirty.size(); ++tile)
           if (tiles.dirty[tile]) bumpEpoch(tile);
         std::fill(tiles.dirty.begin(), tiles.dirty.end(), false);
@@ -1775,6 +1786,10 @@ int main(int argc, char** argv) {
         if (weight == 0.0)
           for (std::size_t i = batch.next; i < upTo; ++i) weight += batch.weight[i];
         lastWeight = first > 0 ? 0.0 : weight;  // atlas tiles shared the timing: not a clean sample
+        bakeFrame.staged    = static_cast<std::uint32_t>(upTo - batch.next);
+        bakeFrame.weight    = weight;
+        bakeFrame.predicted = weight * unitMs;
+        bakeFrame.catchup   = catchup;
         batch.next = upTo;
       }
       if (anyBake) {
@@ -2016,7 +2031,7 @@ int main(int argc, char** argv) {
       if (!csv) throw std::runtime_error("could not write " + path.string());
       csv << "i";
       for (const char* name : CSV_PASSES) csv << ',' << name << "_ms";
-      csv << ",cpu_update_ms,strokes,baked,direct\n";
+      csv << ",cpu_update_ms,strokes,baked,direct,atlas_tiles,staged_tiles,staged_weight,predicted_bake_ms,catchup\n";
     }
     std::vector<int>    commitFrame(strokes.size(), -1);  // timed frame each painted stroke was committed in
     std::size_t         latNext = paintFrom;              // next stroke whose bake latency is pending
@@ -2113,7 +2128,9 @@ int main(int argc, char** argv) {
       if (csv.is_open()) {
         csv << i;
         for (const char* name : CSV_PASSES) csv << ',' << std::max(0.0, lastPassMs(timer, name));
-        csv << ',' << update << ',' << strokes.size() << ',' << baked << ',' << strokes.size() - baked << '\n';
+        csv << ',' << update << ',' << strokes.size() << ',' << baked << ',' << strokes.size() - baked << ','
+            << bakeFrame.atlasTiles << ',' << bakeFrame.staged << ',' << bakeFrame.weight << ','
+            << bakeFrame.predicted << ',' << bakeFrame.catchup << '\n';
       }
     }
     if (args.options.count("mixballs") && args.options.at("mixballs") != "0")

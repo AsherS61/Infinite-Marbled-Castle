@@ -1,6 +1,8 @@
 #include "utils/CubeSeams.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -147,6 +149,16 @@ static float segmentSquare(glm::vec2 a, glm::vec2 b, int f, float side) {
   // Both convex: otherwise the closest points are a segment end or a square corner.
   float best = std::min(pointBox(a), pointBox(b));
   for (glm::vec2 c : { lo, hi, glm::vec2(lo.x, hi.y), glm::vec2(hi.x, lo.y) }) best = std::min(best, pointSegment(c));
+  return best;
+}
+
+float netDistance(glm::vec2 lo, glm::vec2 hi, float side) {
+  float best = std::numeric_limits<float>::max();
+  for (const CubeFace& f : CUBE_FACES) {
+    glm::vec2 flo = f.cell * side;
+    glm::vec2 gap = glm::max(glm::max(flo - hi, lo - (flo + side)), glm::vec2(0.0f));
+    best          = std::min(best, glm::length(gap));
+  }
   return best;
 }
 
