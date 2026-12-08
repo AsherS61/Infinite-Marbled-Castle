@@ -13,6 +13,46 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-08: review document (docs only)
+
+**What.** A review document (a Claude Doc, "Infinite Marbled Castle — Mixwell in 3D: Review"): Mixwell background, what the 3D port added, the methods (direct / baked / hybrid / select / accum / TAA), the ball extensions, performance against the success criteria (two charts drawn from `walk.csv` and `quality_summary.csv`), failure cases, ideas not kept, and next steps.
+
+The same content is in the repo as `docs/overall.md`, with the two charts as tables and links to `docs/figures/`. A 10-slide deck of the same review (Claude Slides, "Infinite Marbled Castle — Mixwell in 3D") was made from it too, then reworked around fresh headless renders (`build/imc` at d89f809, RX 6650 XT, studio shading): the walls at 1080p (default view and a back-wall close-up), the balls, the room with `--mode 1` (tray UV) and `--mode 2` (footprint), the README's mixed / fused / inkball commands, and a back-wall close-up at 720p per method (`--opt eye=0.2,1.45,-3.7 --opt look=0.2,1.45,-4`; room pass median baked 0.12, accum 0.93, direct 2.57 ms). Each render took 0–7 s.
+
+**Why.** To have one review for the team that collects `docs/MIXWELL_3D.md`, the README numbers and this log in a single place.
+
+**Results.** No code changed and nothing was re-run. Every figure is quoted from the 2026-12-01 eval CSVs, the README, or earlier entries here.
+
+**Reframed (same day).** At the user's request the ink balls are no longer "beyond the proposal". They are part of the port, as its sphere case: in the deck they come after the methods slide under "The port · the sphere", and in `overall.md` they are a subsection of Porting.
+
+**Recoloured (same day).** At the user's request the deck is now monochrome plus one colour: neutral greys from #FAFAFA to #111111, with blue #1F5BC6 as the only hue (first terracotta #A63D2A, then blue at the user's request). On dark slides it uses a lighter tint of the same hue (#8DB4F0) so small text stays readable. The cream background and navy text are gone.
+
+**Restyled (same day).** At the user's request ("a bit more unique") the deck has a lab-readout style. Headings are Space Grotesk (EB Garamond is gone), and numbers, method names, captions and section labels are IBM Plex Mono. Each section label is numbered (01 Background … 04 Still open) and sits over a hairline rule. A blue tab runs down the left edge of every slide. Images are square-cornered and framed, and the table header is dark. Vertical padding went from 128 to 104/112 px to make room. Not previewed: there is no browser on this machine. The quality slide is no longer solid blue: it is plain like the rest, with hybrid's 34.1 dB in blue and direct's 33.5 dB in grey. Then, at the user's request, every slide went black (#111111), as the ball slides already were. The deck now uses one blue, #7FA8F0, a lighter shade so it reads on black. Titles are now two-tone: Space Grotesk Bold, tighter (h2 64 px at -2.5 px spacing, cover h1 104 px), with each title's key phrase in blue. Title font then swapped from Space Grotesk to Bricolage Grotesque (h2 66 px Bold, cover h1 108 px ExtraBold) for a less common face. The blue left-edge tab was removed at the user's request, and titles were made smaller (h2 54 px, cover h1 92 px). The numbered section labels (01 / Background …) were removed from the content slides; the cover keeps its "Infinite Marbled Castle" label. The criteria table was trimmed: minimum targets only (stretch levels moved to the speaker notes), shorter results, row rules instead of a full grid, and the Met column in mono with stretch in blue. Then cut to the six key criteria as a 3×2 grid of score tiles (walk, painting, scaling, hybrid vs best, FLIP, PSNR); 1440p, VRAM, surfaces and stroke→sharp moved to the speaker notes. The quality slide was merged into the walk slide as two more rows (PSNR 34.1 vs 33.5 dB; room pass 0.41 vs 46.5 ms), titled "Hybrid matches direct’s quality at 1/110 of the cost"; the deck is now 11 slides.
+
+**New render for the merging-balls slide (same day).** The user asked for more mixing between the balls on slide 6. Four headless 1080p variants (4–9 s each, `build/imc` at d89f809), common flags `--opt brushr=0.12 --opt eye=-2.2,1.9,0.1`:
+- `pulledge=-0.9 afterframes=900 pour=8 pourdrop=0.1`: the join came out crumpled, with little more ink across;
+- `pulledge=-0.9 afterframes=960 mixballs=1`: well mixed, but the balls barely touch;
+- `pulledge=-1.2 afterframes=960 mixballs=1`, from above (`endeye=-2.2,2.5,0.3 endlook=-2.2,1.4,-1.2`): joined, with navy and yellow streaks through the red ball and red at the join of the yellow one. **Used.**
+- The same from a close three-quarter view (`endeye=-2.2,1.95,-0.35 endlook=-2.2,1.38,-1.2`): shows mesh shards and sawtooth rims on the bulge under heavy stirring, not used.
+
+The chosen render also shows ragged rims along the top of both balls (the bulge under heavy stirring); the speaker notes say so.
+
+Slide 7's "Mixed by the comb" panel then duplicated slide 6, so it was cut. Slide 7 is now two larger panels (at rest, stirred for 40 s) plus the mixer's frame times, titled "The balls bulge with their ink and stir themselves".
+
+The user then asked whether the deck covers how the port is made. Much of the machinery was only in speaker notes, and 3D painting was missing, so two slides were added (13 in all): "Painting from a 3D ray, checked against Python" after the trays (raycast to tray UV, chained 3 cm segments, one stroke buffer with surface ids; GPU vs float64 Python 47.0 / 35.4 dB), and "Four pieces make hybrid fast and sharp" after the methods (stroke grid 1.8–2.5×, tile re-bake mips 1.1 → 0.3 ms, 4 ms budget painting p99 17.2 → 4.9 ms, warped footprint 24.8 → 31.4 dB on the accum sphere close-up). All numbers come from earlier entries here. The grid uses the 2026-12-04 re-run (2.5× gallery, 1.8× back-1000), not the early 1.16×.
+
+At the user's request slide 5 drops how the pointer paints (the raycast, chained segments and live tail) and keeps the graphics side. It is now titled "Strokes live on the trays, checked against Python": the pointer is the brush and a stroke is stored on its surface's tray, one stroke buffer carries surface ids, and a pixel undoes only its own surface's strokes.
+
+Titles were rewritten so each names its slide's topic, with the claim in blue (e.g. "Success criteria: five of six at stretch level", "Four optimizations, measured before and after"). Slide 5's Python check is now one tile (35–47 dB; ground 47.0, design 35.4): it stays because the course requires a GPU-vs-reference comparison. Slide 7's "exact"/"quality" tags were replaced by one line: the grid and re-bake change no pixel, and the budget changes only when tiles are baked.
+
+To fill the sparse slides, short "Why" lines (a blue mono WHY label plus one sentence, taken from the what/why summary given in chat) were added: the two trays figures, slide 5 (the steps and the Python tile), each of slide 7's four tiles (its footnote folded into "same image" on the grid and re-bake tiles), and both slide 9 panels.
+
+The user found the WHY lines tacked on, so they were reworked into each slide's own structure. Caption sentences (trays, ball panels) now say what and why together. Slide 5's steps carry their reasons, and its Python tile says what the check proves. Slide 7's tiles get a two-row Problem / Fix block under the number, behind a hairline. The `.why` styles were removed.
+
+At the user's request, slide 9's stirred panel was re-rendered with 120 s of stirring: `./build/imc --headless --size 1920x1080 --opt inkball=4 --opt inkballpre=120 --opt inkballmax=100000 --save stir120.png`, 5 s wall time, 2,738 strokes in the scene (the 40 s render had 1,357). The run cap (`inkballmax`, 1200 by default) was raised so the stir isn't cut short. The yellow ball is covered in fine feathered swirls. The finest lines break into speckle at this distance, the same fine-detail aliasing as the gallery, and the speaker notes say so.
+
+---
+
 ## 2026-12-08 (night): a bridge between the balls
 
 **What the user asked:** after the normal cross-fade and the 6 cm fillet: build the bridge ("yea sure"), and "there's still a little too much pull on the paint".
