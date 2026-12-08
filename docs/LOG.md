@@ -13,6 +13,90 @@ log was started. Where a number's exact command was not recorded, the entry says
 
 ---
 
+## 2026-12-08 (night): a bridge between the balls
+
+**What the user asked:** after the normal cross-fade and the 6 cm fillet: build the bridge ("yea sure"), and "there's still a little too much pull on the paint".
+
+**Changes:**
+- **The bridge** (`makeBridge`, `bridgeIndices` in `Sculpt.*`): a tube of its own mesh between the joined balls, rebuilt every frame while joined; the balls don't move. Each ball's surface facing the other is a height map over the plane across the axis (0.6 cm cells). Per angle (64), the bridge is a rolling-ball fillet of radius 4 cm (`--opt bridgeradius=`, growing from 4 mm over `fusegrow`): the circle that touches both profiles in the wedge between them, where the profiles offset by the radius first cross. Its arc is a Hermite curve tangent to both surfaces (tangents = chord / cos^2(turn / 4)). The two halves carry their own ball's marbling on through the triangle's uv map and cross-fade to half and half in the middle, starting from the ball's own cross-fade at the rim. Drawn after the room's surfaces with its own vertex and blend buffers.
+- **No pull:** `NeckShape::pull` (0 with the bridge) scales the neck's whole offset (meeting and fillet), so the neck only decides when they are joined, pins the join against the tension and calms the bulge. `--opt bridge=0` brings back the old neck.
+- The shading-normal cross-fade is off by default with the bridge (`fuseshade`), since there is no crease to light over.
+- Pours start where the bridge leaves each ball (`startPour`; `rimPoints` is the old neck rim, for `bridge=0`).
+
+**How it got there** (CPU harness `bridgeh`, plus `fromobj`, which rebuilds the bridge from an OBJ dump of a run's balls, and a numpy rasterizer of the OBJ):
+1. Rim where the gap is `open` wider than at its narrowest, the same distance from the axis on both balls. On an arm's tip the rim search stopped after a cell: a slope test meant to catch running off a surface also caught the arm's steep sides. Replaced by a 2 cm jump test.
+2. Renders then showed a dark patch and an angular flap at the join. A dump showed the bridge was a straight 4–8 cm collar (a peg) and that the dark, crumpled shapes are the arm's own bulge and shading (they're in the renders from before the bridge too).
+3. The end directions were the axis projected onto the surface, whose sign is arbitrary where a surface faces the axis square on. They're now the surface's tangent in the half-plane: going in at the first ball, out at the second.
+4. The rolling-ball fillet replaced the rim rule: arm to ball it is now a meniscus wrapping the tip and flaring onto the ball. Radius 2 cm was small next to the arm, 3.5 cm showed a faint crease line, 4–5 cm reads as one wet join; 4 cm kept.
+5. Timing: 1.5–1.8 ms per build with 0.4 cm cells and an all-pairs crossing search; a window on the search and 0.6 cm cells bring it to 0.8 ms (arm to ball) / 1.0 ms (ball to ball).
+
+**Results:** headless joined-balls run (`--opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9 --opt afterframes=600`, views `endeye=-2.2,1.5,-0.25 endlook=-2.2,1.38,-1.2`, `endeye=-2.29,1.75,-0.85 endlook=-2.29,1.46,-1.2`, `endeye=-2.0,1.45,-0.8 endlook=-2.3,1.42,-1.2`): the second ball stays round (0.0 cm), the arm joins it through a smooth waist with the marbling running across. CPU frame update while joined: median 3.5–3.6 ms, max 8.5 ms (2.5 / 9.6 ms before the bridge). 17 pours, 814 strokes.
+
+**Open:** a dark crumpled patch under the join and a white flap in the side view are in the renders from before the bridge too: most likely the arm's ink bulge and its shading (not checked with `inkbulge=0`). Not tried in the window. Byte-identity of `bridge=0` with the previous build not checked.
+
+---
+
+## 2026-12-08 (evening): the join's hard edge
+
+**What the user saw** (window, close-up): "still the hard edge of the two balls where the paints should mix together". The colours were already cross-faded; the edge was the crease's light (each side shaded with its own normal) and, from most angles, a silhouette: the surfaces meet in a V, and the nearer ball's edge hides the crease.
+
+**Changes:**
+- The cross-fade carries the other ball's normal too (`JoinBlend`, 32 bytes a vertex: at + normal), and `room.vert` leans the shading normal to it (half on the line). `--opt fuseshade=0` turns that off.
+- Fillet 3 → 6 cm (`fillet`). CPU harness, balls 1 cm apart, reach 10 cm: bridge radius 12 → 14 cm, surfaces moved at most 4.8 cm, outward.
+- Tried and reverted: reach 12 cm with a 7 cm fillet and an 8 cm cross-fade. In the arm-tip contact of the test run it changed little, and the CPU frame update while joined rose to 3.5 ms median, 18 ms max (2.5 / 9.6 ms at reach 10 cm).
+
+**Command:** `./build/imc --headless --opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9 --opt afterframes=600 --opt endeye=-2.05,1.55,-0.75 --opt endlook=-2.2,1.4,-1.2 [--opt fuseshade=0] --save x.png`
+
+**Checked:** close-ups of the joined-balls run (`endeye=-2.05,1.55,-0.75 endlook=-2.2,1.4,-1.2`), `fuseshade=0` vs on: the highlight runs on over the join where the arm meets the ball. The contact still reads as two surfaces meeting in a pinch. The neck is laid over two separate meshes, which can only bend towards each other within 10–12 cm (the contact grid's reach); a seamless join would need its own geometry (a bridge mesh between the two, not built).
+
+---
+
+## 2026-12-08 (later still): the balls no longer pull together
+
+**What the user saw** (window, screenshot): "the balls still suck to each other very hard when touched, their center shouldn't really pull together, but their paint parts that touch should merge cleanly". The screenshot also showed a dark hole (a fold) in the sculpted ball.
+
+**Changes:**
+- The drift together (`fusedraw`, `fusesink`, `Ball::drawn`, `translate`, `settleAbout`) is removed; the fold was most likely the pin-weighted easing (held and free vertices pulled different ways). The collision push is on again while joined (in a drag and after the tension), as before the merge work.
+- The neck is local again: meeting gap 5 → 2 cm (`neckmeet`), reach 12 → 10 cm (`neck`), fillet 5 → 3 cm, bulge calm 22/35 → 12/25 cm, pouring starts 0.8 s after joining (was 1.2 s, after the drift).
+- CPU harness, two round balls 1 cm apart (`neckh`): max surface move 2.8 cm (the wide setting: 5.6 cm, plus the 10 cm drift), bridge radius 12 cm (10 cm with the original neck).
+
+**Checked:** the joined-balls run, front and top (`endeye=-2.2,1.5,-0.25` and `-2.2,2.5,0.3`): the balls stay at their places (second ball 2.0 cm from round), joined by a smooth bridge with the pours' marbling into both. CPU frame update while joined: median 2.3 ms, max 5.9 ms (3.9 ms before the cross-fade's bounds test and 30 Hz throttle). Not checked in the window.
+
+---
+
+## 2026-12-08 (later): merging fixes from trying it in the window
+
+**What the user saw:** hard edges where the balls meet (the two marblings in a sharp line, and a ridge at the edge of the neck), and "too much force pulling into itself": pulled out, the ink pulled itself back together instantly.
+
+**Causes and fixes:**
+- **Snapping back:** the drift's `settleAbout` eased the whole shape round, 4% a frame, for the ~2 s of the drift (and again on every re-join), erasing arms pulled meanwhile. It now acts on the neck only (weighted by `Sculpt::pin`) and never on the ball in hand; the collision push inside a drag is also off while joined (it fought the 5 cm overlap).
+- **Hard line:** a cross-fade (`blendAcross`, `--opt fuseblend=`, 6 cm). A second vertex stream (binding 1, `vec4` per room vertex, zero off the join) gives each ball vertex near the other the other's tray point (its nearest vertex's, stepped along that vertex's tangent frame) and a weight of 0.5 on the other's surface fading to 0; `room_body.glsl` evaluates `marble()` again with `drawSurface()` overridden and mixes. Updated 30 times a second, with a bounds test before the grid lookups.
+- **Ridge:** the neck dropped vertices facing away from the other outright. It now fades them (smoothstep over the facing). Judged by the shape's own normal, the fillet turned the normals away and cut itself back: the join became a deep slot (render); judged by the round ball's normal (`rest`), it holds.
+
+**Checked:** the joined-balls run, front and high three-quarter views (`endeye=-2.2,1.5,-0.25` / `-2.2,1.95,-0.35`, `endlook=-2.2,1.38,-1.2`): the join shows one blended band across both balls instead of a line. CPU frame update while joined was 3.9 ms median before the bounds test and throttle (2.0 ms before the cross-fade); after them not measured. Not checked: the window, byte-identity off the join.
+
+---
+
+## 2026-12-08: the two balls merge like ink (uncommitted)
+
+**Why.** The user: when the two balls are dragged together and touch, they should "kinda merge, like real ink", with the Mixwell textures of the two mixed between them. Before, they joined at a pinpoint: the neck (`updateNeck`) closed a gap of 1.5 cm and faded out by 10 cm, but the balls rest 20 cm apart, so all that joined them was the tip of the pulled arm, and ink only crossed as touch drops while the arm was pressed.
+
+**What.** Four parts, all in the sculpt frame (`imc.cpp` `sculptFrame`, `Sculpt.*`):
+- **The neck opens** over `fusegrow` (0.8 s) as the square root of time: reach 3 cm → `neck` (now 12 cm, the most), meeting gap 1.5 cm → `neckmeet` (5 cm).
+- **A fillet** (`NeckShape::fillet`, `--opt fillet=`, 5 cm): meeting in a plane leaves a V-crease at the waist. The surface is pushed out from the neck's axis by the fillet where the two meet, falling as the square of the way on to the reach; both balls alike, so they still meet. The bulge calm grows with it (22 / 35 cm).
+- **Drawing together** (balls scene only, `fusedraw`, `fusesink`): joined floating balls drift into each other (`translate`) until their round shapes overlap by 5 cm, and each drift step eases the shape about the drift round by the same share (`settleAbout`), so the arm that joined them flows back in. The collision push is off while joined.
+- **Pouring** (`Pouring`, `startPour`, `flowPours`, `--opt pour=`, `pourdrop=`): from 1.2 s after joining, for 3 s, a pour every 0.15 s, by turns. Each picks a point on the line where they meet (`neckRim`), a golden angle round the neck from the last; a 6 cm tine runs 25 cm along the giving ball's surface in to it (`surfaceWalk`), and on the taking ball a 7 cm drop of the giver's ink (bake texel read back) is dragged 25 cm on in.
+
+**How it was tuned.** Headless renders of the README's joined-balls run (`./build/imc --headless --opt brushr=0.12 --opt eye=-2.2,1.9,0.1 --opt pulledge=-0.9 --opt afterframes=600 --opt endeye=... --opt endlook=...`), front (`endeye=-2.2,1.5,-0.25 endlook=-2.2,1.38,-1.2`) and top, and a CPU-only harness (two 32-segment cube-spheres, overlap 5 cm, 120 neck frames, cross-section dumped):
+- Pours alone (first try, 15 cm tongues): ran, but the neck was a pinch, so they were flecks. Widening the meeting gap gave a visible bridge, still pinched: the balls are 20 cm apart. Drifting together buried the arm 20 cm in the other ball and crumpled the join; easing the shape round with the drift fixed that.
+- The harness showed every meeting-gap / smoothing setting leaves a V (waist radius dropping ~1.1–1.4 cm per cm over the last 5 cm). The fillet's first two forms did nothing or tore the hidden middle (a vertex normal along the axis has no "out"); out from the axis through the middle of the meeting part, tapered within 5 cm of it, gave a slope of ~0.65 over the last 4.5 cm.
+- The pours then barely showed. Debug output: walks could start on the far side of a ball (the first point was projected along a normal that is unsure at a join, and had nothing to be checked against); `surfaceWalk` now starts on the vertex. After that every pour was on the join circle (radius ~22 cm) with full-length walks and real colours, and tongues were visible in a zoom but small; drops 5 → 7 cm, tines 5 → 6 cm, tongues 15 → 25 cm made them read at 1 m.
+- Final run: 19 pours, 913 strokes at the end (600 with no pours), CPU frame update while joined median 2.0 ms, max 8.8 ms (was 1.5 / 3.3 ms).
+
+**Not checked.** The window (interactive dragging, the orbit view); byte-identical output with everything off (`pour=0 fusegrow=0 fusedraw=0 fillet=0 neckmeet=0.015 neck=0.10` should be the old behaviour, not run); the bake/stroke cost of repeated joins (each join adds ~300 strokes). The seam itself is still a thin line where the two surfaces meet.
+
+---
+
 ## 2026-12-06: the bake skips tiles off the balls' net
 
 **Why.** Mixing the two balls (J) still stuttered: at 1080p frame p99 20.6 ms, with the bake pass at p99 11.2 ms against a 4 ms budget (6 ms with the 1.5x catch-up).

@@ -96,6 +96,33 @@ static constexpr float         CONTACT_SOFT   = 0.06f;  // metres: a press gives
 static constexpr float         FUSE_START     = 0.02f;  // metres
 static constexpr float         FUSE_NECK      = 0.10f;  // metres: the gap the neck reaches across (--opt neck=, at most 0.12)
 static constexpr float         FUSE_RATE      = 0.15f;  // share of the way the neck eases to its shape in a 60th of a second
+static constexpr float         FUSE_FIRST     = 0.03f;  // metres: the neck's reach as the balls first touch
+static constexpr float         FUSE_MEET      = 0.015f; // metres: within this gap the balls meet, as they first touch,
+static constexpr float         FUSE_MEET_WIDE = 0.02f;  //   and once the neck is open (--opt neckmeet=)
+static constexpr float         FUSE_FILLET    = 0.06f;  // metres: the open neck's fillet (Sculpt.h NeckShape, --opt fillet=)
+static constexpr float         FUSE_CALM_IN   = 0.12f;  // metres: the open neck calms the ink bulge fully within this of its middle,
+static constexpr float         FUSE_CALM_OUT  = 0.25f;  //   and not at all past this (as it first touches: NeckShape's own)
+static constexpr float         FUSE_BLEND_EVERY = 1.0f / 30.0f;  // seconds: the cross-fade is found at most this often (it moves slowly)
+static constexpr float         FUSE_BLEND     = 0.06f;  // metres: the join's cross-fade reaches this far from the other ball (--opt fuseblend=, 0: none)
+// The bridge between joined balls (Sculpt.h makeBridge; --opt bridge=0: the neck pulls them
+// into each other instead): a rolling-ball fillet of radius BRIDGE_RADIUS (from BRIDGE_FIRST
+// as they first touch, over FUSE_GROW_S); pulled apart it thins, its waist drawn in by up to
+// BRIDGE_PINCH as the gap nears the neck's reach.
+static constexpr float         BRIDGE_FIRST   = 0.004f;
+static constexpr float         BRIDGE_RADIUS  = 0.04f;  // --opt bridgeradius=
+static constexpr float         BRIDGE_REACH   = 0.25f;
+static constexpr float         BRIDGE_PINCH   = 0.8f;
+static constexpr float         FUSE_GROW_S    = 0.8f;   // seconds the neck takes to open to its full reach (--opt fusegrow=, 0: at once)
+// Their ink running together through the neck (Pouring below).
+static constexpr float         POUR_S         = 3.0f;   // seconds of pouring, once it starts (--opt pour=, 0: none)
+static constexpr float         POUR_DELAY     = 0.8f;   // seconds after joining it starts: once the neck is open (FUSE_GROW_S)
+static constexpr float         POUR_EVERY     = 0.15f;  // seconds between pours, which take turns: one way, then the other
+static constexpr float         POUR_FLOW_S    = 0.6f;   // seconds a pour's tines take to run their length
+static constexpr float         POUR_LEN       = 0.25f;  // metres each tine runs: in to the join on one ball, out of it on the other
+static constexpr float         POUR_TINE      = 0.06f;  // metres: the tines' radius
+static constexpr float         POUR_DROP      = 0.07f;  // metres: the radius of the drop of the giving ball's ink (--opt pourdrop=)
+static constexpr float         POUR_RIM_BAND  = 0.04f;  // metres: Sculpt.h neckRim's band (over the 2.5 cm vertex spacing)
+static constexpr float         POUR_STEP      = 0.01f;  // metres between the points of a tine's path
 
 static constexpr float         DESIGN_SCALE = 3.0f;   // the gallery and stone ground, this many times the original size (--opt designscale=)
 static constexpr float         CELL_SIZE    = 0.25f; // metres: stroke grid cell edge (--opt cell=)
@@ -555,6 +582,166 @@ static PaintStep mixBalls(BallMixer& mix, double dt, const std::vector<Ball>& ba
   return out;
 }
 
+// The two balls running together (the neck, Sculpt.h updateNeck) as two drops of ink that
+// meet do: for POUR_S seconds, from POUR_DELAY after they join, every POUR_EVERY seconds one of them pours its
+// ink into the other through the neck, by turns. A pour picks a point on the line where they
+// meet (neckRim), a golden angle round the neck from the last one. On the giving ball a tine
+// runs POUR_LEN in to that point, drawing its ink towards the join; on the taking ball the ink
+// arrives as a drop of the giver's colour just past the join (BRUSH_DROP), which a tine drags
+// POUR_LEN on into it. Both run over POUR_FLOW_S, so the flow carries on across the join, and
+// the pours, both ways and all round the neck, leave tongues of each ball's ink reaching into
+// the other. They are ordinary strokes on the balls' trays, painted through the Painter like
+// the mixer's, so stirring or mixing afterwards marbles them on.
+struct PourTine {
+  Painter                painter{};
+  std::uint32_t          surface = 0;
+  std::vector<glm::vec2> uv;              // its path in the tray
+  std::vector<bool>      jumped;          //   and where that crosses a seam of the net
+  std::size_t            done     = 0;    // points of it painted
+  double                 t        = 0.0;  // seconds run
+  bool                   finished = false;
+  std::vector<Stroke>    tails;           // its live tail, until it lifts
+};
+struct Pouring {
+  double                left  = 0.0;  // seconds of pouring left
+  double                wait  = 0.0;  // seconds until the next pour
+  std::uint32_t         count = 0;    // pours so far: whose turn it is
+  std::uint32_t         tries = 0;    // pours tried: the angle round the neck (a failed one tries the next)
+  float                 dropR = POUR_DROP;
+  PaintSettings         settings{};
+  std::vector<PourTine> tines;
+  PaintStep             step{};       // what the pouring painted: committed by applyPaint, tails this frame's
+};
+
+// A tine along a walk on a ball; `reverse` runs it the other way, to end where the walk starts.
+static PourTine pourTine(std::uint32_t surface, std::vector<SurfacePoint> walk, bool reverse) {
+  if (reverse) std::reverse(walk.begin(), walk.end());
+  PourTine tine{};
+  tine.surface = surface;
+  for (std::size_t k = 0; k < walk.size(); ++k) {
+    tine.uv.push_back(walk[k].uv);
+    // A seam (an outer edge of the net) is a jump in uv much larger than the move on the ball.
+    tine.jumped.push_back(k > 0 && glm::length(walk[k].uv - walk[k - 1].uv) >
+                                       2.0f * glm::length(walk[k].at - walk[k - 1].at) + 0.02f);
+  }
+  return tine;
+}
+
+static bool rimPoints(Pouring& pour, const std::vector<Ball>& balls, const Mesh& mesh, std::size_t from, float angle,
+                      std::uint32_t& at, std::uint32_t& atG, glm::vec3& across);
+
+// Starts a pour from ball `from` into the other (call with the neck laid). inkAt(surface, tray
+// point) is the ink there, as a drop's. False if the balls don't overlap yet (no rim) or a walk
+// was cut short; then nothing is started.
+static bool startPour(Pouring& pour, const std::vector<Ball>& balls, const Mesh& mesh, std::size_t from,
+                      const std::function<float(std::uint32_t, glm::vec2)>& inkAt, const Bridge& bridge) {
+  const Ball& giver = balls[from];
+  const Ball& taker = balls[1 - from];
+  float       angle = 2.39996323f * static_cast<float>(pour.tries++);  // the golden angle
+  std::uint32_t at = 0, atG = 0;
+  glm::vec3     across(0.0f);
+  if (bridge.ok) {
+    // From where the bridge leaves each ball, at the pour's angle round it.
+    std::size_t i = static_cast<std::size_t>(std::lround(angle / 6.2831853f * BRIDGE_SEGMENTS)) % BRIDGE_SEGMENTS;
+    at     = (from == 0 ? bridge.b : bridge.a)[i].vertex;
+    atG    = (from == 0 ? bridge.a : bridge.b)[i].vertex;
+    across = from == 0 ? bridge.axis : -bridge.axis;
+  } else if (!rimPoints(pour, balls, mesh, from, angle, at, atG, across)) return false;
+  int steps = static_cast<int>(std::lround(POUR_LEN / POUR_STEP));
+  std::vector<SurfacePoint> out = surfaceWalk(taker.sculpt, mesh, at, across, POUR_STEP, steps);
+  std::vector<SurfacePoint> in  = surfaceWalk(giver.sculpt, mesh, atG, -across, POUR_STEP, steps);
+  if (out.size() < 4 || in.size() < 4) return false;
+  // The giver's ink a couple of centimetres back from the join, the last its tine passes.
+  float ink = inkAt(giver.surface, in[2].uv);
+  pour.step.committed.push_back(dropStroke(taker.surface, out[1].uv, pour.dropR, ink));
+  pour.tines.push_back(pourTine(giver.surface, std::move(in), true));
+  pour.tines.push_back(pourTine(taker.surface, std::move(out), false));
+  return true;
+}
+
+// Without the bridge (--opt bridge=0): the taker's point on the line where the necks overlap
+// (neckRim) nearest the pour's angle round the neck, the giver's beside it, and the way
+// across from giver to taker. False while they don't overlap.
+static bool rimPoints(Pouring& pour, const std::vector<Ball>& balls, const Mesh& mesh, std::size_t from, float angle,
+                      std::uint32_t& at, std::uint32_t& atG, glm::vec3& across) {
+  (void)pour;
+  const Ball& giver = balls[from];
+  const Ball& taker = balls[1 - from];
+  std::vector<std::uint32_t> rimT = neckRim(taker.sculpt, mesh, giver.sculpt, giver.centre, SPHERE_R, POUR_RIM_BAND);
+  std::vector<std::uint32_t> rimG = neckRim(giver.sculpt, mesh, taker.sculpt, taker.centre, SPHERE_R, POUR_RIM_BAND);
+  if (rimT.empty() || rimG.empty()) return false;
+  // Across the neck, from giver to taker: the way the two necks reach out, each to the other.
+  across = glm::vec3(0.0f);
+  for (glm::vec3 n : giver.sculpt.neck) across += n;
+  for (glm::vec3 n : taker.sculpt.neck) across -= n;
+  if (!(glm::dot(across, across) > 1e-12f)) across = taker.centre - giver.centre;
+  across = glm::normalize(across);
+  // The taker's rim point nearest the pour's angle round the neck, and the giver's beside it.
+  const Vertex* vt = mesh.vertices.data() + taker.sculpt.first;
+  const Vertex* vg = mesh.vertices.data() + giver.sculpt.first;
+  glm::vec3     mid(0.0f);
+  for (std::uint32_t i : rimT) mid += vt[i].pos;
+  mid /= static_cast<float>(rimT.size());
+  glm::vec3 e1 = glm::normalize(glm::cross(across, std::fabs(across.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+  glm::vec3 e2 = glm::cross(across, e1);
+  glm::vec3 want  = std::cos(angle) * e1 + std::sin(angle) * e2;
+  at                = rimT[0];
+  float         best = -1e30f;
+  for (std::uint32_t i : rimT) {
+    glm::vec3 r     = vt[i].pos - mid;
+    r              -= across * glm::dot(r, across);
+    float     score = glm::dot(r, want) / std::max(glm::length(r), 1e-6f);
+    if (score > best) {
+      best = score;
+      at   = i;
+    }
+  }
+  atG               = rimG[0];
+  float         near = 1e30f;
+  for (std::uint32_t i : rimG) {
+    float d = glm::length(vg[i].pos - vt[at].pos);
+    if (d < near) {
+      near = d;
+      atG  = i;
+    }
+  }
+  return true;
+}
+
+// Runs the pours' tines on by dt seconds: their strokes go into pour.step (committed added to,
+// tails replaced). A tine at its path's end lifts, keeping its last piece.
+static void flowPours(Pouring& pour, double dt) {
+  pour.step.tails.clear();
+  auto add = [&](const PaintStep& s) {
+    pour.step.committed.insert(pour.step.committed.end(), s.committed.begin(), s.committed.end());
+  };
+  for (PourTine& tine : pour.tines) {
+    tine.t           += dt;
+    std::size_t last  = tine.uv.size() - 1;
+    std::size_t upTo  = std::min(last, static_cast<std::size_t>(std::ceil(tine.t / POUR_FLOW_S * static_cast<double>(last))));
+    for (; tine.done <= upTo; ++tine.done) {
+      BrushSample brush{};
+      brush.down    = true;
+      brush.hit     = true;
+      brush.surface = tine.surface;
+      brush.uv      = tine.uv[tine.done];
+      brush.jumped  = tine.jumped[tine.done];
+      crossSeam(tine.painter, brush);
+      PaintStep s = paint(tine.painter, brush, pour.settings);
+      add(s);
+      tine.tails = s.tails;
+    }
+    if (tine.done > last) {
+      add(paint(tine.painter, BrushSample{}, pour.settings));  // lifted
+      tine.finished = true;
+    } else {
+      pour.step.tails.insert(pour.step.tails.end(), tine.tails.begin(), tine.tails.end());
+    }
+  }
+  pour.tines.erase(std::remove_if(pour.tines.begin(), pour.tines.end(), [](const PourTine& t) { return t.finished; }),
+                   pour.tines.end());
+}
+
 int main(int argc, char** argv) {
   try {
     Args args = parseArgs(argc, argv);
@@ -582,7 +769,14 @@ int main(int argc, char** argv) {
     PipelineState state{};
     state.depthCompare = VK_COMPARE_OP_GREATER;
     state.depthWrite   = true;
-    Program roomProg   = createProgram(dev, pass, layout, "room.vert", "room.frag", meshLayout(), state);
+    // The room's vertices, plus a second stream: per vertex, the other ball's tray point, how
+    // much of its marbling and normal to blend in, and its normal (Sculpt.h blendAcross; zero
+    // off the join).
+    VertexLayout roomLayout = meshLayout();
+    roomLayout.binding(1, sizeof(JoinBlend))
+              .attr(4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(JoinBlend, at))
+              .attr(5, 1, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(JoinBlend, normal));
+    Program roomProg   = createProgram(dev, pass, layout, "room.vert", "room.frag", roomLayout, state);
 
     // --opt taa=1: the "1 sample + TAA" baseline's screen-space TAA (shaders/taa.frag), for any
     // method. The room renders into scene textures (colour and world position) with a
@@ -598,7 +792,7 @@ int main(int argc, char** argv) {
     Pass    scenePass  = createPass(dev, { { &sceneColor, Load::Clear, SKY }, { &sceneWorld, Load::Clear, glm::vec4(0.0f) } },
                                     DepthAttachment{ &target, Load::Clear, 0.0f });
     Pass    taaPass[2] = { createPass(dev, { { &history[0], Load::Clear } }), createPass(dev, { { &history[1], Load::Clear } }) };
-    Program roomTaaProg = createProgram(dev, scenePass, layout, "room.vert", "room_taa.frag", meshLayout(), state);
+    Program roomTaaProg = createProgram(dev, scenePass, layout, "room.vert", "room_taa.frag", roomLayout, state);
     Program taaProg     = createProgram(dev, taaPass[0], layout, "fullscreen.vert", "taa.frag");
     Program presentProg = createProgram(dev, pass, layout, "fullscreen.vert", "present.frag");
     std::uint32_t taaFrame = 0;  // frames resolved; the first has no history
@@ -787,6 +981,19 @@ int main(int argc, char** argv) {
       pullFrameMs = watch.ms();
     }
     GpuMesh room     = uploadMesh(dev, roomData.mesh);
+    Buffer  roomBlend = createBuffer(dev, sizeof(JoinBlend) * roomData.mesh.vertices.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memset(roomBlend.mapped, 0, sizeof(JoinBlend) * roomData.mesh.vertices.size());
+    // The bridge between joined balls (Sculpt.h makeBridge): its own small mesh, its vertices
+    // and cross-fade written each frame it is drawn.
+    GpuMesh bridgeMesh{};
+    {
+      Mesh m{};
+      m.vertices.assign(2 * BRIDGE_HALF, Vertex{});
+      m.indices  = bridgeIndices();
+      bridgeMesh = uploadMesh(dev, m);
+    }
+    Buffer bridgeBlend = createBuffer(dev, sizeof(JoinBlend) * 2 * BRIDGE_HALF, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memset(bridgeBlend.mapped, 0, sizeof(JoinBlend) * 2 * BRIDGE_HALF);
     // A ball's vertices into the (host-visible) vertex buffer after it changes shape. Frames
     // are submitted and waited for one at a time, so the buffer is not in use here.
     auto uploadBall = [&](const Ball& ball) {
@@ -1312,6 +1519,12 @@ int main(int argc, char** argv) {
     // so its curves can't be found by following chains back the way lastCurveStart does.
     std::vector<std::size_t> curveStarts;
     std::vector<Stroke>      contactDrops;  // ink drops the balls' touches lay (sculptFrame), committed with the paint
+    Pouring                  pouring{};     // the joined balls' ink running together (sculptFrame), likewise
+    pouring.settings.radius    = POUR_TINE;
+    pouring.settings.segment   = SEGMENT_LEN;
+    pouring.settings.minStroke = MIN_STROKE;
+    pouring.dropR = args.options.count("pourdrop") ? std::stof(args.options.at("pourdrop")) : POUR_DROP;
+    if (!(pouring.dropR > 0.0f)) throw std::runtime_error("--opt pourdrop= must be > 0");
     // The bake's ink at tray point `tray` of a surface, as a drop's ink (Stroke.h dropInk): the
     // atlas is sRGB, so its bytes are the code. Strokes past the bake boundary aren't in it.
     auto bakedInk = [&](std::uint32_t surface, glm::vec2 tray) {
@@ -1346,11 +1559,14 @@ int main(int argc, char** argv) {
       commit(mix.committed);
       commit(contactDrops);  // the balls' touches (sculptFrame)
       contactDrops.clear();
+      commit(pouring.step.committed);  // and their pours
+      pouring.step.committed.clear();
       bool changed = strokes.size() > before;
       if (changed) bakePolicy();
       std::vector<Stroke> tails = step.tails;
       tails.insert(tails.end(), stir.tails.begin(), stir.tails.end());
       tails.insert(tails.end(), mix.tails.begin(), mix.tails.end());
+      tails.insert(tails.end(), pouring.step.tails.begin(), pouring.step.tails.end());
       if (strokes.size() + tails.size() > MAX_STROKES) tails.clear();  // the tails need free slots too
       bool tailMoved = tails.size() != lastTails.size();
       for (std::size_t k = 0; !tailMoved && k < tails.size(); ++k)
@@ -1383,6 +1599,8 @@ int main(int argc, char** argv) {
       painter.active = false;
       for (Painter& p : ink.stirrers) p.active = false;
       for (Painter& p : mixer.tines) p.active = false;
+      pouring.tines.clear();
+      pouring.step = PaintStep{};
     };
 
     // Sculpting by hand (Sculpt.h), shared by the window and the headless --opt pulledge=1:
@@ -1421,6 +1639,28 @@ int main(int argc, char** argv) {
     bool                fused        = false;  // the balls' neck holds
     float fuseNeck = args.options.count("neck") ? std::stof(args.options.at("neck")) : FUSE_NECK;
     if (!(fuseNeck >= 0.0f && fuseNeck <= 0.12f)) throw std::runtime_error("--opt neck= wants 0..0.12 (0: no neck)");
+    float fuseMeet = args.options.count("neckmeet") ? std::stof(args.options.at("neckmeet")) : FUSE_MEET_WIDE;
+    if (!(fuseMeet >= 0.0f)) throw std::runtime_error("--opt neckmeet= must be >= 0");
+    float fuseFillet = args.options.count("fillet") ? std::stof(args.options.at("fillet")) : FUSE_FILLET;
+    if (!(fuseFillet >= 0.0f && fuseFillet <= 0.1f)) throw std::runtime_error("--opt fillet= wants 0..0.1");
+    float fuseGrow = args.options.count("fusegrow") ? std::stof(args.options.at("fusegrow")) : FUSE_GROW_S;
+    if (!(fuseGrow >= 0.0f)) throw std::runtime_error("--opt fusegrow= must be >= 0");
+    float pourS = args.options.count("pour") ? std::stof(args.options.at("pour")) : POUR_S;
+    if (!(pourS >= 0.0f)) throw std::runtime_error("--opt pour= must be >= 0 (0: no pouring)");
+    float fuseAge = 0.0f;  // seconds the balls have been joined
+    float fuseBlend = args.options.count("fuseblend") ? std::stof(args.options.at("fuseblend")) : FUSE_BLEND;
+    if (!(fuseBlend >= 0.0f && fuseBlend <= 0.08f)) throw std::runtime_error("--opt fuseblend= wants 0..0.08 (0: none)");
+    bool  blendShown = false;  // roomBlend holds a cross-fade
+    // --opt fuseshade=0: the cross-fade leaves the shading normals alone (colour only).
+    bool  bridgeOn   = !(args.options.count("bridge") && args.options.at("bridge") == "0");
+    float bridgeRadius = args.options.count("bridgeradius") ? std::stof(args.options.at("bridgeradius")) : BRIDGE_RADIUS;
+    if (!(bridgeRadius > 0.0f && bridgeRadius <= 0.1f)) throw std::runtime_error("--opt bridgeradius= wants (0, 0.1]");
+    // With the bridge the join has no crease to light over, and the normals stay the balls' own.
+    float fuseShade  = args.options.count("fuseshade") ? (args.options.at("fuseshade") == "0" ? 0.0f : 1.0f)
+                                                       : (bridgeOn ? 0.0f : 1.0f);
+    Bridge bridge{};
+    bool   bridgeShown = false;
+    float blendWait  = 0.0f;   // seconds until it is next found
     double              sculptClock  = 0.0;
     int                 touches      = 0;  // drop pairs laid
     float contactDropR = args.options.count("contactdrop") ? std::stof(args.options.at("contactdrop")) : CONTACT_DROP_R;
@@ -1516,17 +1756,41 @@ int main(int argc, char** argv) {
       }
       // The neck (Sculpt.h updateNeck): it forms where the balls come within FUSE_START and
       // holds until they are pulled further apart than it reaches; X lets it go.
+      float neckGap = 1e30f, neckReach = fuseNeck;
       if (ballList.size() == 2 && fuseNeck > 0.0f) {
+        // The neck opens over fuseGrow seconds, fast at first and slowing, as the square root
+        // of time, the way the bridge between two drops that touch widens: its reach from
+        // FUSE_FIRST to fuseNeck, the gap within which the two meet from FUSE_MEET to fuseMeet
+        // (at most half the reach, so the surfaces still part smoothly), and its fillet.
         NeckShape shape{};
-        shape.reach    = fuseNeck;
+        float first    = std::min(FUSE_FIRST, fuseNeck);
+        float grow     = fuseGrow > 0.0f ? std::sqrt(std::min(1.0f, fuseAge / fuseGrow)) : 1.0f;
+        shape.reach    = first + grow * (fuseNeck - first);
+        shape.plateau  = std::min(FUSE_MEET + grow * (std::max(fuseMeet, FUSE_MEET) - FUSE_MEET), 0.5f * shape.reach);
+        // Its fillet rounds the waist, and the ink bulge is calmed over the wider join.
+        shape.fillet    = grow * fuseFillet;
+        shape.filletGap = shape.reach;
+        shape.calmIn   += grow * (FUSE_CALM_IN - shape.calmIn);
+        shape.calmOut  += grow * (FUSE_CALM_OUT - shape.calmOut);
+        if (bridgeOn) shape.pull = 0.0f;  // the bridge joins them; the balls stay as they are
         float rate     = perFrame(FUSE_RATE, dt);
         bool  changed  = false;
         float gap      = updateNeck(ballList[0].sculpt, ballList[1].sculpt, roomData.mesh, ballList[0].centre,
                                     ballList[1].centre, SPHERE_R, fused, shape, rate, &changed);
         bool  now      = !easing && gap <= (fused ? shape.reach : FUSE_START);
-        if (now != fused) std::cout << label("sculpt") << (now ? "the balls run together" : "the balls part") << std::endl;
+        if (now != fused) {
+          std::cout << label("sculpt") << (now ? "the balls run together" : "the balls part");
+          if (now && pourS > 0.0f) std::cout << ": their ink pours both ways for " << pourS << " s";
+          std::cout << std::endl;
+          fuseAge      = 0.0f;
+          pouring.left = now && pourS > 0.0f ? POUR_DELAY + pourS : 0.0;
+          pouring.wait = POUR_DELAY;
+        }
         fused = now;
+        if (fused) fuseAge += dt;
         if (changed) moved[0] = moved[1] = true;
+        neckGap   = gap;
+        neckReach = shape.reach;
       }
       for (std::size_t k = 0; k < ballList.size(); ++k) {
         layNeck(ballList[k].sculpt, roomData.mesh);
@@ -1535,6 +1799,78 @@ int main(int argc, char** argv) {
           uploadBall(ballList[k]);
         }
       }
+      // The cross-fade at the join (blendAcross): it opens with the neck, is found 30 times a
+      // second, and is cleared once when they part.
+      if (ballList.size() == 2) {
+        float strength = fused && fuseBlend > 0.0f ? std::sqrt(std::min(1.0f, fuseAge / std::max(fuseGrow, 1e-3f))) : 0.0f;
+        blendWait -= dt;
+        if ((strength > 0.0f && blendWait <= 0.0f) || (strength == 0.0f && blendShown)) {
+          blendWait = FUSE_BLEND_EVERY;
+          std::vector<JoinBlend> blend;
+          for (std::size_t k = 0; k < 2; ++k) {
+            const Ball& b = ballList[k];
+            const Ball& o = ballList[1 - k];
+            blendAcross(b.sculpt, roomData.mesh, o.sculpt, fuseBlend, strength, static_cast<float>(o.surface), fuseShade, blend);
+            std::memcpy(static_cast<JoinBlend*>(roomBlend.mapped) + b.sculpt.first, blend.data(), blend.size() * sizeof(JoinBlend));
+          }
+          blendShown = strength > 0.0f;
+        }
+      }
+      // The bridge, rebuilt every frame the balls are joined (they move, and so does the rim).
+      bridgeShown = false;
+      if (bridgeOn && ballList.size() == 2 && fused) {
+        float       grow = fuseGrow > 0.0f ? std::sqrt(std::min(1.0f, fuseAge / fuseGrow)) : 1.0f;
+        BridgeShape bs{};
+        bs.radius = BRIDGE_FIRST + grow * (bridgeRadius - BRIDGE_FIRST);
+        bs.reach = BRIDGE_REACH;
+        float apart = std::clamp((neckGap - FUSE_START) / std::max(neckReach - FUSE_START, 1e-3f), 0.0f, 1.0f);
+        bs.pinch = BRIDGE_PINCH * apart * apart * (3.0f - 2.0f * apart);
+        const JoinBlend* blends = static_cast<const JoinBlend*>(roomBlend.mapped);
+        if (makeBridge(ballList[0].sculpt, ballList[1].sculpt, roomData.mesh, blends + ballList[0].sculpt.first,
+                       blends + ballList[1].sculpt.first, static_cast<float>(ballList[0].surface),
+                       static_cast<float>(ballList[1].surface), bs, bridge)) {
+          std::memcpy(bridgeMesh.vertices.mapped, bridge.vertices.data(), bridge.vertices.size() * sizeof(Vertex));
+          std::memcpy(bridgeBlend.mapped, bridge.blend.data(), bridge.blend.size() * sizeof(JoinBlend));
+          bridgeShown = true;
+          // IMC_BRIDGE_DUMP=<file>: the bridge and the two balls as an OBJ (debugging), each frame.
+          if (const char* dump = std::getenv("IMC_BRIDGE_DUMP")) {
+            std::ofstream obj(dump);
+            for (const Vertex& v : bridge.vertices) obj << "v " << v.pos.x << ' ' << v.pos.y << ' ' << v.pos.z << '\n';
+            std::uint32_t base = static_cast<std::uint32_t>(bridge.vertices.size());
+            for (const Ball& b : ballList)
+              for (std::uint32_t i = 0; i < b.sculpt.rest.size(); ++i) {
+                const glm::vec3& p = roomData.mesh.vertices[b.sculpt.first + i].pos;
+                obj << "v " << p.x << ' ' << p.y << ' ' << p.z << '\n';
+              }
+            std::vector<std::uint32_t> idx = bridgeIndices();
+            obj << "g bridge\n";
+            for (std::size_t k = 0; k < idx.size(); k += 3) obj << "f " << idx[k] + 1 << ' ' << idx[k + 1] + 1 << ' ' << idx[k + 2] + 1 << '\n';
+            for (const Ball& b : ballList) {
+              obj << "g ball" << b.surface << '\n';
+              for (std::size_t k = 0; k < b.sculpt.triangles.size(); k += 3)
+                obj << "f " << base + b.sculpt.triangles[k] + 1 << ' ' << base + b.sculpt.triangles[k + 1] + 1 << ' '
+                    << base + b.sculpt.triangles[k + 2] + 1 << '\n';
+              base += static_cast<std::uint32_t>(b.sculpt.rest.size());
+            }
+            obj << "# axis " << bridge.axis.x << ' ' << bridge.axis.y << ' ' << bridge.axis.z << " middle " << bridge.middle.x << ' '
+                << bridge.middle.y << ' ' << bridge.middle.z << " gap " << bridge.gap << '\n';
+          }
+        }
+      }
+      if (!bridgeShown) bridge.ok = false;
+      // Joined, their ink runs together (Pouring): a pour every POUR_EVERY seconds, by turns,
+      // once the two overlap (until then, each frame tries again).
+      if (ballList.size() == 2 && fused && pouring.left > 0.0) {
+        pouring.left -= dt;
+        pouring.wait -= dt;
+        if (pouring.wait <= 0.0 && startPour(pouring, ballList, roomData.mesh, pouring.count % 2, bakedInk, bridge)) {
+          pouring.wait = POUR_EVERY;
+          ++pouring.count;
+        }
+        if (pouring.left <= 0.0)
+          std::cout << label("sculpt") << pouring.count << " pours so far, " << strokes.size() << " strokes in all" << std::endl;
+      }
+      flowPours(pouring, dt);
 
       RayHit    ray{};
       glm::vec4 aim    = aimAt(roomData, pointer, world, &ray);
@@ -1864,11 +2200,21 @@ int main(int argc, char** argv) {
         drawFullscreen(cmd);
       }
       bindProgram(cmd, taa ? roomTaaProg : roomProg, descs.set);
+      bindInstances(cmd, roomBlend, 1);
       for (std::uint32_t s = 0; s < roomData.surfaces.size(); ++s) {
         if (!shown[s]) continue;
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(s), &s);
         drawMeshRange(cmd, room, roomData.surfaces[s].firstIndex, roomData.surfaces[s].indexCount);
+      }
+      if (bridgeShown && ballList.size() == 2 && shown[ballList[0].surface] && shown[ballList[1].surface]) {
+        bindInstances(cmd, bridgeBlend, 1);
+        std::uint32_t half = bridgeMesh.indexCount / 2;
+        for (std::uint32_t h = 0; h < 2; ++h) {
+          std::uint32_t s = ballList[h].surface;
+          vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(s), &s);
+          drawMeshRange(cmd, bridgeMesh, h * half, half);
+        }
       }
       endTimed(cmd, timer, t);
 
@@ -2608,6 +2954,9 @@ int main(int argc, char** argv) {
     destroyBuffer(dev, strokeBuffer);
     destroyPassTimer(dev, timer);
     destroyMesh(dev, room);
+    destroyBuffer(dev, roomBlend);
+    destroyBuffer(dev, bridgeBlend);
+    destroyMesh(dev, bridgeMesh);
     destroyProgram(dev, crossProg);
     destroyProgram(dev, backdropProg);
     destroyProgram(dev, roomProg);

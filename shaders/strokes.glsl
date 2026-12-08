@@ -68,7 +68,10 @@ layout(push_constant) uniform DrawSurface {
   uint bakeTo;  // the bake pass: bake strokes [0, bakeTo) (the room pass doesn't set it)
 } drawSurfaceBlock;
 
-uint   drawSurface()       { return drawSurfaceBlock.id; }
+// The room pass blends the other ball's marbling in at the join of two balls (room_body.glsl):
+// while it evaluates that, drawSurface() is the other ball.
+uint   drawSurfaceOverride = 0xFFFFFFFFu;
+uint   drawSurface()       { return drawSurfaceOverride != 0xFFFFFFFFu ? drawSurfaceOverride : drawSurfaceBlock.id; }
 uint   strokeCount()       { return strokeBuffer.count; }
 uint   bakedCount()        { return strokeBuffer.baked; }
 uint   renderMethod()      { return strokeBuffer.method; }

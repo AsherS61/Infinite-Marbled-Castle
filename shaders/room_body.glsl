@@ -17,6 +17,10 @@ layout(early_fragment_tests) in;
 layout(location = 0) in vec3 inWorld;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUV;
+// Where two balls have run together (Sculpt.h blendAcross): xy the other ball's tray point
+// here, z how much of its marbling to blend in (half on the line where they meet, so both
+// sides show the same mix there and the seam is gone), w its surface id.
+layout(location = 3) in vec4 inBlend;
 
 layout(location = 0) out vec4 outColor;
 #ifdef ROOM_WORLD_OUT
@@ -118,6 +122,16 @@ void main() {
     vec3 albedo = surfacePlain()                                       ? plainStone(inUV, dx, dy)
                 : renderMethod() == METHOD_BAKED && bakeCovers(inUV) ? sampleBake(inUV, dx, dy)
                                                                      : marble(inUV, dx, dy);
+    // The derivatives are taken outside the branch, where every pixel of the quad runs.
+    vec2 bdx = dFdx(inBlend.xy);
+    vec2 bdy = dFdy(inBlend.xy);
+    if (inBlend.z > 0.0) {
+      drawSurfaceOverride = uint(inBlend.w + 0.5);
+      vec3 other = renderMethod() == METHOD_BAKED && bakeCovers(inBlend.xy) ? sampleBake(inBlend.xy, bdx, bdy)
+                                                                            : marble(inBlend.xy, bdx, bdy);
+      drawSurfaceOverride = 0xFFFFFFFFu;
+      albedo = mix(albedo, other, clamp(inBlend.z, 0.0, 0.5));
+    }
     if (u.look.x > 0.5) {
       col = encodeSrgb(studioShade(albedo, inWorld, n));
     } else {

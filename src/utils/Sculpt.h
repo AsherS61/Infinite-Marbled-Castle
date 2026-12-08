@@ -124,8 +124,17 @@ struct NeckShape {
   float reach     = 0.06f;
   float overlap   = 0.004f;
   int   smoothing = 6;
+  // The fillet: the concave corner where the two meet is filled by pushing the surface out
+  // from the line between them: by `fillet` where they meet (gap h <= plateau), falling as
+  // the square of the way on to filletGap. Both balls alike, so where they meet they still
+  // meet; the waist rounds. 0: none.
+  float fillet    = 0.0f;
+  float filletGap = 0.12f;
   float calmIn    = 0.06f;  // the ink bulge is calmed fully within this of the neck's middle,
   float calmOut   = 0.20f;  //   and not at all past this
+  // How much of the offset (meeting and fillet) is laid: 1 all of it; 0 none, the neck only
+  // holds the join and calms the bulge, and a Bridge joins the balls instead.
+  float pull      = 1.0f;
 };
 void liftNeck(Sculpt& s, Mesh& mesh);  // positions -= neck
 void layNeck(Sculpt& s, Mesh& mesh);   // positions += neck
@@ -134,6 +143,80 @@ void layNeck(Sculpt& s, Mesh& mesh);   // positions += neck
 // either ball has, or had, a neck (so it needs its frame refreshed).
 float updateNeck(Sculpt& a, Sculpt& b, Mesh& mesh, glm::vec3 aCentre, glm::vec3 bCentre, float radius, bool on,
                  const NeckShape& shape, float rate, bool* changed);
+
+// a's vertices along the line where it runs into b, the neck's visible edge: outside b by
+// less than `band` (at least the vertex spacing), with a neighbour inside it. Empty while the
+// two don't overlap. Call with the neck laid.
+std::vector<std::uint32_t> neckRim(const Sculpt& a, const Mesh& mesh, const Sculpt& b, glm::vec3 bCentre, float bRadius,
+                                   float band);
+
+// A walk on the ball's surface from its vertex `start` (local), up to `steps` steps of `step`
+// metres, each heading along `heading` as it lies in the surface there: the points passed,
+// with their tray uv. It stops early where the surface can't be found again.
+struct SurfacePoint {
+  glm::vec3 at{0.0f};
+  glm::vec2 uv{0.0f};
+};
+std::vector<SurfacePoint> surfaceWalk(const Sculpt& s, const Mesh& mesh, std::uint32_t start, glm::vec3 heading,
+                                      float step, int steps);
+
+// The cross-fade at the join of two balls (the room pass blends in the other ball's marbling
+// and its shading normal, room.vert / room_body.glsl), per vertex of a:
+//  - at: the tray point of b's surface nearest it (xy: from b's nearest vertex, stepped along
+//    its tangent frame), how much of b to show there (z: `strength` / 2 on b's surface,
+//    fading to 0 by `width` from it) and b's surface id (w);
+//  - normal: b's normal there (xyz) and how much of it to shade with (w: z times `shade`).
+//    Where the two meet, both sides are then shaded with the same half-and-half normal, so
+//    the light doesn't break along the crease.
+// Call with the neck laid and the frames refreshed.
+struct JoinBlend {
+  glm::vec4 at{0.0f};
+  glm::vec4 normal{0.0f};
+};
+void blendAcross(const Sculpt& a, const Mesh& mesh, const Sculpt& b, float width, float strength, float bSurface,
+                 float shade, std::vector<JoinBlend>& out);
+
+// The bridge between two joined balls: a tube of its own mesh from one ball's surface to the
+// other's, where they touch, so the two run together as one surface without either ball
+// moving (the neck pulled them into each other). Its axis is the way from a's nearest point to
+// b's (their normals there); each ball's surface facing the other is laid out as heights
+// along it, over the plane across it through the middle (a height map). Round the axis, at
+// each of BRIDGE_SEGMENTS angles, the bridge is a rolling-ball fillet: the arc of a circle of
+// radius `radius` that touches both surfaces in the wedge between them (a Hermite curve,
+// tangent to both), so it fills the corner where they meet with no crease: a neck between
+// two round balls, a meniscus flaring out onto a ball from an arm's tip. Each half carries its own ball's marbling on from the rim (its
+// tray uv continued along the curve through the triangle's own uv map) and cross-fades to the
+// other's: at the rim as the ball itself is (its blendAcross weight and tray point), half and
+// half in the middle. The ink bulge (tangent.w) fades out from the rim.
+//
+// Drawn as two halves: a's surface for the first, b's for the second (each is the room pass's
+// drawSurface()).
+inline constexpr std::uint32_t BRIDGE_SEGMENTS = 64;  // round the axis
+inline constexpr std::uint32_t BRIDGE_RINGS    = 6;   // each half: from its ball's rim (ring 0) to the middle
+inline constexpr std::uint32_t BRIDGE_HALF     = (BRIDGE_RINGS + 1) * BRIDGE_SEGMENTS;  // vertices a half
+struct BridgeShape {
+  float radius = 0.04f;  // metres: the fillet's rolling ball
+  float reach  = 0.25f;  // metres: the rims are at most this far from the axis
+  float pinch = 0.0f;   // 0..1: how far in the waist is drawn (pulled apart, the bridge thins)
+};
+struct BridgeEnd {
+  glm::vec3     at{0.0f};
+  std::uint32_t vertex = 0;  // the ball's vertex nearest it (local)
+};
+struct Bridge {
+  bool                   ok = false;
+  glm::vec3              axis{0.0f}, middle{0.0f};  // axis: from a to b
+  float                  gap = 0.0f;                // the narrowest, on the height maps
+  std::vector<BridgeEnd> a, b;                      // per segment: where it leaves each ball
+  std::vector<Vertex>    vertices;                  // a's half, then b's (BRIDGE_HALF each)
+  std::vector<JoinBlend> blend;                     //   and their cross-fade (room.vert)
+};
+// blendA, blendB: the balls' own cross-fades (blendAcross, per vertex of each, or null). False,
+// and nothing to draw, where no rim is found all round.
+bool makeBridge(const Sculpt& a, const Sculpt& b, const Mesh& mesh, const JoinBlend* blendA, const JoinBlend* blendB,
+                float aSurface, float bSurface, const BridgeShape& shape, Bridge& out);
+// The bridge's triangles: a's half, then b's (bridgeIndices().size() / 2 each).
+std::vector<std::uint32_t> bridgeIndices();
 
 // b's vertex nearest to point (local index), by brute force.
 std::uint32_t nearestVertex(const Sculpt& b, const Mesh& mesh, glm::vec3 point);

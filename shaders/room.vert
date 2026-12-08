@@ -11,10 +11,13 @@ layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in vec4 inTangent;
+layout(location = 4) in vec4 inBlend;        // the join's cross-fade (Sculpt.h blendAcross): other ball's tray point, weight, its surface
+layout(location = 5) in vec4 inBlendNormal;  //   its normal there, and how much of it to shade with
 
 layout(location = 0) out vec3 outWorld;
 layout(location = 1) out vec3 outNormal;
 layout(location = 2) out vec2 outUV;
+layout(location = 3) out vec4 outBlend;
 
 // The balls' bulge (u.inkball: x metres per unit of ink luminance, y the spheres' surface ids
 // as a mask, z a cube face's edge on the tray, w segments across a face). The sphere
@@ -104,9 +107,13 @@ void main() {
     vec3 nl = normalize(d - h.y * tc - h.z * bc);
     normal  = normalize(dot(nl, d) * n + dot(nl, tl) * t + dot(nl, bl) * b);
   }
+  // At the join of two balls, the shading normal leans to the other ball's (half on the line
+  // where they meet), so the light runs on over the crease instead of breaking along it.
+  if (inBlendNormal.w > 0.0) normal = normalize(mix(normalize(normal), normalize(inBlendNormal.xyz), clamp(inBlendNormal.w, 0.0, 0.5)));
   vec4 world  = u.model * vec4(pos, 1.0);
   outWorld    = world.xyz;
   outNormal   = mat3(u.model) * normal;
   outUV       = inUV;
+  outBlend    = inBlend;
   gl_Position = u.proj * u.view * world;
 }

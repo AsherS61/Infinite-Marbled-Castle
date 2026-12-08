@@ -437,6 +437,10 @@ std::vector<float> calmAround(const Sculpt& s, const Vertex* v, const std::vecto
 // One ball's side of the neck: the target offsets from its list of vertices near the other
 // (Near), smoothed over the mesh, and its neck and pin eased `rate` of the way to them.
 // Returns whether it has any neck.
+constexpr float BLEND_MARGIN = 0.04f;   // metres past blendAcross's width its tray points are still found
+constexpr float BLEND_PATCH  = 0.025f;  // metres: about the vertex spacing (32 segments a face)
+constexpr float FILLET_TAPER = 0.05f;  // metres from the neck's axis the fillet's push takes to reach its full
+
 bool neckSide(Sculpt& s, const Vertex* v, const std::vector<Near>& near, const NeckShape& shape, float rate) {
   std::size_t n = s.rest.size();
   if (s.neck.empty()) {
@@ -452,12 +456,39 @@ bool neckSide(Sculpt& s, const Vertex* v, const std::vector<Near>& near, const N
   std::vector<glm::vec4> target(n, glm::vec4(0.0f));  // xyz offset, w its weight
   std::vector<std::uint8_t>  mark(n, 0);
   std::vector<std::uint32_t> active;
+  // The neck's axis, for the fillet: through the middle of the part that meets the other, the
+  // mean way to it there.
+  glm::vec3 axis(0.0f), middle(0.0f);
+  float     meets = 0.0f;
+  for (const Near& k : near)
+    if (k.d < shape.plateau) {
+      axis   -= k.n;
+      middle += v[k.vertex].pos;
+      meets  += 1.0f;
+    }
+  axis = glm::dot(axis, axis) > 1e-12f ? glm::normalize(axis) : glm::vec3(0.0f);
+  if (meets > 0.0f) middle /= meets;
   for (const Near& k : near) {
     float w = (1.0f - smoothstep(shape.plateau, shape.reach, k.d)) * s.freedom[k.vertex];
     if (w <= 0.0f) continue;
     glm::vec3 up = glm::normalize(v[k.vertex].normal);
-    if (glm::dot(up, -k.n) < 0.0f) continue;  // facing away from the other: not part of the neck
-    target[k.vertex] = glm::vec4(up * (0.5f * (k.d + shape.overlap) * w), w);
+    // Facing away from the other: not part of the neck. It fades out as the surface turns
+    // away (cut off there, the fillet left a ridge along the line), judged by the round
+    // ball's normal: the shape's own is turned by the fillet, which then cut itself back.
+    w *= smoothstep(-0.15f, 0.25f, glm::dot(s.rest[k.vertex].normal, -k.n));
+    if (w <= 0.0f) continue;
+    glm::vec3 offset = up * (0.5f * (k.d + shape.overlap) * w * shape.pull);
+    // The fillet: out from the neck's axis, square in what's left of the gap.
+    float left = 1.0f - std::clamp((k.d - shape.plateau) / std::max(shape.filletGap - shape.plateau, 1e-4f), 0.0f, 1.0f);
+    if (shape.fillet > 0.0f && left > 0.0f && meets > 0.0f) {
+      // Out from the axis; less near it, so the middle of the join, hidden inside, doesn't tear.
+      glm::vec3 out = v[k.vertex].pos - middle;
+      out          -= glm::dot(out, axis) * axis;
+      float     r   = glm::length(out);
+      if (r > 1e-6f)
+        offset += out / r * (shape.fillet * shape.pull * left * left * std::min(r / FILLET_TAPER, 1.0f) * s.freedom[k.vertex]);
+    }
+    target[k.vertex] = glm::vec4(offset, w);
     mark[k.vertex]   = 1;
     active.push_back(k.vertex);
   }
@@ -529,6 +560,514 @@ float updateNeck(Sculpt& a, Sculpt& b, Mesh& mesh, glm::vec3 aCentre, glm::vec3 
   bool anyB = (on || hadB) && neckSide(b, vb, nearB, shape, rate);
   if (changed) *changed = anyA || anyB || hadA || hadB;
   return gap;
+}
+
+std::vector<std::uint32_t> neckRim(const Sculpt& a, const Mesh& mesh, const Sculpt& b, glm::vec3 bCentre, float bRadius,
+                                   float band) {
+  const Vertex*      va   = mesh.vertices.data() + a.first;
+  const Vertex*      vb   = mesh.vertices.data() + b.first;
+  std::vector<Near>  near = nearSurface(a, va, b, vb, bCentre, bRadius, std::min(band, NEAR_MAX));
+  std::vector<float> gap(a.rest.size(), 1e30f);
+  for (const Near& k : near) gap[k.vertex] = k.d;
+  std::vector<std::uint32_t> rim;
+  for (const Near& k : near) {
+    if (k.d < 0.0f) continue;
+    for (std::uint32_t r = a.ringStart[k.vertex]; r < a.ringStart[k.vertex + 1]; ++r)
+      if (gap[a.ring[r]] < 0.0f) {
+        rim.push_back(k.vertex);
+        break;
+      }
+  }
+  return rim;
+}
+
+std::vector<SurfacePoint> surfaceWalk(const Sculpt& s, const Mesh& mesh, std::uint32_t start, glm::vec3 heading,
+                                      float step, int steps) {
+  // Each point is found by a ray down the last normal onto the ball, from a little above it.
+  // It starts on the vertex itself: projected, a point at a join (where the normal is unsure)
+  // could come down on the far side of the ball, and the first point has none before it to
+  // be checked against.
+  const float               lift = 2.0f * step;
+  const Vertex&             v0   = mesh.vertices[s.first + start];
+  std::vector<SurfacePoint> out{ SurfacePoint{ v0.pos, v0.uv } };
+  glm::vec3                 n = glm::normalize(v0.normal);
+  glm::vec3                 d = heading - n * glm::dot(heading, n);
+  if (!(glm::dot(d, d) > 1e-12f)) return out;
+  glm::vec3 q = v0.pos + step * glm::normalize(d);
+  for (int k = 1; k <= steps; ++k) {
+    Grip  grip{};
+    float t = 0.0f;
+    if (!gripAt(s, mesh, q + lift * n, -n, grip, t)) break;
+    SurfacePoint p{};
+    p.at = q + (lift - t) * n;
+    glm::vec3 normal(0.0f);
+    for (int i = 0; i < 3; ++i) {
+      const Vertex& v = mesh.vertices[s.first + s.triangles[3 * grip.triangle + i]];
+      p.uv   += grip.weights[i] * v.uv;
+      normal += grip.weights[i] * v.normal;
+    }
+    // Further than a step or two: the ray came down on another part of the ball (an arm).
+    if (glm::length(p.at - out.back().at) > 3.0f * step) break;
+    out.push_back(p);
+    if (glm::dot(normal, normal) > 1e-12f) n = glm::normalize(normal);
+    d = heading - n * glm::dot(heading, n);
+    if (!(glm::dot(d, d) > 1e-12f)) break;
+    q = p.at + step * glm::normalize(d);
+  }
+  return out;
+}
+
+void blendAcross(const Sculpt& a, const Mesh& mesh, const Sculpt& b, float width, float strength, float bSurface,
+                 float shade, std::vector<JoinBlend>& out) {
+  out.assign(a.rest.size(), JoinBlend{ glm::vec4(0.0f, 0.0f, 0.0f, bSurface), glm::vec4(0.0f) });
+  if (!b.shaped || !(strength > 0.0f)) return;
+  const Vertex* va = mesh.vertices.data() + a.first;
+  const Vertex* vb = mesh.vertices.data() + b.first;
+  if (b.grid.version != b.version) buildGrid(b, vb);
+  // The tray point is found a little past where the blend ends, so a triangle that has any
+  // of it has its tray point at every corner.
+  float     range = std::min(width + BLEND_MARGIN, NEAR_MAX);
+  glm::vec3 lo    = b.grid.lo - glm::vec3(range + NEAR_CELL);  // b's bounds, padded: a's vertices outside can't be near
+  glm::vec3 hi    = b.grid.hi + glm::vec3(range + NEAR_CELL);
+  for (std::uint32_t i = 0; i < a.rest.size(); ++i) {
+    if (a.weld[i] != i) continue;
+    if (!glm::all(glm::greaterThanEqual(va[i].pos, lo)) || !glm::all(glm::lessThanEqual(va[i].pos, hi))) continue;
+    std::int64_t j = nearestInGrid(b, vb, va[i].pos, range);
+    if (j < 0) continue;
+    const Vertex& q = vb[j];
+    glm::vec3     n = glm::normalize(q.normal);
+    glm::vec3     t = glm::vec3(q.tangent) - n * glm::dot(n, glm::vec3(q.tangent));
+    if (!(glm::dot(t, t) > 1e-12f)) continue;
+    t                 = glm::normalize(t);
+    glm::vec3 along_v = -glm::cross(n, t);  // as room.vert: down the face
+    glm::vec3 d       = va[i].pos - q.pos;
+    if (glm::length(d) > range) continue;
+    glm::vec2 uv      = q.uv + glm::vec2(glm::dot(d, t), glm::dot(d, along_v));
+    // How far from b's surface: across it where the point is over the vertex's own patch,
+    // else straight to the vertex.
+    float h       = glm::dot(d, n);
+    float lateral = glm::length(d - h * n);
+    float dist    = lateral < BLEND_PATCH ? std::fabs(h) : glm::length(d);
+    float w = 0.5f * strength * (1.0f - smoothstep(0.0f, width, dist));
+    out[i]  = JoinBlend{ glm::vec4(uv, w, bSurface), glm::vec4(n, shade * w) };
+  }
+  for (std::uint32_t i = 0; i < a.rest.size(); ++i)
+    if (a.weld[i] != i) out[i] = out[a.weld[i]];
+}
+
+namespace {
+
+constexpr float BRIDGE_CELL    = 0.006f;  // metres: the height maps' cells
+constexpr float BRIDGE_DEPTH   = 0.3f;    // metres either side of the middle a surface is looked for
+constexpr float BRIDGE_JUMP    = 0.02f;   // metres: a rim search stops where a height jumps this much in a step (onto another part of the ball)
+
+// One ball's surface facing the other as heights along the axis over the plane across it:
+// per cell, key = side * height of the nearest surface to the other (a: side +1, the
+// highest; b: -1, the lowest) and its triangle.
+struct HeightMap {
+  int                       n    = 0;
+  float                     half = 0.0f;  // metres: it spans [-half, half] both ways
+  std::vector<float>        key;
+  std::vector<std::int32_t> tri;
+};
+
+struct Across {
+  glm::vec3 middle, e1, e2, axis;
+  glm::vec3 local(glm::vec3 p) const {
+    glm::vec3 d = p - middle;
+    return glm::vec3(glm::dot(d, e1), glm::dot(d, e2), glm::dot(d, axis));
+  }
+};
+
+int cellAt(const HeightMap& m, float x, float y) {
+  int i = static_cast<int>(std::floor((x + m.half) / BRIDGE_CELL));
+  int j = static_cast<int>(std::floor((y + m.half) / BRIDGE_CELL));
+  if (i < 0 || j < 0 || i >= m.n || j >= m.n) return -1;
+  return j * m.n + i;
+}
+
+// Barycentric weights of (x, y) in the triangle's projection; false if it is degenerate.
+bool weights2(const glm::vec3 p[3], float x, float y, glm::vec3& w) {
+  float den = (p[1].y - p[2].y) * (p[0].x - p[2].x) + (p[2].x - p[1].x) * (p[0].y - p[2].y);
+  if (!(std::fabs(den) > 1e-12f)) return false;
+  w.x = ((p[1].y - p[2].y) * (x - p[2].x) + (p[2].x - p[1].x) * (y - p[2].y)) / den;
+  w.y = ((p[2].y - p[0].y) * (x - p[2].x) + (p[0].x - p[2].x) * (y - p[2].y)) / den;
+  w.z = 1.0f - w.x - w.y;
+  return true;
+}
+
+void triangleLocal(const Sculpt& s, const Vertex* v, const Across& f, std::int32_t t, glm::vec3 p[3]) {
+  for (int k = 0; k < 3; ++k) p[k] = f.local(v[s.triangles[3 * t + k]].pos);
+}
+
+void heightMap(const Sculpt& s, const Vertex* v, const Across& f, float side, float reach, HeightMap& m) {
+  m.half = reach + 2.0f * BRIDGE_CELL;
+  m.n    = static_cast<int>(std::ceil(2.0f * m.half / BRIDGE_CELL));
+  m.key.assign(static_cast<std::size_t>(m.n) * m.n, -1e30f);
+  m.tri.assign(static_cast<std::size_t>(m.n) * m.n, -1);
+  for (std::int32_t t = 0; 3 * t + 2 < static_cast<std::int32_t>(s.triangles.size()); ++t) {
+    glm::vec3 p[3];
+    triangleLocal(s, v, f, t, p);
+    float lo = std::min({ p[0].z, p[1].z, p[2].z }) * side, hi = std::max({ p[0].z, p[1].z, p[2].z }) * side;
+    if (side < 0.0f) std::swap(lo, hi);
+    if (hi < -BRIDGE_DEPTH || lo > BRIDGE_DEPTH) continue;
+    // Facing the other ball only.
+    glm::vec3 a = v[s.triangles[3 * t]].pos, b = v[s.triangles[3 * t + 1]].pos, c = v[s.triangles[3 * t + 2]].pos;
+    if (!(side * glm::dot(s.orient * glm::cross(b - a, c - a), f.axis) > 0.0f)) continue;
+    float x0 = std::min({ p[0].x, p[1].x, p[2].x }), x1 = std::max({ p[0].x, p[1].x, p[2].x });
+    float y0 = std::min({ p[0].y, p[1].y, p[2].y }), y1 = std::max({ p[0].y, p[1].y, p[2].y });
+    if (x1 < -m.half || x0 > m.half || y1 < -m.half || y0 > m.half) continue;
+    int i0 = std::max(0, static_cast<int>(std::floor((x0 + m.half) / BRIDGE_CELL - 0.5f)));
+    int i1 = std::min(m.n - 1, static_cast<int>(std::ceil((x1 + m.half) / BRIDGE_CELL - 0.5f)));
+    int j0 = std::max(0, static_cast<int>(std::floor((y0 + m.half) / BRIDGE_CELL - 0.5f)));
+    int j1 = std::min(m.n - 1, static_cast<int>(std::ceil((y1 + m.half) / BRIDGE_CELL - 0.5f)));
+    for (int j = j0; j <= j1; ++j)
+      for (int i = i0; i <= i1; ++i) {
+        float     x = (static_cast<float>(i) + 0.5f) * BRIDGE_CELL - m.half;
+        float     y = (static_cast<float>(j) + 0.5f) * BRIDGE_CELL - m.half;
+        glm::vec3 w;
+        if (!weights2(p, x, y, w) || w.x < -1e-5f || w.y < -1e-5f || w.z < -1e-5f) continue;
+        float key = side * (w.x * p[0].z + w.y * p[1].z + w.z * p[2].z);
+        std::size_t c2 = static_cast<std::size_t>(j) * m.n + i;
+        if (key > m.key[c2]) {
+          m.key[c2] = key;
+          m.tri[c2] = t;
+        }
+      }
+  }
+}
+
+// Where the ball's surface facing the other is over (x, y), exactly: the nearest of the
+// triangles of the cells around. False if none covers it.
+bool surfaceAt(const Sculpt& s, const Vertex* v, const Across& f, const HeightMap& m, float side, float x, float y,
+               std::int32_t& tri, glm::vec3& w) {
+  int c = cellAt(m, x, y);
+  if (c < 0) return false;
+  int   ci = c % m.n, cj = c / m.n;
+  float best = -1e30f;
+  bool  found = false;
+  for (int dj = -1; dj <= 1; ++dj)
+    for (int di = -1; di <= 1; ++di) {
+      int i = ci + di, j = cj + dj;
+      if (i < 0 || j < 0 || i >= m.n || j >= m.n) continue;
+      std::int32_t t = m.tri[static_cast<std::size_t>(j) * m.n + i];
+      if (t < 0) continue;
+      glm::vec3 p[3], q;
+      triangleLocal(s, v, f, t, p);
+      if (!weights2(p, x, y, q) || q.x < -1e-4f || q.y < -1e-4f || q.z < -1e-4f) continue;
+      float key = side * (q.x * p[0].z + q.y * p[1].z + q.z * p[2].z);
+      if (key > best) {
+        best  = key;
+        tri   = t;
+        w     = glm::clamp(q, 0.0f, 1.0f) / std::max(q.x + q.y + q.z, 1e-6f);
+        found = true;
+      }
+    }
+  return found;
+}
+
+// A bridge end: the point, its frame, tray point and cross-fade, all interpolated in the
+// triangle; dir: the way into the bridge, and uvDir the tray step a metre along it takes.
+struct End {
+  glm::vec3     at, normal, dir;
+  glm::vec4     tangent;
+  glm::vec2     uv, uvDir;
+  JoinBlend     blend{};
+  bool          blended = false;  // all three corners have a cross-fade
+  std::uint32_t vertex  = 0;
+};
+
+End endAt(const Sculpt& s, const Vertex* v, const JoinBlend* blend, std::int32_t t, glm::vec3 w) {
+  End           e{};
+  std::uint32_t i[3] = { s.triangles[3 * t], s.triangles[3 * t + 1], s.triangles[3 * t + 2] };
+  e.at      = w.x * v[i[0]].pos + w.y * v[i[1]].pos + w.z * v[i[2]].pos;
+  e.normal  = glm::normalize(w.x * v[i[0]].normal + w.y * v[i[1]].normal + w.z * v[i[2]].normal);
+  e.tangent = w.x * v[i[0]].tangent + w.y * v[i[1]].tangent + w.z * v[i[2]].tangent;
+  e.uv      = w.x * v[i[0]].uv + w.y * v[i[1]].uv + w.z * v[i[2]].uv;
+  e.vertex  = w.x >= w.y && w.x >= w.z ? i[0] : (w.y >= w.z ? i[1] : i[2]);
+  if (blend) {
+    e.blended = blend[i[0]].at.z > 0.0f && blend[i[1]].at.z > 0.0f && blend[i[2]].at.z > 0.0f;
+    e.blend.at     = w.x * blend[i[0]].at + w.y * blend[i[1]].at + w.z * blend[i[2]].at;
+    e.blend.normal = w.x * blend[i[0]].normal + w.y * blend[i[1]].normal + w.z * blend[i[2]].normal;
+    e.blend.at.w   = blend[i[0]].at.w;
+  }
+  return e;
+}
+
+// The tray step a metre along d takes in triangle t (its own affine uv map, least squares).
+glm::vec2 uvAlong(const Sculpt& s, const Vertex* v, std::int32_t t, glm::vec3 d) {
+  const Vertex& a  = v[s.triangles[3 * t]];
+  const Vertex& b  = v[s.triangles[3 * t + 1]];
+  const Vertex& c  = v[s.triangles[3 * t + 2]];
+  glm::vec3     e1 = b.pos - a.pos, e2 = c.pos - a.pos;
+  float         g11 = glm::dot(e1, e1), g12 = glm::dot(e1, e2), g22 = glm::dot(e2, e2);
+  float         det = g11 * g22 - g12 * g12;
+  if (!(std::fabs(det) > 1e-14f)) return glm::vec2(0.0f);
+  float r1 = glm::dot(e1, d), r2 = glm::dot(e2, d);
+  float al = (g22 * r1 - g12 * r2) / det, be = (g11 * r2 - g12 * r1) / det;
+  return al * (b.uv - a.uv) + be * (c.uv - a.uv);
+}
+
+}  // namespace
+
+std::vector<std::uint32_t> bridgeIndices() {
+  std::vector<std::uint32_t> out;
+  const std::uint32_t        N = BRIDGE_SEGMENTS;
+  for (std::uint32_t h = 0; h < 2; ++h)
+    for (std::uint32_t j = 0; j < BRIDGE_RINGS; ++j)
+      for (std::uint32_t i = 0; i < N; ++i) {
+        std::uint32_t base = h * BRIDGE_HALF;
+        std::uint32_t v00 = base + j * N + i, v01 = base + j * N + (i + 1) % N;
+        std::uint32_t v10 = v00 + N, v11 = v01 + N;
+        out.insert(out.end(), { v00, v10, v11, v00, v11, v01 });
+      }
+  return out;
+}
+
+bool makeBridge(const Sculpt& a, const Sculpt& b, const Mesh& mesh, const JoinBlend* blendA, const JoinBlend* blendB,
+                float aSurface, float bSurface, const BridgeShape& shape, Bridge& out) {
+  out.ok = false;
+  const Vertex* va = mesh.vertices.data() + a.first;
+  const Vertex* vb = mesh.vertices.data() + b.first;
+  if (b.grid.version != b.version) buildGrid(b, vb);
+  // The nearest pair of vertices; the axis is the way their normals face each other.
+  glm::vec3     lo = b.grid.lo - glm::vec3(NEAR_MAX + NEAR_CELL), hi = b.grid.hi + glm::vec3(NEAR_MAX + NEAR_CELL);
+  float         nearest = 1e30f;
+  std::uint32_t ia      = 0;
+  std::int64_t  jb      = -1;
+  for (std::uint32_t i = 0; i < a.rest.size(); ++i) {
+    if (a.weld[i] != i) continue;
+    glm::vec3 p = va[i].pos;
+    if (!glm::all(glm::greaterThanEqual(p, lo)) || !glm::all(glm::lessThanEqual(p, hi))) continue;
+    std::int64_t j = nearestInGrid(b, vb, p, NEAR_MAX);
+    if (j < 0) continue;
+    float d = glm::length(p - vb[j].pos);
+    if (d < nearest) {
+      nearest = d;
+      ia      = i;
+      jb      = j;
+    }
+  }
+  if (jb < 0) return false;
+  glm::vec3 axis = va[ia].normal - vb[jb].normal;
+  if (!(glm::dot(axis, axis) > 1e-8f)) axis = vb[jb].pos - va[ia].pos;
+  if (!(glm::dot(axis, axis) > 1e-12f)) return false;
+  Across f{};
+  f.axis   = glm::normalize(axis);
+  f.middle = 0.5f * (va[ia].pos + vb[jb].pos);
+  f.e1     = glm::normalize(glm::cross(f.axis, std::fabs(f.axis.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+  f.e2     = glm::cross(f.axis, f.e1);
+  HeightMap ma, mb;
+  heightMap(a, va, f, 1.0f, shape.reach, ma);
+  heightMap(b, vb, f, -1.0f, shape.reach, mb);
+  // The narrowest gap over the maps (b's height less a's).
+  float g0 = 1e30f;
+  for (std::size_t c = 0; c < ma.key.size(); ++c)
+    if (ma.tri[c] >= 0 && mb.tri[c] >= 0) g0 = std::min(g0, -mb.key[c] - ma.key[c]);
+  if (!(g0 < 1e29f)) return false;
+  // Each angle's rims: a rolling-ball fillet. In the half-plane of the axis and the angle's
+  // way out from it, the two surfaces are profiles (heights over the distance out); a circle
+  // of radius rho that touches both sits in the wedge between them, and the bridge runs round
+  // its arc from where it touches a to where it touches b. Its centre is where the profiles,
+  // each offset by rho into the gap, cross, the first crossing out from the axis. Between two
+  // round balls that is a neck all round; from an arm's tip to a ball's side it flares out
+  // onto the ball, as a meniscus does. Pulled further apart than the circle spans, it is
+  // widened to span the gap.
+  const std::uint32_t N   = BRIDGE_SEGMENTS;
+  float               rho = std::max(shape.radius, 0.55f * g0);
+  std::vector<float>  rimA(N, -1.0f), rimB(N, -1.0f);
+  int                 steps = static_cast<int>(shape.reach / BRIDGE_CELL);
+  std::vector<float>  za, zb;
+  std::vector<glm::vec2> oa, ob;  // the offset profiles, (out, height)
+  for (std::uint32_t i = 0; i < N; ++i) {
+    float th = 6.2831853f * static_cast<float>(i) / static_cast<float>(N);
+    float cx = std::cos(th), cy = std::sin(th);
+    za.clear();
+    zb.clear();
+    for (int k = 0; k <= steps; ++k) {
+      float r = static_cast<float>(k) * BRIDGE_CELL;
+      int   c = cellAt(ma, r * cx, r * cy);
+      if (c < 0 || ma.tri[c] < 0 || mb.tri[c] < 0) break;
+      float ha = ma.key[c], hb = -mb.key[c];
+      if (k > 0 && (std::fabs(ha - za.back()) > BRIDGE_JUMP || std::fabs(hb - zb.back()) > BRIDGE_JUMP)) break;
+      za.push_back(ha);
+      zb.push_back(hb);
+    }
+    int n = static_cast<int>(za.size());
+    if (n < 4) continue;
+    oa.assign(n, glm::vec2(0.0f));
+    ob.assign(n, glm::vec2(0.0f));
+    for (int k = 0; k < n; ++k) {
+      int       k0 = std::max(k - 1, 0), k1 = std::min(k + 1, n - 1);
+      float     dr = static_cast<float>(k1 - k0) * BRIDGE_CELL;
+      glm::vec2 na = glm::normalize(glm::vec2(-(za[k1] - za[k0]), dr));  // out of a, into the gap
+      glm::vec2 nb = glm::normalize(glm::vec2(zb[k1] - zb[k0], -dr));     // out of b, into the gap
+      float     r  = static_cast<float>(k) * BRIDGE_CELL;
+      oa[k]        = glm::vec2(r, za[k]) + rho * na;
+      ob[k]        = glm::vec2(r, zb[k]) + rho * nb;
+    }
+    // The first crossing of the offset profiles out from the axis.
+    float best = 1e30f, ta = 0.0f, tb = 0.0f;
+    int   ka = -1, kb = -1;
+    // An offset moves a point at most rho out or in, so only segments that many cells apart
+    // (both ways, and one more) can cross.
+    int window = static_cast<int>(std::ceil(2.0f * rho / BRIDGE_CELL)) + 2;
+    for (int p = 0; p + 1 < n; ++p) {
+      if (oa[p].x - rho > best) break;  // further out than the crossing found, for good
+      for (int q = std::max(0, p - window); q + 1 < n && q <= p + window; ++q) {
+        glm::vec2 d1 = oa[p + 1] - oa[p], d2 = ob[q + 1] - ob[q], w = ob[q] - oa[p];
+        float     den = d1.x * d2.y - d1.y * d2.x;
+        if (std::fabs(den) < 1e-12f) continue;
+        float u = (w.x * d2.y - w.y * d2.x) / den, v = (w.x * d1.y - w.y * d1.x) / den;
+        if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) continue;
+        float r = oa[p].x + u * d1.x;
+        if (r < best) {
+          best = r;
+          ka   = p;
+          ta   = u;
+          kb   = q;
+          tb   = v;
+        }
+      }
+    }
+    if (ka < 0) continue;
+    rimA[i] = (static_cast<float>(ka) + ta) * BRIDGE_CELL;  // where the circle touches each
+    rimB[i] = (static_cast<float>(kb) + tb) * BRIDGE_CELL;
+  }
+  // Angles with no fillet (a profile cut short) take their neighbours'; none at all, no bridge.
+  for (std::vector<float>* rim : { &rimA, &rimB }) {
+    std::vector<float>& r = *rim;
+    if (std::all_of(r.begin(), r.end(), [](float x) { return x < 0.0f; })) return false;
+    for (int pass = 0; pass < static_cast<int>(N); ++pass) {
+      bool missing = false;
+      for (std::uint32_t i = 0; i < N; ++i)
+        if (r[i] < 0.0f) {
+          float l = r[(i + N - 1) % N], h = r[(i + 1) % N];
+          if (l >= 0.0f || h >= 0.0f) r[i] = l >= 0.0f && h >= 0.0f ? 0.5f * (l + h) : std::max(l, h);
+          else missing = true;
+        }
+      if (!missing) break;
+    }
+    // Smoothed round the axis, so each rim is a smooth curve on its ball.
+    for (int pass = 0; pass < 4; ++pass) {
+      std::vector<float> next(N);
+      for (std::uint32_t i = 0; i < N; ++i) next[i] = 0.25f * r[(i + N - 1) % N] + 0.5f * r[i] + 0.25f * r[(i + 1) % N];
+      r = next;
+    }
+  }
+  // The ends, exactly on the balls (pulled in a cell at a time where the smoothing put one
+  // off a surface).
+  std::vector<End> ea(N), eb(N);
+  for (std::uint32_t i = 0; i < N; ++i) {
+    float     th  = 6.2831853f * static_cast<float>(i) / static_cast<float>(N);
+    float     cx  = std::cos(th), cy = std::sin(th);
+    glm::vec3 out = cx * f.e1 + cy * f.e2;
+    // The way the curve runs (from a to b) at each end: along the surface, in the plane of
+    // the axis and `out`. The arc runs in from a's rim and out to b's: of the surface's two
+    // ways in that plane, a's end takes the one that goes in (or, level, towards b) and b's
+    // the one that goes out (or on away from a). Taken as the axis projected onto the
+    // surface, it flipped where a surface faces the axis square on.
+    auto runs = [&](glm::vec3 n, float inward) {
+      glm::vec2 np(glm::dot(n, out), glm::dot(n, f.axis));  // (out, axis)
+      np        = glm::dot(np, np) > 1e-12f ? glm::normalize(np) : glm::vec2(0.0f, 1.0f);
+      glm::vec2 t(-np.y, np.x);  // one of the two
+      if (inward * t.x + 1e-3f * t.y < 0.0f) t = -t;
+      return glm::normalize(t.x * out + t.y * f.axis);
+    };
+    for (int side = 0; side < 2; ++side) {
+      const Sculpt&    s    = side == 0 ? a : b;
+      const Vertex*    v    = side == 0 ? va : vb;
+      const HeightMap& m    = side == 0 ? ma : mb;
+      float            sign = side == 0 ? 1.0f : -1.0f;
+      End&             e    = side == 0 ? ea[i] : eb[i];
+      bool             found = false;
+      for (float r = (side == 0 ? rimA : rimB)[i]; r >= 0.0f && !found; r -= BRIDGE_CELL) {
+        std::int32_t t = -1;
+        glm::vec3    w;
+        if (!surfaceAt(s, v, f, m, sign, r * cx, r * cy, t, w)) continue;
+        e       = endAt(s, v, side == 0 ? blendA : blendB, t, w);
+        e.dir   = runs(e.normal, side == 0 ? -1.0f : 1.0f);
+        e.uvDir = uvAlong(s, v, t, side == 0 ? e.dir : -e.dir);
+        found   = true;
+      }
+      if (!found) return false;
+    }
+  }
+  // The curves, at 2 * BRIDGE_RINGS + 1 points from a's rim (t = 0) to b's (t = 1).
+  const std::uint32_t    K = 2 * BRIDGE_RINGS + 1;
+  std::vector<glm::vec3> pos(N * K), normal(N * K);
+  std::vector<float>     along(N * K);  // metres from a's rim along the curve
+  std::vector<float>     total(N);
+  for (std::uint32_t i = 0; i < N; ++i) {
+    // A circular arc's Hermite tangents: the chord over cos^2 of a quarter of the turn.
+    glm::vec3 pa = ea[i].at, pb = eb[i].at;
+    float     turn = std::acos(std::clamp(glm::dot(ea[i].dir, eb[i].dir), -1.0f, 1.0f));
+    float     L    = glm::length(pb - pa) / std::max(std::pow(std::cos(0.25f * turn), 2.0f), 0.25f);
+    for (std::uint32_t k = 0; k < K; ++k) {
+      float     t   = static_cast<float>(k) / static_cast<float>(K - 1);
+      float     t2  = t * t, t3 = t2 * t;
+      glm::vec3 p   = (2 * t3 - 3 * t2 + 1) * pa + (t3 - 2 * t2 + t) * L * ea[i].dir + (-2 * t3 + 3 * t2) * pb +
+                    (t3 - t2) * L * eb[i].dir;
+      glm::vec3 q   = p - f.middle;
+      float     ax  = glm::dot(q, f.axis);
+      p             = f.middle + ax * f.axis + (q - ax * f.axis) * (1.0f - shape.pinch * std::sin(3.14159265f * t));
+      pos[i * K + k] = p;
+      along[i * K + k] = k == 0 ? 0.0f : along[i * K + k - 1] + glm::length(p - pos[i * K + k - 1]);
+    }
+    total[i] = along[i * K + K - 1];
+  }
+  for (std::uint32_t i = 0; i < N; ++i)
+    for (std::uint32_t k = 0; k < K; ++k) {
+      glm::vec3 n;
+      if (k == 0) n = ea[i].normal;
+      else if (k == K - 1) n = eb[i].normal;
+      else {
+        glm::vec3 round = pos[((i + 1) % N) * K + k] - pos[((i + N - 1) % N) * K + k];
+        glm::vec3 run   = pos[i * K + k + 1] - pos[i * K + k - 1];
+        n               = glm::cross(run, round);
+        glm::vec3 q     = pos[i * K + k] - f.middle;
+        glm::vec3 out   = q - glm::dot(q, f.axis) * f.axis;  // away from the axis
+        if (glm::dot(n, out) < 0.0f) n = -n;
+        n = glm::dot(n, n) > 1e-20f ? glm::normalize(n) : glm::normalize(out);
+      }
+      normal[i * K + k] = n;
+    }
+  // The two halves.
+  out.vertices.assign(2 * BRIDGE_HALF, Vertex{});
+  out.blend.assign(2 * BRIDGE_HALF, JoinBlend{});
+  out.a.resize(N);
+  out.b.resize(N);
+  for (std::uint32_t i = 0; i < N; ++i) {
+    out.a[i] = { ea[i].at, ea[i].vertex };
+    out.b[i] = { eb[i].at, eb[i].vertex };
+    for (std::uint32_t h = 0; h < 2; ++h) {
+      const End& own   = h == 0 ? ea[i] : eb[i];
+      const End& other = h == 0 ? eb[i] : ea[i];
+      for (std::uint32_t j = 0; j <= BRIDGE_RINGS; ++j) {
+        std::uint32_t k     = h == 0 ? j : K - 1 - j;
+        float         fromOwn   = h == 0 ? along[i * K + k] : total[i] - along[i * K + k];
+        float         fromOther = total[i] - fromOwn;
+        float         mid   = smoothstep(0.0f, 1.0f, static_cast<float>(j) / static_cast<float>(BRIDGE_RINGS));  // 0 at the rim, 1 in the middle
+        Vertex&       vtx   = out.vertices[h * BRIDGE_HALF + j * N + i];
+        vtx.pos     = pos[i * K + k];
+        vtx.normal  = normal[i * K + k];
+        vtx.uv      = own.uv + fromOwn * own.uvDir;
+        // The bulge fades out from the rim.
+        vtx.tangent = glm::vec4(glm::vec3(own.tangent), own.tangent.w * (1.0f - smoothstep(0.0f, 0.5f, mid)));
+        glm::vec2 otherUV = other.uv + fromOther * other.uvDir;
+        glm::vec2 rimUV   = own.blended ? glm::vec2(own.blend.at) : otherUV;
+        float     rimW    = own.blended ? own.blend.at.z : 0.0f;
+        JoinBlend& jb     = out.blend[h * BRIDGE_HALF + j * N + i];
+        jb.at     = glm::vec4(glm::mix(rimUV, otherUV, mid), rimW + (0.5f - rimW) * mid, h == 0 ? bSurface : aSurface);
+        jb.normal = glm::vec4(glm::vec3(own.blend.normal), own.blended ? own.blend.normal.w * (1.0f - mid) : 0.0f);
+      }
+    }
+  }
+  out.axis   = f.axis;
+  out.middle = f.middle;
+  out.gap    = g0;
+  out.ok     = true;
+  return true;
 }
 
 std::uint32_t nearestVertex(const Sculpt& b, const Mesh& mesh, glm::vec3 point) {
